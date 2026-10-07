@@ -55,6 +55,8 @@ export interface TokenHolding {
   name: string;
   balance: string;
   balanceUsd?: number | null;
+  /** Unit price behind balanceUsd, kept when the value is past the position cap so the row still sorts by size. */
+  priceUsd?: number | null;
   decimals?: number;
 }
 
@@ -92,6 +94,7 @@ export interface NestNode {
   balance?: string;
   balanceUsd?: number | null;
   txCount?: number;
+  /** 0–1 share of supply. A raw bubble map sends share of its sampled holders; indexerTokenMap rebases it. */
   holderShare?: number;
   tokenBalance?: string;
   firstSeen?: number;

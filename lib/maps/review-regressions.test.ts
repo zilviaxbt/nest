@@ -7,7 +7,7 @@ import { applyFilters, usdFilterSupport } from "./filters";
 import { formatShare } from "./format";
 import { mergeGraphs } from "./layout";
 import { DEMO_WALLET, mockWalletGraph } from "./mock-data";
-import { indexerExpandGraph, indexerHolders, indexerWalletMap } from "./nest-explorer-data";
+import { indexerExpandGraph, indexerHolders, indexerTokenMap, indexerWalletMap } from "./nest-explorer-data";
 import { holdingValueUsd, mergeWalletHoldings } from "./values";
 import type { NestGraph } from "./types";
 import { MAX_POSITION_USD } from "@/lib/prices/position-cap";
@@ -15,6 +15,7 @@ import { MAX_POSITION_USD } from "@/lib/prices/position-cap";
 vi.mock("@/lib/explorer/client", () => ({ explorerClient: {
   getAddress: vi.fn(), addressGraph: vi.fn(), addressCounterparties: vi.fn(),
   addressTransfers: vi.fn(), addressTokens: vi.fn(), tokenHolders: vi.fn(), tokenBubbleMap: vi.fn(),
+  getToken: vi.fn(), tokenTransfers: vi.fn(),
 } }));
 const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
 const root = addr(1), holder = addr(2), next = addr(3);
@@ -156,5 +157,72 @@ describe("Maps data review regressions", () => {
     expect(merged.nodes.filter(n => n.isCenter).map(n => n.address)).toEqual([root]);
     const filtered = applyFilters({ ...existing, ...merged } as NestGraph, { ...DEFAULT_FILTERS, directNeighborsOnly: true }, new Set());
     expect(filtered.nodes.map(n => n.address)).toEqual([root, holder]);
+  });
+
+  it("gives bubble-map holders the Holders list's share of supply, scaling the ones the list does not reach", async () => {
+    // Supply 1,000,000. The bubble map samples three holders (50k, 50k, 25k) and sends each one's
+    // percent of those 125k; the Holders list reaches the first two and sends percent of supply.
+    const unlisted = addr(4);
+    const bubble = graph(root, [holder, next, unlisted], true);
+    bubble.nodes[1]!.metrics = { holderPercentage: 40 };
+    bubble.nodes[2]!.metrics = { holderPercentage: 40 };
+    bubble.nodes[3]!.metrics = { holderPercentage: 20 };
+    vi.mocked(explorerClient.tokenBubbleMap).mockResolvedValue(bubble);
+    const row = (address: string, balance: string, share: number) =>
+      ({ address, balance, share, entity: { address, entityType: "WALLET" as const, displayName: null, labels: [] } });
+    vi.mocked(explorerClient.tokenHolders).mockResolvedValue({ holders: [row(holder, "50000", 5), row(next, "50000", 5)],
+      total: 2, totalSupply: "1000000", decimals: 0, holderCount: 3 });
+    const { token, graph: map } = await indexerTokenMap(root);
+    const share = (a: string) => map.nodes.find(n => n.address === a)?.holderShare;
+    // The inspector's Share and the Holders list now read the same number for one holder.
+    expect(formatShare(token.topHolders[0]!.share)).toBe("5.00%");
+    expect(formatShare(share(holder))).toBe("5.00%");
+    expect(share(next)).toBe(0.05);
+    expect(share(unlisted)).toBeCloseTo(0.025, 12);
+    expect(map.nodes.find(n => n.isCenter)?.holderShare).toBeUndefined();
+    // With no Holders list to anchor them, the sampled shares stay as sent.
+    vi.mocked(explorerClient.tokenHolders).mockResolvedValue(null);
+    expect((await indexerTokenMap(root)).graph.nodes.find(n => n.address === holder)?.holderShare).toBe(0.4);
+  });
+
+  it("sorts a position past the value cap by its computed value while still showing no value", async () => {
+    // Indexed: 20M USDC at $1 is past the cap, so it shows no USD; 3,000 MEME at $0.001 shows $3.
+    const usdc = holder, meme = next, dust = addr(4);
+    vi.mocked(explorerClient.addressTokens).mockResolvedValue({ total: 2, tokens: [
+      { tokenAddress: meme, symbol: "MEME", name: "Meme", balance: `3${"0".repeat(21)}`, decimals: 18, priceUsd: 0.001, image: null },
+      { tokenAddress: usdc, symbol: "USDC", name: "USD Coin", balance: `2${"0".repeat(13)}`, decimals: 6, priceUsd: 1, image: null },
+    ] });
+    const { wallet } = await indexerWalletMap(root);
+    expect(mergeWalletHoldings(wallet.tokensHeld, []).map(t => [t.symbol, t.balanceUsd])).toEqual([["USDC", null], ["MEME", 3]]);
+    // Live: WalletService clears both the price and the value of a position past the cap, so the
+    // indexed unit price still ranks it; a row priced nowhere still sinks below every valued one.
+    const live = mergeWalletHoldings(wallet.tokensHeld, [
+      { assetId: usdc, symbol: "USDC", balance: 20_000_000, priceUsd: null, valueUsd: null },
+      { assetId: meme, symbol: "MEME", balance: 3000, priceUsd: 0.001, valueUsd: 3 },
+      { assetId: dust, symbol: "DUST", balance: 1e12, priceUsd: null, valueUsd: null },
+    ]);
+    expect(live.map(t => [t.symbol, t.balanceUsd])).toEqual([["USDC", null], ["MEME", 3], ["DUST", null]]);
+  });
+
+  it("skips Hide small holders on a graph whose nodes carry no holder share or USD balance", () => {
+    // Indexer address graph: the backend sends neither, so the toggle used to hide every counterparty.
+    const wallet = explorerGraphToNest(graph(root, [holder, next]));
+    expect(applyFilters(wallet, { ...DEFAULT_FILTERS, hideSmallHolders: true }, new Set()).nodes).toEqual(wallet.nodes);
+    // Where the data exists the 0.5% cut stands, and a node of unknown size is still dropped.
+    const bubble = graph(root, [holder, next, addr(4)], true);
+    bubble.nodes[1]!.metrics = { holderPercentage: 1 };
+    bubble.nodes[2]!.metrics = { holderPercentage: 0.4 };
+    const filtered = applyFilters(explorerGraphToNest(bubble), { ...DEFAULT_FILTERS, hideSmallHolders: true }, new Set());
+    expect(filtered.nodes.map(n => n.address)).toEqual([root, holder]);
+  });
+
+  it("lets the Label filter's Unknown option keep the nodes that carry no label", () => {
+    const response = graph(root, [holder, next]);
+    response.nodes[2]!.type = "BRIDGE";
+    const result = explorerGraphToNest(response);
+    // The adapter still gives an unlabeled wallet no label, so the inspector shows no "Unknown" chip.
+    expect(result.nodes[1]?.labels).toEqual([]);
+    expect(applyFilters(result, { ...DEFAULT_FILTERS, label: "unknown" }, new Set()).nodes.map(n => n.address)).toEqual([root, holder]);
+    expect(applyFilters(result, { ...DEFAULT_FILTERS, label: "bridge" }, new Set()).nodes.map(n => n.address)).toEqual([root, next]);
   });
 });

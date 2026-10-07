@@ -117,13 +117,53 @@ function counterpartyToSummary(c: Counterparty): CounterpartySummary {
   };
 }
 
+/** The backend sends a holder's share as a percent; Maps uses a 0–1 fraction. */
+function shareFraction(h: HolderRow): number | null {
+  return h.share != null && Number.isFinite(h.share) ? h.share / 100 : null;
+}
+
 function holderRowToRecord(h: HolderRow): HolderRecord {
   return {
     address: h.address,
     balance: h.balance,
-    share: h.share != null && Number.isFinite(h.share) ? h.share / 100 : 0,
+    share: shareFraction(h) ?? 0,
     labels: toLabelTypes(h.entity?.labels, h.address),
     nickname: h.entity?.displayName ?? undefined,
+  };
+}
+
+/**
+ * Put bubble-map holders on the Holders list's footing. The bubble map sends
+ * each holder's percent of the sampled top holders' combined balance, while the
+ * list (like the no-bubble fallback) gives share of supply, so one holder read
+ * 50% in the inspector and 5% in the list. A holder the list has takes the
+ * list's share, and the rest are scaled by the ratio the listed ones imply
+ * (sampled total over supply). Node size and "Hide small holders" read the same
+ * field. With no listed holder on the map, the shares stay as sent.
+ */
+function withListedShares(graph: NestGraph, rows: HolderRow[]): NestGraph {
+  const listed = new Map<string, number>();
+  for (const h of rows) {
+    const share = shareFraction(h);
+    if (share != null) listed.set(h.address.toLowerCase(), share);
+  }
+  let listedTotal = 0;
+  let sampledTotal = 0;
+  for (const n of graph.nodes) {
+    const share = listed.get(n.address.toLowerCase());
+    if (share == null || n.holderShare == null) continue;
+    listedTotal += share;
+    sampledTotal += n.holderShare;
+  }
+  if (!(sampledTotal > 0)) return graph;
+  const ratio = listedTotal / sampledTotal;
+  return {
+    ...graph,
+    nodes: graph.nodes.map((n) =>
+      n.holderShare == null
+        ? n
+        : { ...n, holderShare: listed.get(n.address.toLowerCase()) ?? n.holderShare * ratio },
+    ),
   };
 }
 
@@ -185,6 +225,7 @@ export async function indexerWalletMap(address: string): Promise<WalletMapRespon
       name: t.name,
       balance: String(bal),
       balanceUsd: holdingValueUsd(bal, t.priceUsd),
+      priceUsd: finiteUsd(t.priceUsd),
       decimals: dec,
     });
   }
@@ -222,7 +263,7 @@ export async function indexerTokenMap(address: string): Promise<TokenMapResponse
 
   let graph: NestGraph;
   if (bubble && bubble.nodes.length) {
-    graph = explorerGraphToNest(bubble);
+    graph = withListedShares(explorerGraphToNest(bubble), holdersResp?.holders ?? []);
   } else {
     // Fallback: build a radial holder graph (no inter-holder edges available yet).
     const centerNode: NestNode = {

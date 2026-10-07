@@ -1,4 +1,4 @@
-import type { MapFilters, NestGraph } from "./types";
+import type { LabelType, MapFilters, NestGraph, NestNode } from "./types";
 import { finiteUsd } from "./values";
 
 export interface UsdFilterSupport {
@@ -23,20 +23,35 @@ export function usdFilterSupport(graph: NestGraph | null | undefined): UsdFilter
   };
 }
 
+/**
+ * The labels the Label filter matches. A node with no taxonomy label counts as
+ * "unknown", the filter's last option, as indexerLabels has it; the adapter
+ * leaves such a node's labels empty so the inspector shows no chip for it.
+ */
+function filterLabels(n: NestNode): LabelType[] {
+  return n.labels?.length ? n.labels : n.label ? [n.label] : ["unknown"];
+}
+
 /** Numeric filters require known values; an unpriced relationship is not zero. */
 export function applyFilters(graph: NestGraph, filters: MapFilters, hiddenAddresses: Set<string>): NestGraph {
   const usd = usdFilterSupport(graph);
   const minBalance = usd.balance ? filters.minBalance : null;
   const maxBalance = usd.balance ? filters.maxBalance : null;
   const minTransferValue = usd.transfer ? filters.minTransferValue : null;
+  const center = graph.centerAddress.toLowerCase();
+  // "Hide small holders" compares a holder share or a USD balance. A graph with
+  // neither on any node but the center (every indexer address graph today) has
+  // no size to compare, so the toggle is skipped there instead of hiding every node.
+  const hideSmallHolders = filters.hideSmallHolders && graph.nodes.some(n => !n.isCenter && n.address.toLowerCase() !== center
+    && (Number.isFinite(n.holderShare) || finiteUsd(n.balanceUsd) != null));
   const nodes = graph.nodes.filter(n => {
-    if (n.isCenter || n.address.toLowerCase() === graph.centerAddress.toLowerCase()) return true;
+    if (n.isCenter || n.address.toLowerCase() === center) return true;
     if (hiddenAddresses.has(n.address.toLowerCase())) return false;
     if (filters.excludeContracts && n.category === "token_contract") return false;
     if (filters.excludeLps && n.category === "liquidity_pool") return false;
-    if (filters.hideSmallHolders && !((n.holderShare ?? 0) >= 0.005 || (finiteUsd(n.balanceUsd) ?? 0) >= 1000)) return false;
+    if (hideSmallHolders && !((n.holderShare ?? 0) >= 0.005 || (finiteUsd(n.balanceUsd) ?? 0) >= 1000)) return false;
     if (filters.walletType && n.category !== filters.walletType) return false;
-    if (filters.label && !n.labels?.includes(filters.label)) return false;
+    if (filters.label && !filterLabels(n).includes(filters.label)) return false;
     if (filters.directNeighborsOnly && (n.level ?? 99) > 1) return false;
     const balance = finiteUsd(n.balanceUsd);
     if (minBalance != null && (balance == null || balance < minBalance)) return false;

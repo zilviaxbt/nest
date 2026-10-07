@@ -7,6 +7,12 @@ export function finiteUsd(value: number | string | null | undefined): number | n
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
+/** Quantity times unit price with no cap, or null when either is unknown. */
+function productUsd(balance: number, unitPrice: number | null | undefined): number | null {
+  const price = finiteUsd(unitPrice);
+  return price == null ? null : finiteUsd(balance * price);
+}
+
 /**
  * Quantity times unit price, or null when either is unknown or the product is
  * past the position cap WalletService applies, so a dust-pool spot price times
@@ -15,9 +21,17 @@ export function finiteUsd(value: number | string | null | undefined): number | n
  * as in WalletService, it is never capped.
  */
 export function holdingValueUsd(balance: number, unitPrice: number | null | undefined): number | null {
-  const price = finiteUsd(unitPrice);
-  const value = price == null ? null : finiteUsd(balance * price);
+  const value = productUsd(balance, unitPrice);
   return value != null && value > MAX_POSITION_USD ? null : value;
+}
+
+/**
+ * What a holding sorts by: its shown value, else its quantity times the unit
+ * price it was valued at. A position past the cap shows no value but still
+ * sorts as the large position it is, not as zero beneath unpriced dust.
+ */
+function sortValueUsd(t: TokenHolding): number {
+  return finiteUsd(t.balanceUsd) ?? productUsd(Number(t.balance), t.priceUsd) ?? 0;
 }
 
 interface LiveHolding {
@@ -42,9 +56,12 @@ export function mergeWalletHoldings(indexed: TokenHolding[], live: LiveHolding[]
       name: previous?.name ?? row.symbol,
       balance: String(row.balance),
       balanceUsd: finiteUsd(row.valueUsd) ?? holdingValueUsd(row.balance, row.priceUsd),
+      // WalletService clears the price as well as the value of a position past
+      // the cap, so the indexed unit price is what keeps it sorting by size.
+      priceUsd: finiteUsd(row.priceUsd) ?? previous?.priceUsd ?? null,
     });
   }
   return [...merged.values()].filter(t => Number(t.balance) > 0).sort((a, b) =>
-    (b.balanceUsd ?? 0) - (a.balanceUsd ?? 0) || Number(b.balance) - Number(a.balance),
+    sortValueUsd(b) - sortValueUsd(a) || Number(b.balance) - Number(a.balance),
   );
 }
