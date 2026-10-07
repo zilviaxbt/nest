@@ -24,6 +24,28 @@ describe("validateProfileDisplayName", () => {
     expect(validateProfileDisplayName("🌙🦉").ok).toBe(true);
   });
 
+  it.each([
+    ["Greek alpha with tonos", "άdmin"],
+    ["Greek alpha with tonos inside", "officiάl"],
+    ["Cyrillic ie with grave", "dѐv"],
+    ["dotless i", "admın"],
+    ["Latin small capitals", "ᴀᴅᴍɪɴ"],
+    ["Cherokee capitals", "ᎪᎠMIN"],
+    ["Cherokee small letters", "ꭺꭰꮇꭵɴ"],
+    ["Greek capital nu", "ADMIΝ"],
+    ["Greek capital mu", "ΜOD"],
+    ["Lisu letters", "ꓮꓓꓟꓲꓠ"],
+  ])("rejects a staff name spelled with %s", (_label, name) => {
+    expect(validateProfileDisplayName(name)).toMatchObject({ ok: false, error: "reserved" });
+  });
+
+  it.each([
+    "Москва", "Нестор", "Команда", "Νέστωρ", "Αθηνά", "ΑΘΗΝΑ", "ΝΙΚΟΣ",
+    "محمد", "हिन्दी", "한국어", "Müller", "José Martí",
+  ])("allows the international name %s", (name) => {
+    expect(validateProfileDisplayName(name)).toEqual({ ok: true, value: name });
+  });
+
   const cases: NameCase[] = [
     { label: "simple name", input: "Moon Walker", expected: { ok: true, value: "Moon Walker" } },
     { label: "trims edges", input: "  Zed  ", expected: { ok: true, value: "Zed" } },
