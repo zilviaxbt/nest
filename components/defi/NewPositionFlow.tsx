@@ -30,7 +30,12 @@ import {
   type LpToken,
   type PickSide,
 } from "./lp-shared";
-import { LiquidityDisclosure, LiquidityStatus } from "./LiquidityModal";
+import {
+  DECIMALS_FAILED_MESSAGE,
+  LiquidityDisclosure,
+  LiquidityRetryLine,
+  LiquidityStatus,
+} from "./LiquidityModal";
 import { PoolLiquidityChart } from "./PoolLiquidityChart";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
 
@@ -134,7 +139,11 @@ export function NewPositionFlow({
     return norm(pool.token0Address) === norm(tokenA.address) ? tokenB : tokenA;
   }, [pool, tokenA, tokenB]);
 
-  const depositDecimals = useLiquidityDecimals(depositA?.address, depositB?.address);
+  const {
+    decimals: depositDecimals,
+    failed: decimalsFailed,
+    retry: retryDecimals,
+  } = useLiquidityDecimals(depositA?.address, depositB?.address);
 
   const canContinue = Boolean(tokenA && tokenB && pool);
 
@@ -632,6 +641,10 @@ export function NewPositionFlow({
                   unlimited={unlimitedApproval}
                   onUnlimitedChange={setUnlimitedApproval}
                 />
+
+                {decimalsFailed && (
+                  <LiquidityRetryLine message={DECIMALS_FAILED_MESSAGE} onRetry={retryDecimals} />
+                )}
 
                 <button
                   type="button"

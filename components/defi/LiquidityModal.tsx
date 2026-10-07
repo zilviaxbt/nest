@@ -121,6 +121,36 @@ export function LiquidityDisclosure({
 }
 
 /**
+ * A read the action depends on failed: say which, and offer to read it again
+ * rather than leave a button disabled with no reason given. Shared with
+ * NewPositionFlow.
+ */
+export function LiquidityRetryLine({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    // Inline mono error per the input grammar — never a toast.
+    <p className="break-words text-center font-mono text-[11px] text-destructive">
+      {message}{" "}
+      <button
+        type="button"
+        onClick={onRetry}
+        className="text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
+        Retry
+      </button>
+    </p>
+  );
+}
+
+/** Shown under a deposit while useLiquidityDecimals has failed. */
+export const DECIMALS_FAILED_MESSAGE = "Could not read the token decimals.";
+
+/**
  * The status line, error line and transaction link under a liquidity action, as
  * liquidityStatusView decided them. Shared with NewPositionFlow.
  */
@@ -213,6 +243,10 @@ export function LiquidityModal({
   // Display only — the money path reads the tier off the pool itself. Null shows
   // as an em dash rather than claiming 0.30% for a pool that may charge otherwise.
   const [fee, setFee] = useState<number | null>(initialPool.fee);
+  // The v3 fee read failed, so positions cannot be matched to the pool; Retry
+  // bumps the attempt to read it again.
+  const [feeFailed, setFeeFailed] = useState(false);
+  const [feeAttempt, setFeeAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -283,7 +317,11 @@ export function LiquidityModal({
       : tokenA;
   }, [selectedPool, tokenA, tokenB]);
 
-  const depositDecimals = useLiquidityDecimals(depositA?.address, depositB?.address);
+  const {
+    decimals: depositDecimals,
+    failed: decimalsFailed,
+    retry: retryDecimals,
+  } = useLiquidityDecimals(depositA?.address, depositB?.address);
 
   const pool = selectedPool;
   // A pool from the second indexed v2 factory has no router here, so say so
@@ -292,16 +330,21 @@ export function LiquidityModal({
 
   useEffect(() => {
     let cancelled = false;
+    setFeeFailed(false);
     if (pool?.version === "v3") {
       setFee(null);
       void readPoolFee(pool.poolHash as Address)
         .then((value) => { if (!cancelled) setFee(value); })
-        .catch(() => { if (!cancelled) setFee(null); });
+        .catch(() => {
+          if (cancelled) return;
+          setFee(null);
+          setFeeFailed(true);
+        });
     } else {
       setFee(pool?.fee ?? null);
     }
     return () => { cancelled = true; };
-  }, [pool]);
+  }, [pool, feeAttempt]);
 
   const positionsRequest = useRef(0);
   const refreshPositions = useCallback(async () => {
@@ -725,6 +768,9 @@ export function LiquidityModal({
                     {UNSUPPORTED_DEX_MESSAGE}
                   </p>
                 )}
+                {decimalsFailed && (
+                  <LiquidityRetryLine message={DECIMALS_FAILED_MESSAGE} onRetry={retryDecimals} />
+                )}
                 <button
                   type="button"
                   disabled={
@@ -755,7 +801,16 @@ export function LiquidityModal({
             ) : (
               <>
                 {pool.version === "v3" ? (
-                  matchingPositions.length === 0 ? (
+                  feeFailed ? (
+                    // Without the tier the filter cannot tell this pool's NFTs
+                    // from another tier's, so say that instead of "No positions".
+                    <div className="rounded border border-border/60 bg-muted/25 px-5 py-10 text-center">
+                      <LiquidityRetryLine
+                        message="Could not read this pool's fee tier, so your positions can't be listed."
+                        onRetry={() => setFeeAttempt((n) => n + 1)}
+                      />
+                    </div>
+                  ) : matchingPositions.length === 0 ? (
                     <div className="rounded border border-border/60 bg-muted/25 px-5 py-10 text-center">
                       <div className="text-[15px] font-semibold mb-1">
                         No positions

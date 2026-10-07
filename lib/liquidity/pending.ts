@@ -127,10 +127,18 @@ export function assertNoPendingLiquidity(owner: string): void {
 
 const submissions = new Set<string>();
 
+/**
+ * A second send refused while the first is still open in the wallet. A wallet
+ * request that never settles (seen with some WalletConnect sessions) holds the
+ * reservation until the page that made it reloads, so the message says so.
+ */
+export const LIQUIDITY_BUSY_MESSAGE =
+  "A liquidity transaction is already open in your wallet. Finish it, or reload the page if it is stuck.";
+
 /** Reserve before opening the wallet; queued concurrent calls must not broadcast twice. */
 export async function withLiquiditySubmissionLock<T>(owner: string, submit: () => Promise<T>): Promise<T> {
   const key = `${RH_CHAIN_ID}:${owner.toLowerCase()}`;
-  const busy = () => new Error("A liquidity transaction is already awaiting wallet confirmation. Finish it before continuing.");
+  const busy = () => new Error(LIQUIDITY_BUSY_MESSAGE);
   if (submissions.has(key)) throw busy();
   submissions.add(key);
   try {

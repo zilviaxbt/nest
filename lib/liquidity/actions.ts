@@ -440,13 +440,20 @@ async function ensureApproval(
  * that are about to move funds must not.
  */
 export async function readPoolFee(poolAddress: Address): Promise<number> {
-  const fee = Number(
-    await publicClient().readContract({
+  let raw: unknown;
+  try {
+    raw = await publicClient().readContract({
       address: poolAddress,
       abi: V3_POOL_ABI,
       functionName: "fee",
-    }),
-  );
+    });
+  } catch {
+    // The house fail-closed message, not a raw viem dump in the modal.
+    throw new Error(
+      "Could not read this pool's fee tier, so nothing was submitted. Try again in a moment.",
+    );
+  }
+  const fee = Number(raw);
   if (!Number.isInteger(fee) || fee <= 0) {
     throw new Error(`Pool ${poolAddress} reported an unusable fee tier (${fee}).`);
   }
@@ -713,6 +720,10 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
   return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
 }
 
+/** A v3 withdrawal refused because the NFT does not belong to the selected pool. */
+export const POSITION_POOL_MISMATCH_MESSAGE =
+  "This position is in a different pool from the one selected, so nothing was submitted.";
+
 export type RemoveV3Params = {
   provider: EIP1193Provider;
   owner: Address;
@@ -740,12 +751,21 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     pct >= 100 ? liquidity : (liquidity * BigInt(pct)) / 100n;
   if (liq <= 0n) throw new Error("Nothing to remove");
 
-  const position = await publicClient().readContract({
-    address: V3_POSITION_MANAGER, abi: NFPM_ABI, functionName: "positions", args: [tokenId],
-  });
+  const position = await publicClient()
+    .readContract({
+      address: V3_POSITION_MANAGER, abi: NFPM_ABI, functionName: "positions", args: [tokenId],
+    })
+    .catch(() => {
+      throw new Error(
+        "Could not read this position, so nothing was submitted. Try again in a moment.",
+      );
+    });
   await assertPoolIdentity({
     version: "v3", poolAddress: params.poolAddress, tokenA: position[2], tokenB: position[3],
     fee: Number(position[4]), requireLiquidity: false,
+    // Not "a DEX this app cannot route to": the NFT is simply in another pool,
+    // usually another fee tier of the same pair.
+    mismatchMessage: POSITION_POOL_MISMATCH_MESSAGE,
   });
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
   const decreaseArgs = {
@@ -907,6 +927,8 @@ export async function assertPoolIdentity(opts: {
   fee?: number;
   /** Adds require an existing, funded pool; withdrawals only require identity. */
   requireLiquidity: boolean;
+  /** What to say when the factory resolves another pool (default UNSUPPORTED_DEX_MESSAGE). */
+  mismatchMessage?: string;
 }): Promise<void> {
   const client = publicClient();
   const { token0, token1 } = sortTokens(opts.tokenA, opts.tokenB);
@@ -944,7 +966,7 @@ export async function assertPoolIdentity(opts: {
     );
   }
   if (!sameAddress(resolved, opts.poolAddress)) {
-    throw new Error(UNSUPPORTED_DEX_MESSAGE);
+    throw new Error(opts.mismatchMessage ?? UNSUPPORTED_DEX_MESSAGE);
   }
   if (opts.requireLiquidity && opts.version === "v2") {
     let reserves: readonly [bigint, bigint, number];

@@ -72,18 +72,36 @@ export function useLiquidityTransaction(owner: string | null, { poll = true }: {
   return { pending, resolved, stuck: pending != null && stuckHash === pending.hash, clear };
 }
 
-/** Disclosures and sends use the same on-chain decimals, not indexed guesses. */
+/**
+ * Disclosures and sends use the same on-chain decimals, not indexed guesses.
+ *
+ * `decimals` stays null until both reads succeed, which keeps the deposit button
+ * disabled; `failed` says why it is disabled, and `retry` reads again (a failed
+ * read is never cached).
+ */
 export function useLiquidityDecimals(tokenA?: string, tokenB?: string) {
-  const [result, setResult] = useState<{ key: string; a: number; b: number } | null>(null);
+  const [result, setResult] = useState<
+    { key: string; a: number; b: number } | { key: string; failed: true } | null
+  >(null);
+  const [attempt, setAttempt] = useState(0);
   const key = `${tokenA?.toLowerCase()}:${tokenB?.toLowerCase()}`;
   useEffect(() => {
     let cancelled = false;
     if (tokenA && tokenB) {
       void Promise.all([tokenDecimals(tokenA as Address), tokenDecimals(tokenB as Address)])
         .then(([a, b]) => { if (!cancelled) setResult({ key, a, b }); })
-        .catch(() => { if (!cancelled) setResult(null); });
+        .catch(() => { if (!cancelled) setResult({ key, failed: true }); });
     }
     return () => { cancelled = true; };
-  }, [tokenA, tokenB, key]);
-  return result?.key === key ? result : null;
+  }, [tokenA, tokenB, key, attempt]);
+  const retry = useCallback(() => {
+    setResult(null);
+    setAttempt((n) => n + 1);
+  }, []);
+  const current = result?.key === key ? result : null;
+  return {
+    decimals: current && "a" in current ? current : null,
+    failed: current != null && "failed" in current,
+    retry,
+  };
 }

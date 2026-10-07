@@ -33,11 +33,13 @@ import {
   checkLiquidityTransaction,
   LIQUIDITY_DROPPED_HEAD_MARGIN_MS,
   LIQUIDITY_VERDICT_HOLD_MS,
+  POSITION_POOL_MISMATCH_MESSAGE,
   type V3Position,
   withdrawalDisclosure,
   type LiquidityReadClient,
 } from "./actions";
 import {
+  LIQUIDITY_BUSY_MESSAGE,
   LIQUIDITY_STUCK_AFTER_MS,
   LiquidityPendingError,
   readLiquidityTransaction,
@@ -246,7 +248,8 @@ describe("readPoolFee", () => {
     // could point a deposit at a different pool than the one displayed.
     const { client } = fakeClient({ fee: new Error("rpc down") });
     setLiquidityReadClient(client);
-    await expect(readPoolFee(POOL)).rejects.toThrow();
+    // In the house fail-closed words, not as a raw viem error.
+    await expect(readPoolFee(POOL)).rejects.toThrow(/could not read this pool's fee tier.*try again in a moment/i);
   });
 
   it("rejects an unusable fee", async () => {
@@ -911,7 +914,17 @@ describe("liquidity review regressions", () => {
     const { provider, sent } = fakeProvider(log);
     setLiquidityReadClient(client);
     await expect(removeV3Liquidity({ provider, owner: OWNER, tokenId: 1n, poolAddress: POOL, liquidity: 10n }))
-      .rejects.toThrow(UNSUPPORTED_DEX_MESSAGE);
+      .rejects.toThrow(POSITION_POOL_MISMATCH_MESSAGE);
+    expect(sent).toEqual([]);
+  });
+
+  it("reports a failed position read as retryable, before any pool lookup or send", async () => {
+    const { client, log } = fakeClient({ positions: new Error("HttpRequestError: 429") });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(removeV3Liquidity({ provider, owner: OWNER, tokenId: 1n, poolAddress: POOL, liquidity: 10n }))
+      .rejects.toThrow(/could not read this position.*try again in a moment/i);
+    expect(log).not.toContain("read:getPool");
     expect(sent).toEqual([]);
   });
 
@@ -954,7 +967,7 @@ describe("liquidity review regressions", () => {
       tokenA: TOKEN_A, tokenB: TOKEN_B, amountA: "1", amountB: "1", useNativeEth: false };
     const first = addLiquidity(params);
     await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
-    await expect(addLiquidity(params)).rejects.toThrow("already awaiting wallet confirmation");
+    await expect(addLiquidity(params)).rejects.toThrow(LIQUIDITY_BUSY_MESSAGE);
     broadcast(`0x${"34".repeat(32)}`);
     await first;
     expect(sent).toHaveBeenCalledTimes(1);
@@ -969,7 +982,7 @@ describe("liquidity review regressions", () => {
     const { client, log } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
     const { provider, sent } = fakeProvider(log);
     setLiquidityReadClient(client);
-    await expect(addLiquidity(addParams(provider))).rejects.toThrow("already awaiting wallet confirmation");
+    await expect(addLiquidity(addParams(provider))).rejects.toThrow(LIQUIDITY_BUSY_MESSAGE);
     expect(request).toHaveBeenCalledWith(
       expect.stringContaining(OWNER.toLowerCase()),
       { ifAvailable: true },
