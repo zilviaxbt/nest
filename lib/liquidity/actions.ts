@@ -40,6 +40,7 @@ import {
 
 import {
   assertNoPendingLiquidity,
+  isMoreSettled,
   LIQUIDITY_STUCK_AFTER_MS,
   LiquidityPendingError,
   readLiquidityTransaction,
@@ -300,8 +301,10 @@ export async function checkLiquidityTransaction(
  * Returns the suspicion to carry into the next poll.
  *
  * The record is re-read before the write: another tab may have ended it, or a
- * newer send replaced it, while this check's reads were out, and a stale answer
- * must not overwrite either.
+ * newer send replaced it, while this check's reads were out. A stale answer must
+ * not overwrite either, with one exception that follows the cross-tab merge rule:
+ * a receipt still outranks an ending that was only inferred (replaced, dropped,
+ * cleared by hand) for the same hash.
  */
 export async function advanceLiquidityTransaction(
   owner: string,
@@ -313,7 +316,12 @@ export async function advanceLiquidityTransaction(
   const result = await checkLiquidityTransaction(row, suspicion, now);
   if (result.row !== row) {
     const current = readLiquidityTransaction(owner);
-    if (current?.hash === row.hash && current.status === "pending") writeLiquidityTransaction(result.row);
+    if (
+      current?.hash === row.hash &&
+      (current.status === "pending" || isMoreSettled(result.row.status, current.status))
+    ) {
+      writeLiquidityTransaction(result.row);
+    }
   }
   return result.suspicion;
 }

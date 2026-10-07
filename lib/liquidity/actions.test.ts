@@ -1232,6 +1232,20 @@ describe("checkLiquidityTransaction", () => {
       expect(readLiquidityTransaction(OWNER)?.nonce).toBeUndefined();
     });
 
+    it("lets a receipt replace an ending another tab only inferred while the reads were out", async () => {
+      writeLiquidityTransaction(pendingRow());
+      chain({
+        receipt: () => {
+          // The user clears the record in another tab mid-read, but the chain
+          // has the receipt: the truth wins, as the cross-tab merge rule says.
+          writeLiquidityTransaction(pendingRow({ status: "cleared" }));
+          return { status: "success" };
+        },
+      });
+      await advanceLiquidityTransaction(OWNER, null, SENT_AT + LIQUIDITY_STUCK_AFTER_MS);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("confirmed");
+    });
+
     it("leaves an ended record alone and carries no suspicion", async () => {
       writeLiquidityTransaction(pendingRow({ status: "confirmed" }));
       const reads = chain({});

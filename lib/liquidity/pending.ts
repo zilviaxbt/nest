@@ -48,6 +48,11 @@ function settledness(status: LiquidityTransactionStatus): number {
   return status === "confirmed" || status === "reverted" ? 2 : 1;
 }
 
+/** True when `next` may replace `current` for the same hash; see settledness. */
+export function isMoreSettled(next: LiquidityTransactionStatus, current: LiquidityTransactionStatus): boolean {
+  return settledness(next) > settledness(current);
+}
+
 /**
  * A record still pending this long, with no verdict, may be stuck for good (a
  * wallet that returned a hash it never broadcast, a dropped transaction, a read
@@ -81,7 +86,7 @@ export function readLiquidityTransaction(owner: string): LiquidityTransaction | 
         const cached = memory.get(key);
         if (!cached || row.submittedAt > cached.submittedAt ||
             (row.submittedAt === cached.submittedAt && row.hash === cached.hash &&
-              settledness(row.status) > settledness(cached.status))) {
+              isMoreSettled(row.status, cached.status))) {
           memory.set(key, row);
         }
       }
