@@ -13,7 +13,19 @@ function isConcentrated(version: PairVersion): boolean {
 }
 
 /**
- * Symbols we treat as ~$1 stablecoins when auto-detecting a USD reference.
+ * Stablecoins whose ADDRESS on Robinhood Chain is documented by their issuer.
+ * Only these, plus operator-configured STABLECOIN_ADDRESSES, may be the stable
+ * side of the native/USD reference pool: anyone can deploy a token that calls
+ * itself USDC, nobody can deploy one at these addresses.
+ *  - USDG (Global Dollar, Paxos): 0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168,
+ *    listed for "Robinhood Mainnet" at docs.paxos.com/guides/stablecoin/usdg/mainnet.
+ */
+export const KNOWN_STABLECOIN_ADDRESSES: readonly string[] = ["0x5fc5360d0400a0fd4f2af552add042d716f1d168"];
+
+/**
+ * Symbols we treat as ~$1 stablecoins for listings (isStablecoin) and to widen
+ * the native/USD candidate query. A symbol alone never makes a pool the USD
+ * reference; see KNOWN_STABLECOIN_ADDRESSES.
  * Exported so the SQL-side listing rebuild binds the SAME list the in-process
  * isStablecoin() decision uses (one source of truth, no drift).
  */
@@ -116,6 +128,10 @@ export interface HistoricalValuation {
 export class PriceService {
   private readonly wnative: string;
   private readonly stablecoins: Set<string>;
+  /** Stable sides the native/USD reference may use: KNOWN_STABLECOIN_ADDRESSES ∪ configured. */
+  private readonly referenceStables: Set<string>;
+  /** V2/V3 factories a native/USD reference pool may come from (DexConfig.trustedFactories). */
+  private readonly trustedFactories: Set<string>;
   private readonly minLiquidityNative: number;
 
   private cachedNativeUsd: number | null = null;
@@ -181,6 +197,8 @@ export class PriceService {
   ) {
     this.wnative = dex.wrappedNative.toLowerCase();
     this.stablecoins = new Set(dex.stablecoins.map((s) => s.toLowerCase()));
+    this.referenceStables = new Set([...KNOWN_STABLECOIN_ADDRESSES, ...this.stablecoins]);
+    this.trustedFactories = new Set(dex.trustedFactories.map((f) => f.toLowerCase()));
     this.minLiquidityNative = dex.minLiquidityNative;
   }
 
@@ -419,17 +437,18 @@ export class PriceService {
     // 65MB spill) every 15s — and its LIMIT 128 by last_ts meant the deepest
     // WETH/stable pool only stayed eligible while it kept trading recently.
     // The stable-anchored query is a handful of index probes and has no LIMIT
-    // cliff. isStable() stays as a belt-and-braces re-check (memoized, free).
+    // cliff. The symbols only widen what it fetches: a candidate is judged by
+    // isReferenceCandidate, which a symbol cannot satisfy.
     let best: { ethUsd: number; depth: number; pool: string } | null = null;
     const candidates = await this.pairs.listStableCounterparties(
       this.wnative,
       [...STABLE_SYMBOLS],
-      [...this.stablecoins],
+      [...this.referenceStables],
     );
     for (const pair of candidates) {
       if (nowSec - pair.lastTs > MAX_REFERENCE_AGE_SEC) continue;
+      if (!this.isReferenceCandidate(pair)) continue;
       const stable = this.otherSide(pair, this.wnative);
-      if (!await this.isStable(stable)) continue;
 
       const wethReserve = await this.reserveOf(pair, this.wnative);
       const stableReserve = await this.reserveOf(pair, stable);
@@ -452,6 +471,20 @@ export class PriceService {
     this.cachedReferencePool = best?.pool.toLowerCase() ?? null;
     this.cachedNativeUsdAt = now;
     return this.cachedNativeUsd;
+  }
+
+  /**
+   * May this pool be the native/USD reference? Its stable side must be a
+   * stablecoin known by ADDRESS (KNOWN_STABLECOIN_ADDRESSES or configured), and
+   * the pool must have a trusted origin: a V2/V3 pool from a trusted factory,
+   * or a v4 pool, which only exists here through an allowlisted PoolManager's
+   * Initialize (V4PoolIndexer drops every other emitter). Without both, one
+   * counterfeit pool or one token named "USDC" could set the site-wide rate
+   * anywhere inside the plausibility band.
+   */
+  private isReferenceCandidate(pair: Pair): boolean {
+    if (!this.referenceStables.has(this.otherSide(pair, this.wnative))) return false;
+    return pair.version === "v4" || this.trustedFactories.has(pair.factory);
   }
 
   /**

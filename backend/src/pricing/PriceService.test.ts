@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Pair, Token } from "../types";
-import { PriceService } from "./PriceService";
+import { KNOWN_STABLECOIN_ADDRESSES, PriceService } from "./PriceService";
 
 /**
  * Regression cover for the token-metadata memo.
@@ -16,6 +16,8 @@ import { PriceService } from "./PriceService";
 
 const WETH = "0xeeee000000000000000000000000000000000000";
 const TOK = "0x1111000000000000000000000000000000000000";
+/** The factory of the fixture pools; trusted where a test needs a USD reference. */
+const FACTORY = "0xfac0000000000000000000000000000000000000";
 
 function token(address: string, symbol: string, decimals: number): Token {
   return {
@@ -57,7 +59,7 @@ function harness(seed: Token[]) {
         return store.get(address);
       },
     } as never,
-    { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
   );
   return { service, counts, store };
 }
@@ -125,7 +127,7 @@ describe("PriceService artifact-price guards", () => {
           pairs.filter((p) => p.token0 === addr || p.token1 === addr),
       } as never,
       { get: async (address: string) => store.get(address) } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0.001 } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0.001 } as never,
     );
   }
 
@@ -313,7 +315,7 @@ describe("PriceService recursion memo", () => {
         },
       } as never,
       { get: async (address: string) => token(address, "T", 18) } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
     );
     return { service, listCounts };
   }
@@ -384,7 +386,7 @@ describe("PriceService.getNativeUsd", () => {
         get: async (address: string) =>
           address === USDG ? token(USDG, "USDG", 6) : token(address, "WETH", 18),
       } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [USDG], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
     );
     return { service, callCount: () => calls };
   }
@@ -430,7 +432,7 @@ describe("PriceService.getNativeUsd", () => {
         get: async (address: string) =>
           address === USDG ? token(USDG, "USDG", 6) : token(address, "WETH", 18),
       } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [USDG], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
     );
     expect(await service.getNativeUsd()).toBe(2430);
   });
@@ -443,6 +445,97 @@ describe("PriceService.getNativeUsd", () => {
     expect(callCount()).toBe(1);
     expect(await service.getNativeUsd()).toBe(2500); // within TTL — cache hit
     expect(callCount()).toBe(1);
+  });
+});
+
+/**
+ * The native/USD reference reprices the whole site, and both halves of a pool's
+ * claim to it are free to forge: anyone can deploy a token named "USDC", and
+ * anyone can deploy a factory or a pool that reports one. So the stable side
+ * must be known by address and the pool must have a trusted origin.
+ */
+describe("PriceService.getNativeUsd reference provenance", () => {
+  const USDG = "0x5555000000000000000000000000000000000000"; // configured below
+  const FAKE_USDC = "0x6666000000000000000000000000000000000000"; // the symbol, not the coin
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pool = (address: string, over: Partial<Pair> = {}): Pair => ({
+    address,
+    token0: WETH,
+    token1: USDG,
+    factory: FACTORY,
+    createdBlock: 1,
+    reserve0: (10n * 10n ** 18n).toString(), // 10 WETH
+    reserve1: "24300000000", // 24,300 USDG at 6 decimals → 2430
+    version: "v2",
+    sqrtPriceX96: null,
+    feeTier: 3000,
+    lastBlock: 1,
+    lastTs: nowSec - 60,
+    ...over,
+  });
+  /** 1,000 WETH : 3,000,000 at 6 decimals → a deep, in-band, plausible 3000. */
+  const deep = { reserve0: (1000n * 10n ** 18n).toString(), reserve1: "3000000000000" };
+  const tokens = {
+    get: async (address: string) =>
+      address === USDG
+        ? token(USDG, "USDG", 6)
+        : address === FAKE_USDC
+          ? token(FAKE_USDC, "USDC", 6)
+          : address === KNOWN_STABLECOIN_ADDRESSES[0]
+            ? token(address, "USDG", 6)
+            : token(address, "WETH", 18),
+  } as never;
+  const service = (candidates: Pair[], dex: { stablecoins: string[]; trustedFactories: string[] }) =>
+    new PriceService({ listStableCounterparties: async () => candidates } as never, tokens, {
+      wrappedNative: WETH,
+      minLiquidityNative: 0,
+      ...dex,
+    } as never);
+  const configured = { stablecoins: [USDG], trustedFactories: [FACTORY] };
+
+  it("never elects a deeper pool whose stable side only carries a stable symbol", async () => {
+    const fake = pool("0xpfake00000000000000000000000000000000000", { ...deep, token1: FAKE_USDC });
+    const real = pool("0xpreal00000000000000000000000000000000000");
+    const s = service([fake, real], configured);
+    expect(await s.getNativeUsd()).toBe(2430);
+    expect(await s.nativeUsdReferencePool()).toBe("0xpreal00000000000000000000000000000000000");
+  });
+
+  it("never elects a deeper WETH/stable pool from a factory outside the trusted set", async () => {
+    const counterfeit = pool("0xpcntf00000000000000000000000000000000000", {
+      ...deep,
+      factory: "0xbad0000000000000000000000000000000000000",
+    });
+    const real = pool("0xpreal00000000000000000000000000000000000");
+    expect(await service([counterfeit, real], configured).getNativeUsd()).toBe(2430);
+  });
+
+  it("answers null rather than fall back to a pool that fails either rule", async () => {
+    const fake = pool("0xpfake00000000000000000000000000000000000", { token1: FAKE_USDC });
+    const untrusted = pool("0xpcntf00000000000000000000000000000000000", { factory: "0xbad0000000000000000000000000000000000000" });
+    const s = service([fake, untrusted], configured);
+    expect(await s.getNativeUsd()).toBeNull();
+    expect(await s.nativeUsdReferencePool()).toBeNull();
+  });
+
+  it("accepts the issuer-documented USDG and a v4 pool with nothing configured", async () => {
+    // A v4 pool exists only through an allowlisted PoolManager's Initialize;
+    // its `factory` column holds the hooks address, which is not a factory.
+    const usdg = KNOWN_STABLECOIN_ADDRESSES[0];
+    const v4 = pool("0xpv4000000000000000000000000000000000000", {
+      token0: usdg, // 0x5fc5… sorts below this suite's WETH
+      token1: WETH,
+      factory: "0x06a889870c8f83640d6816319f72e2aa579b6080",
+      version: "v4",
+      reserve0: "25000000000", // 25,000 USDG
+      reserve1: (10n * 10n ** 18n).toString(), // 10 WETH
+      // (20000 · 2^96)² · 10^(6−18) = 4e-4 WETH per USDG → 2500 USDG per WETH.
+      sqrtPriceX96: (20_000n * 2n ** 96n).toString(),
+      feeTier: 500,
+    });
+    const s = service([v4], { stablecoins: [], trustedFactories: [] });
+    expect(await s.getNativeUsd()).toBeCloseTo(2500, 6);
+    expect(await s.nativeUsdReferencePool()).toBe("0xpv4000000000000000000000000000000000000");
   });
 });
 
@@ -503,7 +596,7 @@ describe("PriceService recursion memo — route-dependency safety", () => {
         },
       } as never,
       { get: async (address: string) => token(address, "T", 18) } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
     );
     return { service, listCounts };
   }
@@ -546,7 +639,7 @@ describe("PriceService recursion memo — route-dependency safety", () => {
         },
       } as never,
       { get: async (address: string) => token(address, "T", 18) } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
     );
 
     expect(await service.tokenPriceNative(A)).toBeNull();
@@ -569,7 +662,7 @@ describe("PriceService.valueSwap with a historical context (refills)", () => {
         },
       } as never,
       { get: async (address: string) => (address === TOK ? token(TOK, "TOK", 6) : token(address, "WETH", 18)) } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
     );
   }
   // 0.5 WETH in, 1 TOK out against 1 WETH : 2 TOK reserves — on the reserve ratio.
@@ -626,14 +719,14 @@ describe("PriceService.nativeUsdReferencePool", () => {
       {
         get: async (address: string) => (address === USDG ? token(USDG, "USDG", 6) : token(address, "WETH", 18)),
       } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [USDG], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
     );
     expect(await service.nativeUsdReferencePool()).toBe("0xplive00000000000000000000000000000000000");
     candidates = [];
     const fresh = new PriceService(
       { listStableCounterparties: async () => candidates } as never,
       { get: async (address: string) => token(address, "WETH", 18) } as never,
-      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
     );
     expect(await fresh.nativeUsdReferencePool()).toBeNull();
   });
