@@ -233,7 +233,7 @@ function pipeline(env: ReturnType<typeof makeEnv>, client: IChainClient, logger:
   registry.register("UniswapV4PoolManager", UNISWAP_V4_POOL_MANAGER_ABI);
   const decoder = new LogDecoderService(registry, logger);
   const tokenMetadata = new TokenMetadataService(env.repos.tokens, {} as never, null, logger);
-  const pairService = new PairService(env.repos.pairs, tokenMetadata, {} as never, logger);
+  const pairService = new PairService(env.repos.pairs, tokenMetadata, {} as never, logger, { trustedFactories: [], mode: "observe" });
   const swapIndexer = new SwapIndexer(
     pairService,
     priceStub as never,
@@ -307,7 +307,7 @@ function makeReconciler(
     archive: env.repos.swapArchive,
     rates: over.rates ?? flatRates(),
     // Its own PairService over the shared store (knownAmong reads the cache, then pairs).
-    pairs: new PairService(env.repos.pairs, {} as never, {} as never, new NoopLogger()),
+    pairs: new PairService(env.repos.pairs, {} as never, {} as never, new NoopLogger(), { trustedFactories: [], mode: "observe" }),
     gaps: env.repos.ingestGaps,
     meta: env.repos.meta,
     managers: [MANAGER],

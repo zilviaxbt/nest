@@ -459,12 +459,11 @@ class PgPairRepository {
       `INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, pool_id, last_block, last_ts)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        ON CONFLICT (address) DO UPDATE SET
-         token0 = EXCLUDED.token0, token1 = EXCLUDED.token1,
-         factory = EXCLUDED.factory, version = EXCLUDED.version,
-         -- Keep a tier we already know if a later write cannot supply one.
-         fee_tier = COALESCE(EXCLUDED.fee_tier, pairs.fee_tier),
-         -- Same for the v4 PoolId — it never changes once known.
-         pool_id = COALESCE(EXCLUDED.pool_id, pairs.pool_id)`,
+         fee_tier = COALESCE(pairs.fee_tier, EXCLUDED.fee_tier),
+         pool_id = COALESCE(pairs.pool_id, EXCLUDED.pool_id)
+       WHERE pairs.token0 = EXCLUDED.token0 AND pairs.token1 = EXCLUDED.token1
+         AND pairs.factory = EXCLUDED.factory AND pairs.version = EXCLUDED.version
+         AND (pairs.pool_id IS NULL OR pairs.pool_id IS NOT DISTINCT FROM EXCLUDED.pool_id)`,
       [
         p.address.toLowerCase(),
         p.token0,
@@ -481,6 +480,16 @@ class PgPairRepository {
         p.lastTs,
       ],
     );
+  }
+  async fillMissingFactory(address: string, token0: string, token1: string, factory: string): Promise<boolean> {
+    this.byTokenCache.delete(token0.toLowerCase());
+    this.byTokenCache.delete(token1.toLowerCase());
+    const res = await this.exec.query(
+      `UPDATE pairs SET factory = $4
+       WHERE address = $1 AND factory = '' AND version = 'v2' AND token0 = $2 AND token1 = $3`,
+      [address.toLowerCase(), token0.toLowerCase(), token1.toLowerCase(), factory.toLowerCase()],
+    );
+    return (res.rowCount ?? 0) > 0;
   }
   async get(address: string): Promise<Pair | undefined> {
     const { rows } = await this.exec.query<PairRow>(`SELECT * FROM pairs WHERE address=$1`, [

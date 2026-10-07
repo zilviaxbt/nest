@@ -83,6 +83,7 @@ import {
   OpsNotifyConfigStore,
   PeakTracker,
   PairCacheReporter,
+  PoolProvenanceReporter,
   SqlConsole,
   bindOpsNotifyControl,
   buildOpsNotifyTransport,
@@ -423,6 +424,7 @@ export class Application {
       tokenMetadata,
       contracts,
       this.logger,
+      { trustedFactories: config.dex.trustedFactories, mode: config.dex.poolProvenance },
     );
     // Instant-pool launchpads (Pons, Party, Openfair) never emit TokenLaunched —
     // their launch IS the creation of a token/WETH pool from a registry factory.
@@ -1143,6 +1145,9 @@ export class Application {
           this.peakTracker,
           // Logs the pairs-by-token cache counters once a minute (silent on SQLite).
           new PairCacheReporter(this.repositories.pairs, this.logger),
+          // Logs the trusted factory set and DEX_POOL_PROVENANCE once, then the
+          // provenance counts by reason and factory at most every 10 minutes.
+          new PoolProvenanceReporter(pairService, this.logger),
           ...this.featureIndexers,
           this.monitoringServer,
           this.metricsHistory,

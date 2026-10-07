@@ -34,6 +34,10 @@ const SEL = {
   factory: "0xc45a0155",
   getReserves: "0x0902f1ac",
   slot0: "0x3850c7bd",
+  fee: "0xddca3f43",
+  balanceOf: "0x70a08231",
+  getPair: "0xe6a43905",
+  getPool: "0x1698ee82",
 } as const;
 
 interface RpcRequest {
@@ -476,16 +480,38 @@ describe("the negative caches stay empty when the provider, not the contract, fa
     return { advance: (ms: number) => (now += ms) };
   }
 
-  /** A V2 pool whose every read past token0/token1/factory answers `failure` while it is set. */
-  function poolServer(state: { failure: Answer | undefined }, seen: string[]): Handler {
+  /**
+   * A pool registered at FACTORY (getPair / getPool name it). While `failure`
+   * is set it answers every read in `failing` with it: by default every read
+   * past token0/token1/factory. `v3` makes it a concentrated-liquidity pool
+   * (getReserves reverts; slot0, fee and the token balances answer).
+   */
+  function poolServer(
+    state: { failure: Answer | undefined },
+    seen: string[],
+    opts: { failing?: ReadonlySet<string>; v3?: boolean } = {},
+  ): Handler {
+    const identity: ReadonlySet<string> = new Set([SEL.token0, SEL.token1, SEL.factory]);
     return (req) => {
       const sel = selectorOf(req);
       seen.push(sel);
+      const failing = opts.failing ? opts.failing.has(sel) : !identity.has(sel);
+      if (state.failure && failing) return state.failure(req);
       if (sel === SEL.token0) return result(req, abi.encode(["address"], [TOKEN]));
       if (sel === SEL.token1) return result(req, abi.encode(["address"], [OTHER]));
       if (sel === SEL.factory) return result(req, abi.encode(["address"], [FACTORY]));
-      if (state.failure) return state.failure(req);
-      if (sel === SEL.getReserves) return result(req, abi.encode(["uint112", "uint112", "uint32"], [10n, 20n, 1n]));
+      if (sel === SEL.getPair || sel === SEL.getPool) return result(req, abi.encode(["address"], [POOL]));
+      if (!opts.v3 && sel === SEL.getReserves) {
+        return result(req, abi.encode(["uint112", "uint112", "uint32"], [10n, 20n, 1n]));
+      }
+      if (opts.v3 && sel === SEL.slot0) {
+        return result(
+          req,
+          abi.encode(["uint160", "int24", "uint16", "uint16", "uint16", "uint8", "bool"], [2n ** 96n, 0n, 0n, 0n, 0n, 0n, true]),
+        );
+      }
+      if (opts.v3 && sel === SEL.fee) return result(req, abi.encode(["uint24"], [500n]));
+      if (opts.v3 && sel === SEL.balanceOf) return result(req, abi.encode(["uint256"], [5n]));
       return codeThreeRevert(req);
     };
   }
@@ -502,9 +528,48 @@ describe("the negative caches stay empty when the provider, not the contract, fa
       { ensure: async () => {} } as never,
       new Contracts(clientFor(urlOf(port), { maxRetries: 1 })),
       silentLogger,
+      { trustedFactories: [FACTORY], mode: "observe" },
     );
     return { service, store };
   }
+
+  const quota = rpcError({ code: -32005, message: "limit exceeded" });
+
+  it("PairService cools a pool down when factory() gets a quota answer, instead of storing an empty factory", async () => {
+    const { advance } = clock();
+    const state: { failure: Answer | undefined } = { failure: quota };
+    const seen: string[] = [];
+    const port = await startRpcServer(poolServer(state, seen, { failing: new Set([SEL.factory]) }));
+    const { service, store } = pairHarness(port);
+
+    expect(await service.ensure(POOL, 100, 1)).toBeUndefined();
+    expect(store.size).toBe(0);
+
+    state.failure = undefined;
+    advance(31_000);
+    const pair = await service.ensure(POOL, 101, 2);
+    expect(pair?.factory).toBe(FACTORY);
+    expect(store.get(POOL)?.factory).toBe(FACTORY);
+  });
+
+  it("PairService cools a V3 pool down when fee() gets a quota answer, instead of storing a null tier", async () => {
+    const { advance } = clock();
+    const state: { failure: Answer | undefined } = { failure: quota };
+    const seen: string[] = [];
+    const port = await startRpcServer(poolServer(state, seen, { failing: new Set([SEL.fee]), v3: true }));
+    const { service, store } = pairHarness(port);
+
+    expect(await service.ensure(POOL, 100, 1)).toBeUndefined();
+    expect(seen).toContain(SEL.fee);
+    expect(store.size).toBe(0);
+
+    state.failure = undefined;
+    advance(31_000);
+    const pair = await service.ensure(POOL, 101, 2);
+    expect(pair).toMatchObject({ version: "v3", feeTier: 500, factory: FACTORY });
+    // Registered by the fee-keyed getter, asked with the tier the pool reported.
+    expect(seen).toContain(SEL.getPool);
+  });
 
   it("PairService cools a pool down on a quota answer instead of marking it not-a-pair, then resolves it", async () => {
     const { advance } = clock();
