@@ -76,9 +76,9 @@ export interface RelationshipAggregatorConfig {
  * range stays queued and the next permitted pass resumes at exactly last+1 —
  * nothing is dropped, nothing is rewound. The gate covers the sweep's passes
  * (runOnce, and so every pass of runTick) ONLY:
- * aggregateRange() must stay ungated — its callers (history walker,
- * AddressBackfiller) invoke it exactly once for blocks they just inserted,
- * and a skipped call there would be a permanent undercount.
+ * aggregateRange() must stay ungated — its callers (the history walk's and
+ * the heals' hook, AddressBackfiller) invoke it exactly once for blocks they
+ * just inserted, and a skipped call there would be a permanent undercount.
  */
 export class RelationshipAggregator implements ILifecycle {
   private readonly logger: ILogger;

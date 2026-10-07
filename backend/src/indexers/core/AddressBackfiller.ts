@@ -97,11 +97,15 @@ function parseStatus(raw: string | undefined): AddressBackfillStatus {
  * only aggregate blocks nobody else has or will. That set is precisely the
  * blocks this job genuinely inserted (ingestBlock reported new — already-indexed
  * blocks were aggregated by whichever pass first inserted them) that sit at or
- * below the aggregator watermark read BEFORE ingestion began (the sweep passed
- * that range while it was empty and never re-visits; anything above it is the
- * sweep's to pick up when it arrives). Those blocks are aggregated as exact
- * contiguous runs, never as one min..max span — the discovered list is sparse,
- * and a span would re-sweep every already-aggregated block in the holes.
+ * below the aggregator watermark read inside that block's own commit, which
+ * takes turns with the sweep's passes (ingestBlock's onCoverage). The sweep
+ * passed those blocks while they were absent and never re-visits; anything
+ * above is the sweep's to pick up when it arrives, and it finds the block
+ * committed. One read before ingestion would race the sweep: a pass that
+ * advanced over a block while that block's RPC fetch was pending left it in
+ * neither set. Those blocks are aggregated as exact contiguous runs, never as
+ * one min..max span — the discovered list is sparse, and a span would
+ * re-sweep every already-aggregated block in the holes.
  */
 export class AddressBackfiller implements ILifecycle {
   private readonly logger: ILogger;

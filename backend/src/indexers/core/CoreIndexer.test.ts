@@ -964,6 +964,46 @@ describe("RelationshipAggregator", () => {
     env.db.close();
   });
 
+  it("counts a block healed above the watermark once, by the sweep, after the lag gate reopens", async () => {
+    // Recovery after a live-tail fast-forward: the sweep is lag-gated with
+    // its watermark below the owed range, and the healer (its own gate,
+    // checked every 5 s) heals part of that range first.
+    let head = 1_000; // 850 behind an explorer tail at 150: past the 500 pause line
+    const gateClient = { ...fakeClient({}), getBlockNumber: async () => head };
+    const hooked: Array<[number, number]> = [];
+    const { env, indexer } = makeIndexer({
+      onHistoryRangePersisted: async (from, to) => {
+        hooked.push([from, to]);
+        await agg.aggregateRange(from, to);
+      },
+    });
+    const agg = new RelationshipAggregator(env.explorer, gateClient, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 50);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    (indexer as unknown as WindowSeam).running = true;
+    const txCount = async () =>
+      (await env.explorer.relationships.outbound(WALLET_A, 10)).find((r) => r.dst === TOKEN)?.txCount ?? 0;
+
+    expect(await agg.runOnce()).toBe(0); // gated: the watermark stays at 50
+    expect(await indexer.healRange(100, 100)).toBe(true);
+    // Block 100 is above the watermark the heal read, so its hook leaves it to the sweep.
+    expect(hooked).toEqual([]);
+    expect(await txCount()).toBe(0);
+
+    head = 400; // 250 behind: still paused (sticky)
+    expect(await agg.runTick()).toBe(0);
+    head = 150; // within budget: the sweep resumes at 51, skips to block 100 and counts it
+    expect(await agg.runTick()).toBe(51);
+    expect(await txCount()).toBe(1);
+
+    // Nothing counts it again: a re-heal finds it indexed, and the sweep has passed it.
+    expect(await indexer.healRange(100, 100)).toBe(true);
+    expect(await agg.runTick()).toBe(0);
+    expect(hooked).toEqual([]);
+    expect(await txCount()).toBe(1);
+    env.db.close();
+  });
+
   it("caps every pass at 500 blocks and runs a tick's configured chunk as consecutive passes", async () => {
     const { env, client } = makeIndexer();
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 1_300);

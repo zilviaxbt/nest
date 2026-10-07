@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { RpcBlock, RpcReceipt } from "../../types";
 import { fakeClient, makeEnv } from "../../test/kit";
@@ -128,7 +128,7 @@ function makeFixture(blockNumbers: number[], discovered: number[]) {
     discoverTransactionBlocks: async () =>
       discovered.map((n) => ({ hash: `0xt${n}`, blockNumber: n })),
   };
-  return { env, indexer, aggregator, seam };
+  return { env, indexer, aggregator, seam, client };
 }
 
 async function txCountAtoB(env: ReturnType<typeof makeEnv>): Promise<number> {
@@ -181,5 +181,47 @@ describe("AddressBackfiller exactly-once aggregation", () => {
     await seam.runOne(WALLET_A);
     expect(await txCountAtoB(env)).toBe(1);
     expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(1);
+  });
+
+  it("repairs a block the sweep passed while that block's fetch was still pending, exactly once", async () => {
+    // The race a job-wide watermark read lost: the sweep advanced over the
+    // block between the job's start and the block's commit, so the block was
+    // neither swept nor repaired.
+    const { env, indexer, aggregator, seam, client } = makeFixture([100, 120], [100]);
+    await indexer.ingestBlock(120); // data ahead of the backfilled block
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 50);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+
+    let fetching!: () => void, release!: () => void;
+    const started = new Promise<void>((resolve) => { fetching = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetchBlock = client.getBlockWithTransactions.bind(client);
+    vi.spyOn(client, "getBlockWithTransactions").mockImplementation(async (n: number) => {
+      if (n === 100) {
+        fetching();
+        await gate;
+      }
+      return fetchBlock(n);
+    });
+    const job = seam.runOne(WALLET_A);
+    await started;
+
+    // The sweep passes block 100 while it is still absent: [51, 119] is an
+    // empty gap, so the pass jumps to 120 and covers [120, 150].
+    expect(await aggregator.runOnce()).toBe(31);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBe(150);
+    expect(await txCountAtoB(env)).toBe(1);
+
+    release();
+    await job;
+    // Block 100 committed behind the watermark its own commit read (150), so
+    // the job repaired it, once.
+    expect(await txCountAtoB(env)).toBe(2);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(2);
+
+    // Nothing counts it again: a re-run finds it indexed, and the sweep has passed it.
+    await seam.runOne(WALLET_A);
+    expect(await aggregator.runOnce()).toBe(0);
+    expect(await txCountAtoB(env)).toBe(2);
   });
 });
