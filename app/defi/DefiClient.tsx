@@ -247,6 +247,8 @@ export function DefiClient() {
   const [active, setActive] = useState<DefiPoolDto | null | undefined>(
     undefined
   );
+  /** The NFT a "Manage" click opened the modal for, so its Remove tab selects it. */
+  const [activePosition, setActivePosition] = useState<bigint | null>(null);
   const [positions, setPositions] = useState<V3Position[]>([]);
   const [walletOpen, setWalletOpen] = useState(false);
   const [tab, setTab] = useState<MainTab>("positions");
@@ -260,8 +262,14 @@ export function DefiClient() {
   const density = useEffectiveTableDensity();
 
   const openNewPosition = () => setActive(null);
-  const openPool = (pool: DefiPoolDto) => setActive(pool);
-  const closeModal = () => setActive(undefined);
+  const openPool = (pool: DefiPoolDto, tokenId: bigint | null = null) => {
+    setActivePosition(tokenId);
+    setActive(pool);
+  };
+  const closeModal = () => {
+    setActive(undefined);
+    setActivePosition(null);
+  };
 
   useEffect(() => {
     (async () => {
@@ -678,7 +686,7 @@ export function DefiClient() {
                   <button
                     key={String(pos.tokenId)}
                     type="button"
-                    onClick={() => pool && openPool(pool)}
+                    onClick={() => pool && openPool(pool, pos.tokenId)}
                     className="flex w-full items-center gap-3 rounded border border-border bg-card px-4 py-3 text-left transition-colors duration-150 hover:border-foreground/25 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   >
                     {pool ? (
@@ -1031,6 +1039,7 @@ export function DefiClient() {
         <LiquidityModal
           pool={active}
           pools={pools}
+          position={activePosition}
           holdings={holdings}
           holdingsLoading={holdingsLoading}
           onClose={closeModal}

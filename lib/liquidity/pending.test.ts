@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearStuckLiquidityTransaction,
+  isLiquidityTransactionStuck,
+  LIQUIDITY_DEADLINE_MARGIN_MS,
+  LIQUIDITY_DEADLINE_SECONDS,
   LIQUIDITY_STUCK_AFTER_MS,
+  liquidityDeadlineMs,
   readLiquidityTransaction,
   resetLiquidityTransactionsForTests,
   writeLiquidityTransaction,
@@ -46,7 +50,7 @@ describe("liquidity pending recovery", () => {
     expect(readLiquidityTransaction(owner)).toBeNull();
   });
 
-  it("rejects a stored row with an unknown status or a malformed nonce", () => {
+  it("rejects a stored row with an unknown status, a malformed nonce or a malformed deadline", () => {
     const owner = `0x${"12".repeat(20)}`;
     const base = { owner, hash: `0x${"12".repeat(32)}`, chainId: 4663, submittedAt: 1 };
     for (const bad of [
@@ -54,12 +58,15 @@ describe("liquidity pending recovery", () => {
       { ...base, status: "pending", nonce: -1 },
       { ...base, status: "pending", nonce: 1.5 },
       { ...base, status: "pending", nonce: "7" },
+      { ...base, status: "pending", deadline: 0 },
+      { ...base, status: "pending", deadline: 1.5 },
+      { ...base, status: "pending", deadline: "1201" },
     ]) {
       stubBrowser({ [key(owner)]: JSON.stringify(bad) });
       expect(readLiquidityTransaction(owner)).toBeNull();
     }
-    stubBrowser({ [key(owner)]: JSON.stringify({ ...base, status: "replaced", nonce: 7 }) });
-    expect(readLiquidityTransaction(owner)).toMatchObject({ status: "replaced", nonce: 7 });
+    stubBrowser({ [key(owner)]: JSON.stringify({ ...base, status: "replaced", nonce: 7, deadline: 1201 }) });
+    expect(readLiquidityTransaction(owner)).toMatchObject({ status: "replaced", nonce: 7, deadline: 1201 });
   });
 
   it("keeps a broadcast hash in memory when browser storage fails", () => {
@@ -102,9 +109,14 @@ describe("liquidity record endings across tabs", () => {
 
 describe("clearStuckLiquidityTransaction", () => {
   const owner = `0x${"56".repeat(20)}`;
+  const SENT_AT = 1_000_000_000_000;
+  const MINUTE = 60_000;
+  // Built at the send, as the module does, so its calldata runs out 20 minutes on.
   const row: LiquidityTransaction = {
-    owner, hash: `0x${"56".repeat(32)}`, chainId: 4663, submittedAt: 1_000, status: "pending",
+    owner, hash: `0x${"56".repeat(32)}`, chainId: 4663, submittedAt: SENT_AT, status: "pending",
+    deadline: SENT_AT / 1000 + LIQUIDITY_DEADLINE_SECONDS,
   };
+  const STUCK_AT = row.deadline! * 1000 + LIQUIDITY_DEADLINE_MARGIN_MS;
 
   it("refuses before the record has been pending for the stuck time", () => {
     writeLiquidityTransaction(row);
@@ -112,22 +124,63 @@ describe("clearStuckLiquidityTransaction", () => {
     expect(readLiquidityTransaction(owner)?.status).toBe("pending");
   });
 
+  it("refuses while the transaction's own deadline still lets it go through", () => {
+    // Ten minutes pending, but the router would still take the calldata for ten
+    // more: a wallet holding it behind an earlier transaction can still get it
+    // mined, and a second deposit sent after a clear would land beside it.
+    writeLiquidityTransaction(row);
+    expect(clearStuckLiquidityTransaction(owner, row.hash, SENT_AT + 10 * MINUTE)).toBe(false);
+    expect(clearStuckLiquidityTransaction(owner, row.hash, SENT_AT + 15 * MINUTE)).toBe(false);
+    expect(clearStuckLiquidityTransaction(owner, row.hash, STUCK_AT - 1)).toBe(false);
+    expect(readLiquidityTransaction(owner)?.status).toBe("pending");
+  });
+
   it("refuses a hash other than the pending one, so a stale click cannot clear a newer send", () => {
     writeLiquidityTransaction(row);
     const other = `0x${"78".repeat(32)}`;
-    expect(clearStuckLiquidityTransaction(owner, other, row.submittedAt + LIQUIDITY_STUCK_AFTER_MS)).toBe(false);
+    expect(clearStuckLiquidityTransaction(owner, other, STUCK_AT)).toBe(false);
     expect(readLiquidityTransaction(owner)?.status).toBe("pending");
   });
 
   it("refuses a record that already ended", () => {
     writeLiquidityTransaction({ ...row, status: "confirmed" });
-    expect(clearStuckLiquidityTransaction(owner, row.hash, row.submittedAt + LIQUIDITY_STUCK_AFTER_MS)).toBe(false);
+    expect(clearStuckLiquidityTransaction(owner, row.hash, STUCK_AT)).toBe(false);
     expect(readLiquidityTransaction(owner)?.status).toBe("confirmed");
   });
 
   it("ends a stuck record as cleared, which stops it blocking sends", () => {
     writeLiquidityTransaction(row);
-    expect(clearStuckLiquidityTransaction(owner, row.hash, row.submittedAt + LIQUIDITY_STUCK_AFTER_MS)).toBe(true);
+    expect(clearStuckLiquidityTransaction(owner, row.hash, STUCK_AT)).toBe(true);
     expect(readLiquidityTransaction(owner)?.status).toBe("cleared");
+  });
+});
+
+describe("isLiquidityTransactionStuck", () => {
+  const SENT_AT = 1_000_000_000_000;
+  const MINUTE = 60_000;
+  const row = (over: Partial<LiquidityTransaction> = {}): LiquidityTransaction => ({
+    owner: `0x${"9a".repeat(20)}`, hash: `0x${"9a".repeat(32)}`, chainId: 4663, submittedAt: SENT_AT,
+    status: "pending", ...over,
+  });
+
+  it("goes by the deadline the calldata carries", () => {
+    // Built five minutes before the send (an approval in between): the calldata
+    // runs out fifteen minutes after the send, not twenty.
+    const early = row({ deadline: SENT_AT / 1000 + LIQUIDITY_DEADLINE_SECONDS - 300 });
+    expect(liquidityDeadlineMs(early)).toBe(SENT_AT + 15 * MINUTE);
+    expect(isLiquidityTransactionStuck(early, SENT_AT + 17 * MINUTE - 1)).toBe(false);
+    expect(isLiquidityTransactionStuck(early, SENT_AT + 17 * MINUTE)).toBe(true);
+  });
+
+  it("never calls a record stuck before ten minutes, even when its deadline has passed", () => {
+    const expired = row({ deadline: SENT_AT / 1000 - 60 });
+    expect(isLiquidityTransactionStuck(expired, SENT_AT + LIQUIDITY_STUCK_AFTER_MS - 1)).toBe(false);
+    expect(isLiquidityTransactionStuck(expired, SENT_AT + LIQUIDITY_STUCK_AFTER_MS)).toBe(true);
+  });
+
+  it("gives a row stored without a deadline the latest one it can have had", () => {
+    expect(liquidityDeadlineMs(row())).toBe(SENT_AT + LIQUIDITY_DEADLINE_SECONDS * 1000);
+    expect(isLiquidityTransactionStuck(row(), SENT_AT + 22 * MINUTE - 1)).toBe(false);
+    expect(isLiquidityTransactionStuck(row(), SENT_AT + 22 * MINUTE)).toBe(true);
   });
 });

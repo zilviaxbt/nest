@@ -6,11 +6,12 @@ import { usePoll } from "@/lib/hooks/usePoll";
 import { advanceLiquidityTransaction, tokenDecimals, type LiquiditySuspicion } from "./actions";
 import {
   clearStuckLiquidityTransaction,
-  LIQUIDITY_STUCK_AFTER_MS,
+  isLiquidityTransactionStuck,
   LIQUIDITY_TRANSACTION_EVENT,
   readLiquidityTransaction,
 } from "./pending";
 import {
+  acknowledgeLiquidityTracking,
   NO_LIQUIDITY_TRACKING,
   nextLiquidityTracking,
   trackedLiquidityTransactions,
@@ -24,9 +25,11 @@ const RECEIPT_POLL_MS = 3_000;
  *
  * `pending` is the record that blocks sends, until a receipt, a replacement or a
  * clear ends it. `resolved` is an ended record this surface watched while it was
- * pending; one that ended before the surface opened is never reported again.
- * `stuck` turns on once a pending record is ten minutes old, and `clear` then
- * lets the user end it by hand.
+ * pending; one that ended before the surface opened is never reported again, and
+ * `acknowledge` (called when the user starts another action or resets the form)
+ * stops reporting the current one. `stuck` turns on once a pending record is
+ * ten minutes old and past its own deadline (isLiquidityTransactionStuck), and
+ * `clear` then lets the user end it by hand.
  *
  * Pass `poll: false` while the surface's own send is still waiting on its
  * receipt, which polls the same hash on its own.
@@ -58,7 +61,7 @@ export function useLiquidityTransaction(owner: string | null, { poll = true }: {
       if (row?.status !== "pending") return;
       const now = Date.now();
       // Before the reads, so a hung read RPC cannot hold back the way out.
-      if (now - row.submittedAt >= LIQUIDITY_STUCK_AFTER_MS) setStuckHash(row.hash);
+      if (isLiquidityTransactionStuck(row, now)) setStuckHash(row.hash);
       suspicion.current = await advanceLiquidityTransaction(key, suspicion.current, now);
     },
     { intervalMs: RECEIPT_POLL_MS, enabled: pending != null && poll },
@@ -68,8 +71,9 @@ export function useLiquidityTransaction(owner: string | null, { poll = true }: {
   const clear = useCallback(() => {
     if (key && pendingHash) clearStuckLiquidityTransaction(key, pendingHash);
   }, [key, pendingHash]);
+  const acknowledge = useCallback(() => setTracking(acknowledgeLiquidityTracking), []);
 
-  return { pending, resolved, stuck: pending != null && stuckHash === pending.hash, clear };
+  return { pending, resolved, stuck: pending != null && stuckHash === pending.hash, clear, acknowledge };
 }
 
 /**

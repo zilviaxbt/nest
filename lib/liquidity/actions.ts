@@ -40,8 +40,10 @@ import {
 
 import {
   assertNoPendingLiquidity,
+  isLiquidityTransactionStuck,
   isMoreSettled,
-  LIQUIDITY_STUCK_AFTER_MS,
+  LIQUIDITY_DEADLINE_SECONDS,
+  liquidityDeadlineMs,
   LiquidityPendingError,
   readLiquidityTransaction,
   writeLiquidityTransaction,
@@ -183,7 +185,9 @@ type ReceiptRead =
  * transaction was sent. A stalled or lagging read node (this chain's recurring
  * incident) answers "not found" for a transaction it simply has not reached, so
  * "dropped" also requires the node's latest block to be this much newer than the
- * submission. The margin also absorbs a browser clock running a little slow.
+ * submission. That comparison is against this browser's clock, so the anchor that
+ * holds whatever the clock says is the other one: the node's head must also be
+ * past the transaction's own deadline (see checkLiquidityTransaction).
  */
 export const LIQUIDITY_DROPPED_HEAD_MARGIN_MS = 2 * 60_000;
 
@@ -223,12 +227,17 @@ async function readReceipt(client: LiquidityReadClient, hash: `0x${string}`): Pr
  *    another transaction took its slot and this one can never be mined. That is
  *    what a wallet's speed-up or cancel does. The nonce is read off the
  *    transaction itself, so it is only known once a node has returned it.
- *  - "dropped": the node still has no record of the hash LIQUIDITY_STUCK_AFTER_MS
- *    after it was sent, while its own head is past the send time (see
- *    LIQUIDITY_DROPPED_HEAD_MARGIN_MS). On this chain it is likely the usual way a
- *    speed-up or cancel ends a record: Nitro nodes forward transactions to the
- *    sequencer instead of keeping a public mempool, so an unmined transaction,
- *    and with it its nonce, is rarely visible.
+ *  - "dropped": the node still has no record of the hash once the record is stuck
+ *    (isLiquidityTransactionStuck), while its own head is past both the send time
+ *    (see LIQUIDITY_DROPPED_HEAD_MARGIN_MS) and the transaction's own deadline.
+ *    Past the deadline the router or position manager refuses the calldata in any
+ *    later block, so the original can no longer go through whoever still holds
+ *    it, and a node at that head has seen every block it could have gone through
+ *    in. That check is chain time against the calldata's own value, so neither a
+ *    slow browser clock nor a stalled node can end a record early. On this chain
+ *    it is likely the usual way a speed-up or cancel ends a record: Nitro nodes
+ *    forward transactions to the sequencer instead of keeping a public mempool,
+ *    so an unmined transaction, and with it its nonce, is rarely visible.
  *
  * Either reading must hold for LIQUIDITY_VERDICT_HOLD_MS, and the receipt is read
  * once more just before the record ends. The caller keeps `suspicion` between
@@ -273,8 +282,13 @@ export async function checkLiquidityTransaction(
   if (
     !kind &&
     found === false &&
-    now - row.submittedAt >= LIQUIDITY_STUCK_AFTER_MS &&
-    (await headIsPast(client, row.submittedAt + LIQUIDITY_DROPPED_HEAD_MARGIN_MS)) === true
+    isLiquidityTransactionStuck(row, now) &&
+    // A head second past the deadline: the contracts accept it while
+    // block.timestamp <= deadline.
+    (await headIsPast(
+      client,
+      Math.max(row.submittedAt + LIQUIDITY_DROPPED_HEAD_MARGIN_MS, liquidityDeadlineMs(row) + 1000),
+    )) === true
   ) {
     kind = "dropped";
   }
@@ -326,17 +340,27 @@ export async function advanceLiquidityTransaction(
   return result.suspicion;
 }
 
+/** The deadline for calldata built now, in unix seconds; it goes into the calldata and onto the record. */
+function liquidityDeadline(): bigint {
+  return BigInt(Math.floor(Date.now() / 1000) + LIQUIDITY_DEADLINE_SECONDS);
+}
+
 async function submitLiquidityTransaction(
   provider: EIP1193Provider,
   owner: Address,
   to: Address,
   data: `0x${string}`,
+  /** The deadline encoded in `data`, recorded so tracking knows when it can no longer go through. */
+  deadline: bigint,
   value?: bigint,
   onBroadcast?: (hash: `0x${string}`) => void,
 ): Promise<`0x${string}`> {
   return withLiquiditySubmissionLock(owner, async () => {
     const hash = await sendTx(provider, owner, to, data, value);
-    const row = { owner, hash, chainId: RH_CHAIN_ID, submittedAt: Date.now(), status: "pending" as const };
+    const row = {
+      owner, hash, chainId: RH_CHAIN_ID, submittedAt: Date.now(), status: "pending" as const,
+      deadline: Number(deadline),
+    };
     writeLiquidityTransaction(row);
     try { onBroadcast?.(hash); } catch { /* Keep tracking the broadcast even if a UI callback fails. */ }
     try {
@@ -601,7 +625,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
   const amtB = parseLiquidityAmount(amountB, decimalsB);
   if (amtA <= 0n || amtB <= 0n) throw new Error("Enter amounts for both tokens");
 
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const deadline = liquidityDeadline();
   const minBps = minBpsFor(slippageBps);
 
   if (version === "v3") {
@@ -688,7 +712,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
       });
     }
 
-    return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, value, params.onBroadcast);
+    return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, deadline, value, params.onBroadcast);
   }
 
   // V2
@@ -717,7 +741,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
       functionName: "addLiquidityETH",
       args: [token, tokenAmt, tokenMin, ethMin, owner, deadline],
     });
-    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, ethAmt, params.onBroadcast);
+    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, ethAmt, params.onBroadcast);
   }
 
   await ensureApproval(provider, owner, tokenA, V2_ROUTER, amtA, approvalMode);
@@ -727,7 +751,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     functionName: "addLiquidity",
     args: [tokenA, tokenB, amtA, amtB, amountAMin, amountBMin, owner, deadline],
   });
-  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
+  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, undefined, params.onBroadcast);
 }
 
 /** A v3 withdrawal refused because the NFT does not belong to the selected pool. */
@@ -777,7 +801,7 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     // usually another fee tier of the same pair.
     mismatchMessage: POSITION_POOL_MISMATCH_MESSAGE,
   });
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const deadline = liquidityDeadline();
   const decreaseArgs = {
     tokenId,
     liquidity: liq,
@@ -840,7 +864,7 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     functionName: "multicall",
     args: [[decreaseData, collectData]],
   });
-  return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, undefined, params.onBroadcast);
+  return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, deadline, undefined, params.onBroadcast);
 }
 
 export type RemoveV2Params = {
@@ -1057,7 +1081,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
   });
 
   await ensureApproval(provider, owner, pair, V2_ROUTER, liq, approvalMode);
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const deadline = liquidityDeadline();
   const aIsWeth = tokenA.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const bIsWeth = tokenB.toLowerCase() === WETH_ADDRESS.toLowerCase();
 
@@ -1078,7 +1102,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
       functionName: "removeLiquidityETH",
       args: [token, liq, amountTokenMin, amountEthMin, owner, deadline],
     });
-    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
+    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, undefined, params.onBroadcast);
   }
 
   // removeLiquidity's minimums follow the (tokenA, tokenB) argument order, which
@@ -1097,7 +1121,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
       deadline,
     ],
   });
-  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
+  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, undefined, params.onBroadcast);
 }
 
 /**

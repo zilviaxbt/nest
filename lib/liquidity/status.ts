@@ -40,6 +40,33 @@ export function nextLiquidityTracking(
 }
 
 /**
+ * Stops reporting the record's ending once the surface has moved on from it: its
+ * user started another action or reset the form. Until then the ending stood in
+ * for whatever the surface said next, so a deposit rejected in the wallet right
+ * after a confirmed one read "Transaction confirmed" with the old link. A record
+ * still pending stays watched; its ending is news whenever it comes.
+ */
+export function acknowledgeLiquidityTracking(prev: LiquidityTracking): LiquidityTracking {
+  const record = prev.record;
+  if (!record || record.status === "pending" || !prev.watched.includes(record.hash)) return prev;
+  return { ...prev, watched: prev.watched.filter((hash) => hash !== record.hash) };
+}
+
+/**
+ * True when a form should clear the amounts it sent as `sentHash`, because that
+ * transaction ended in a way that means it went through or may have: confirmed,
+ * replaced (a wallet speed-up is a copy of it), not found, or cleared by a user
+ * told to check their wallet first. A direct success clears them the same way;
+ * only a revert, which moved nothing, keeps them for a retry. Without this, a
+ * deposit that confirmed after its receipt wait ran out left its amounts in
+ * place and Add enabled, one click from a second deposit.
+ */
+export function clearsSentAmounts(ended: LiquidityTransaction | null, sentHash: string | null): boolean {
+  return ended != null && sentHash != null && ended.hash === sentHash &&
+    ended.status !== "pending" && ended.status !== "reverted";
+}
+
+/**
  * The record that blocks sends, and the ended record worth reporting. An ended
  * record this surface never saw pending (one that ended before the surface
  * opened) is neither: showing it would put a stale "Transaction confirmed" and
@@ -90,10 +117,13 @@ export type LiquidityStatusView = {
  *   own hash is linked (never an older stored one).
  * - Otherwise a pending record speaks, from this tab or another, and links its
  *   hash until it ends.
- * - An ended record speaks only if this surface watched it pending and its own
- *   flow has not already reported that hash ("Liquidity added" stands as is).
+ * - An ended record speaks only if this surface watched it pending, its own
+ *   flow has not already reported that hash ("Liquidity added" stands as is),
+ *   and its user has not moved on since (acknowledgeLiquidityTracking).
  * - A reverted, replaced or dropped ending goes on the error line; success tone
  *   is for confirmations (docs/AURORA.md, UI-state tier).
+ * - The surface's own error is never dropped: it is newer than any ending still
+ *   reported, so it takes the error line.
  */
 export function liquidityStatusView(input: LiquidityStatusInput): LiquidityStatusView {
   const quiet = { canClear: false, confirmedHash: null };
@@ -111,18 +141,19 @@ export function liquidityStatusView(input: LiquidityStatusInput): LiquidityStatu
   }
   const ended = input.resolved;
   if (ended && (input.handoff || ended.hash !== input.txHash)) {
+    const own = input.error;
     switch (ended.status) {
       case "confirmed":
-        return { message: LIQUIDITY_STATUS_COPY.confirmed, error: null, hash: ended.hash, canClear: false, confirmedHash: ended.hash };
+        return { message: LIQUIDITY_STATUS_COPY.confirmed, error: own, hash: ended.hash, canClear: false, confirmedHash: ended.hash };
       case "reverted":
-        return { message: null, error: LIQUIDITY_STATUS_COPY.reverted, hash: ended.hash, ...quiet };
+        return { message: null, error: own ?? LIQUIDITY_STATUS_COPY.reverted, hash: ended.hash, ...quiet };
       case "replaced":
-        return { message: null, error: LIQUIDITY_STATUS_COPY.replaced, hash: null, ...quiet };
+        return { message: null, error: own ?? LIQUIDITY_STATUS_COPY.replaced, hash: null, ...quiet };
       case "dropped":
-        return { message: null, error: LIQUIDITY_STATUS_COPY.dropped, hash: null, ...quiet };
+        return { message: null, error: own ?? LIQUIDITY_STATUS_COPY.dropped, hash: null, ...quiet };
       default:
         // Cleared by the user, who has just been told to check their wallet.
-        return { message: null, error: null, hash: null, ...quiet };
+        return { message: null, error: own, hash: null, ...quiet };
     }
   }
   return {

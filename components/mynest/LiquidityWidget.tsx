@@ -120,7 +120,13 @@ export function LiquidityWidget() {
   const [positions, setPositions] = useState<V3Position[]>([]);
   const [tab, setTab] = useState<Tab>("pools");
   const [active, setActive] = useState<DefiPoolDto | undefined>(undefined);
+  /** The NFT a "Manage" click opened the modal for, so its Remove tab selects it. */
+  const [activePosition, setActivePosition] = useState<bigint | null>(null);
   const [walletOpen, setWalletOpen] = useState(false);
+  const openPool = (pool: DefiPoolDto, tokenId: bigint | null = null) => {
+    setActivePosition(tokenId);
+    setActive(pool);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -300,7 +306,7 @@ export function LiquidityWidget() {
                     <button
                       key={String(pos.tokenId)}
                       type="button"
-                      onClick={() => pool && setActive(pool)}
+                      onClick={() => pool && openPool(pool, pos.tokenId)}
                       className="rgl-no-drag flex min-h-[24px] w-full flex-1 items-center gap-2 border-b border-border/40 px-1 text-left font-mono text-[11px] transition-colors last:border-0 hover:bg-primary/5"
                     >
                       {pool ? (
@@ -365,7 +371,7 @@ export function LiquidityWidget() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setActive(pool)}
+                    onClick={() => openPool(pool)}
                     className="rgl-no-drag shrink-0 rounded-sm border border-primary/40 px-1.5 py-0.5 font-sans text-[10px] font-medium text-primary transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 hover:bg-primary/10"
                   >
                     Add
@@ -381,9 +387,13 @@ export function LiquidityWidget() {
         <LiquidityModal
           pool={active}
           pools={pools}
+          position={activePosition}
           holdings={holdings}
           holdingsLoading={holdingsLoading}
-          onClose={() => setActive(undefined)}
+          onClose={() => {
+            setActive(undefined);
+            setActivePosition(null);
+          }}
         />
       ) : null}
 

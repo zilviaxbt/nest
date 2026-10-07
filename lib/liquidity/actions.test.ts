@@ -37,9 +37,12 @@ import {
   type V3Position,
   withdrawalDisclosure,
   type LiquidityReadClient,
+  type LiquiditySuspicion,
 } from "./actions";
 import {
   LIQUIDITY_BUSY_MESSAGE,
+  LIQUIDITY_DEADLINE_MARGIN_MS,
+  LIQUIDITY_DEADLINE_SECONDS,
   LIQUIDITY_STUCK_AFTER_MS,
   LiquidityPendingError,
   readLiquidityTransaction,
@@ -648,6 +651,11 @@ describe("removeV2Liquidity", () => {
       expect.any(BigInt),
     ]);
   });
+
+  it("records the deadline its calldata carries, so tracking knows when it runs out", async () => {
+    const call = await removeAndDecode({ ...reserves, token0: TOKEN_A }, { tokenA: TOKEN_A, tokenB: TOKEN_B });
+    expect(readLiquidityTransaction(OWNER)?.deadline).toBe(Number(call.args[6] as bigint));
+  });
 });
 
 describe("addLiquidity", () => {
@@ -1036,6 +1044,11 @@ describe("checkLiquidityTransaction", () => {
   const unmined = (nonce: number) => () => ({ hash: HASH, nonce, blockNumber: null });
   /** A current node: its head is the moment of the poll. */
   const currentHead = (now: number) => () => Math.floor(now / 1000);
+  /**
+   * When pendingRow() (no stored deadline, so the latest one it can have had)
+   * becomes stuck: its deadline, plus the margin for a fast browser clock.
+   */
+  const STUCK_AT = SENT_AT + LIQUIDITY_DEADLINE_SECONDS * 1000 + LIQUIDITY_DEADLINE_MARGIN_MS;
 
   /**
    * The chain as the poll sees it. Each answer is a value or a thrower, so a test
@@ -1159,16 +1172,101 @@ describe("checkLiquidityTransaction", () => {
   });
 
   it("waits the full stuck time before it suspects a hash nobody has seen", async () => {
-    const now = SENT_AT + LIQUIDITY_STUCK_AFTER_MS - 1;
-    const reads = chain({ headSeconds: currentHead(now) });
-    const result = await checkLiquidityTransaction(pendingRow(), null, now);
-    expect(result.row.status).toBe("pending");
-    expect(result.suspicion).toBeNull();
-    expect(reads).not.toContain("head");
+    for (const now of [SENT_AT + LIQUIDITY_STUCK_AFTER_MS - 1, STUCK_AT - 1]) {
+      const reads = chain({ headSeconds: currentHead(now) });
+      const result = await checkLiquidityTransaction(pendingRow(), null, now);
+      expect(result.row.status).toBe("pending");
+      expect(result.suspicion).toBeNull();
+      expect(reads).not.toContain("head");
+    }
+  });
+
+  it("keeps a deposit pending while its own deadline still lets it go through", async () => {
+    // A real v2 deposit through the module, with an unlimited allowance standing,
+    // whose receipt never shows up: the wallet holds it behind an earlier
+    // transaction, so no node has it yet. Its calldata stays valid for 20 minutes.
+    vi.useFakeTimers();
+    vi.setSystemTime(SENT_AT);
+    const { client, log } = fakeClient({
+      decimals: 18, getPair: POOL, getReserves: [10n ** 21n, 10n ** 21n, 0], allowance: maxUint256,
+    });
+    client.getTransactionReceipt = (async () => notFound.receipt()) as unknown as LiquidityReadClient["getTransactionReceipt"];
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    const deposit = addLiquidity({
+      provider, owner: OWNER, version: "v2", poolAddress: POOL, tokenA: TOKEN_A, tokenB: TOKEN_B,
+      amountA: "1", amountB: "1", useNativeEth: false, approvalMode: "unlimited",
+    });
+    const handedOff = expect(deposit).rejects.toBeInstanceOf(LiquidityPendingError);
+    await vi.runAllTimersAsync();
+    await handedOff;
+    vi.useRealTimers();
+    const deadline = Number(decodeRouterCall(sent[0]).args[7] as bigint);
+    expect(readLiquidityTransaction(OWNER)).toMatchObject({ status: "pending", submittedAt: SENT_AT, deadline });
+    expect(deadline * 1000).toBe(SENT_AT + 20 * MINUTE);
+
+    // A current node with no record of the hash. Ending the record ten minutes in
+    // re-enabled Add, and with the allowance standing a second deposit went
+    // through beside the first once the wallet sent it.
+    let suspicion: LiquiditySuspicion | null = null;
+    for (const at of [10 * MINUTE, 10 * MINUTE + LIQUIDITY_VERDICT_HOLD_MS, 15 * MINUTE, 20 * MINUTE + LIQUIDITY_VERDICT_HOLD_MS]) {
+      chain({ headSeconds: currentHead(SENT_AT + at) });
+      suspicion = await advanceLiquidityTransaction(OWNER, suspicion, SENT_AT + at);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("pending");
+    }
+    expect(suspicion).toBeNull();
+
+    // Past the deadline by this browser's clock and on the node's head, the
+    // calldata can never go through, and the record ends as before.
+    const stuckAt = deadline * 1000 + LIQUIDITY_DEADLINE_MARGIN_MS;
+    chain({ headSeconds: currentHead(stuckAt) });
+    suspicion = await advanceLiquidityTransaction(OWNER, suspicion, stuckAt);
+    chain({ headSeconds: currentHead(stuckAt + LIQUIDITY_VERDICT_HOLD_MS) });
+    await advanceLiquidityTransaction(OWNER, suspicion, stuckAt + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(readLiquidityTransaction(OWNER)?.status).toBe("dropped");
+  });
+
+  it("keeps a record with a known, unused nonce pending until its deadline has passed", async () => {
+    // Nonce 7 is still free (the count is 7), so the hash can still be mined.
+    const row = pendingRow({ nonce: 7, deadline: SENT_AT / 1000 + LIQUIDITY_DEADLINE_SECONDS });
+    let suspicion: LiquiditySuspicion | null = null;
+    for (const at of [SENT_AT + 10 * MINUTE, SENT_AT + 10 * MINUTE + LIQUIDITY_VERDICT_HOLD_MS]) {
+      chain({ count: () => 7, headSeconds: currentHead(at) });
+      const result = await checkLiquidityTransaction(row, suspicion, at);
+      expect(result.row.status).toBe("pending");
+      suspicion = result.suspicion;
+    }
+    expect(suspicion).toBeNull();
+    // Past the deadline the router refuses the calldata whatever the nonce, so
+    // the free slot no longer means it can go through.
+    chain({ count: () => 7, headSeconds: currentHead(STUCK_AT) });
+    const first = await checkLiquidityTransaction(row, null, STUCK_AT);
+    chain({ count: () => 7, headSeconds: currentHead(STUCK_AT + LIQUIDITY_VERDICT_HOLD_MS) });
+    expect((await checkLiquidityTransaction(row, first.suspicion, STUCK_AT + LIQUIDITY_VERDICT_HOLD_MS)).row.status)
+      .toBe("dropped");
+  });
+
+  it("never drops a mined hash on a stalled node, whatever the browser clock says", async () => {
+    // The browser clock runs five minutes slow, so the record dates the send five
+    // minutes early, and the read node stalled a minute before the real send: it
+    // has not reached the block the deposit went into. Measured against the
+    // browser clock, its head looked past the send.
+    const realSend = SENT_AT;
+    const browserSend = realSend - 5 * MINUTE;
+    const row = pendingRow({ submittedAt: browserSend, deadline: browserSend / 1000 + LIQUIDITY_DEADLINE_SECONDS });
+    const frozenHead = () => Math.floor((realSend - MINUTE) / 1000);
+    let suspicion: LiquiditySuspicion | null = null;
+    for (const minutes of [10, 10.5, 30, 60, 24 * 60]) {
+      chain({ headSeconds: frozenHead });
+      const result = await checkLiquidityTransaction(row, suspicion, browserSend + minutes * MINUTE);
+      expect(result.row.status).toBe("pending");
+      suspicion = result.suspicion;
+    }
+    expect(suspicion).toBeNull();
   });
 
   it("ends a record as dropped once a current node has held no record of it for the hold time", async () => {
-    const at = SENT_AT + LIQUIDITY_STUCK_AFTER_MS;
+    const at = STUCK_AT;
     chain({ headSeconds: currentHead(at) });
     const first = await checkLiquidityTransaction(pendingRow(), null, at);
     expect(first.row.status).toBe("pending");

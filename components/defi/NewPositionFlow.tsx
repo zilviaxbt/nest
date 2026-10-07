@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Address } from "viem";
 import { useLiquidityDecimals, useLiquidityTransaction } from "@/lib/liquidity/hooks";
 import { LiquidityPendingError } from "@/lib/liquidity/pending";
-import { LIQUIDITY_STATUS_COPY, liquidityStatusView } from "@/lib/liquidity/status";
+import { clearsSentAmounts, LIQUIDITY_STATUS_COPY, liquidityStatusView } from "@/lib/liquidity/status";
 import { useWallet } from "@/lib/wallet/context";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
@@ -74,6 +74,8 @@ export function NewPositionFlow({
   const [handoff, setHandoff] = useState(false);
   const [walletOpen, setWalletOpen] = useState(false);
   const [unlimitedApproval, setUnlimitedApproval] = useState(false);
+  // The deposit the typed amounts were last broadcast in; see LiquidityModal.
+  const sentDeposit = useRef<string | null>(null);
 
   const tracking = useLiquidityTransaction(address, { poll: !busy });
   const pending = tracking.pending != null;
@@ -112,7 +114,19 @@ export function NewPositionFlow({
     setAmount0("");
     setAmount1("");
     setQuoted(null);
+    sentDeposit.current = null;
   }, [tokenA, tokenB, pools]);
+
+  // A deposit sent from this form ended in a way that means it went through, or
+  // may have; see LiquidityModal.
+  const trackedEnding = tracking.resolved;
+  useEffect(() => {
+    if (!clearsSentAmounts(trackedEnding, sentDeposit.current)) return;
+    sentDeposit.current = null;
+    setAmount0("");
+    setAmount1("");
+    setQuoted(null);
+  }, [trackedEnding]);
 
   const pool = selectedPool;
 
@@ -177,6 +191,9 @@ export function NewPositionFlow({
     setHandoff(false);
     setPickSide(null);
     setUnlimitedApproval(false);
+    sentDeposit.current = null;
+    // Starting over: the last transaction's ending must not greet the next pair.
+    tracking.acknowledge();
   };
 
   const selectToken = (t: LpToken) => {
@@ -231,6 +248,8 @@ export function NewPositionFlow({
     setStatus("Confirm in your wallet…");
     setTxHash(null);
     setHandoff(false);
+    // See LiquidityModal.beginAction.
+    tracking.acknowledge();
     try {
       const hash = await addLiquidity({
         provider: walletProvider,
@@ -243,6 +262,7 @@ export function NewPositionFlow({
         amountB: amount1,
         useNativeEth: true,
         onBroadcast: (hash) => {
+          sentDeposit.current = hash;
           setTxHash(hash);
           setStatus(LIQUIDITY_STATUS_COPY.pending);
         },

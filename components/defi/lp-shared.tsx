@@ -5,7 +5,7 @@ import type { CSSProperties } from "react";
 import Image from "next/image";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 import { formatTokenBalance, tokenAccentTriple, tokenAvatarLetter } from "@/lib/format";
-import { WETH_ADDRESS } from "@/lib/liquidity/constants";
+import { V3_FACTORY, v3PoolAddress, WETH_ADDRESS } from "@/lib/liquidity/constants";
 import { knownTokenLogo, ETH_LOGO } from "@/lib/known-token-logos";
 import type { WalletHolding } from "@/lib/swap/hooks/useWalletBalances";
 
@@ -458,25 +458,93 @@ export function findPoolsForPair(
 }
 
 /**
- * The indexed pool a v3 position NFT belongs to, for the "Manage" entry points.
+ * The pool a v3 position NFT belongs to, for the "Manage" entry points.
  *
  * The position manager resolves a position's pool from (token0, token1, fee), so
- * the pair alone does not identify it: a pair can trade in several v3 fee tiers
- * and in v2 as well. LiquidityModal lists only the opened pool's own tier, so
- * opening another tier hides the very position that was clicked. Prefers the v3
- * pool at the position's fee, then any v3 pool for the pair, then any pool for
- * the pair; within each step the deepest pool wins, as in findPoolsForPair.
+ * the pair alone does not identify it: a pair can trade in several v3 fee tiers,
+ * in v2, and in another DEX's pool at the same tier. LiquidityModal lists only
+ * the opened pool's own tier, and a removal is refused for any pool but the
+ * NFT's own, so opening anything else hides the very position that was clicked.
+ *
+ * The pool is matched by its address (v3PoolAddress), not by version and fee.
+ * The list holds only the top pools by liquidity, so when the NFT's own pool is
+ * not in it, this still returns that pool: labelled like the pair's listed pools,
+ * with no reserves or volume, since none are known. Undefined only when nothing
+ * for the pair is listed.
  */
 export function poolForPosition(
   pools: DefiPoolDto[],
   position: { token0: string; token1: string; fee: number },
 ): DefiPoolDto | undefined {
   const pair = findPoolsForPair(pools, position.token0, position.token1);
-  return (
-    pair.find((p) => p.version === "v3" && p.fee === position.fee) ??
-    pair.find((p) => p.version === "v3") ??
-    pair[0]
-  );
+  const like = pair[0];
+  if (!like) return undefined;
+  let address: string;
+  try {
+    address = v3PoolAddress(position.token0, position.token1, position.fee);
+  } catch {
+    return undefined;
+  }
+  const listed = pair.find((p) => norm(p.poolHash) === norm(address));
+  if (listed) return listed;
+  return {
+    ...like,
+    poolHash: address,
+    fee: position.fee,
+    version: "v3",
+    factory: V3_FACTORY,
+    tvl: 0,
+    volume24h: 0,
+    volume30d: 0,
+    apr: 0,
+    reserve0: 0,
+    reserve1: 0,
+  };
+}
+
+/** `pools` plus each of `extra` it leaves out, matched by pool address. */
+export function withPools(
+  pools: DefiPoolDto[],
+  ...extra: (DefiPoolDto | null | undefined)[]
+): DefiPoolDto[] {
+  let out = pools;
+  for (const p of extra) {
+    if (p && !out.some((q) => norm(q.poolHash) === norm(p.poolHash))) out = [...out, p];
+  }
+  return out;
+}
+
+/**
+ * The pool a liquidity modal has selected after its pair or pool list changes.
+ *
+ * While the pair is the same the selection stays, even when a refresh leaves it
+ * out of the list: My Nest's widget re-fetches the top pools every minute, and
+ * switching there to another of the pair's pools would put the typed amounts
+ * into a tier or version the user never picked. A send checks the pool on chain
+ * anyway. A new pair starts on its deepest listed pool.
+ */
+export function nextSelectedPool(
+  prev: DefiPoolDto | null,
+  pools: DefiPoolDto[],
+  a: string,
+  b: string,
+): DefiPoolDto | null {
+  if (prev && findPoolsForPair([prev], a, b).length > 0) return prev;
+  return findPoolsForPair(pools, a, b)[0] ?? null;
+}
+
+/**
+ * The NFT the Remove tab selects once its list changes: the one already selected
+ * while it is still listed, else the one "Manage" was clicked on, else the first.
+ */
+export function nextSelectedPosition(
+  previous: bigint | null,
+  listed: readonly { tokenId: bigint }[],
+  wanted: bigint | null,
+): bigint | null {
+  if (previous != null && listed.some((p) => p.tokenId === previous)) return previous;
+  if (wanted != null && listed.some((p) => p.tokenId === wanted)) return wanted;
+  return listed[0]?.tokenId ?? null;
 }
 
 export function tokenFromPoolSide(pool: DefiPoolDto, side: 0 | 1): LpToken {

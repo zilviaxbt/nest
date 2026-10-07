@@ -5,6 +5,7 @@ import type { Address } from "viem";
 import { useLiquidityDecimals, useLiquidityTransaction } from "@/lib/liquidity/hooks";
 import { LiquidityPendingError } from "@/lib/liquidity/pending";
 import {
+  clearsSentAmounts,
   LIQUIDITY_STATUS_COPY,
   liquidityStatusView,
   type LiquidityStatusView,
@@ -44,9 +45,12 @@ import {
   TokenAvatar,
   TokenPickerSheet,
   findPoolsForPair,
+  nextSelectedPool,
+  nextSelectedPosition,
   norm,
   tokenFromPoolSide,
   tokensFromPools,
+  withPools,
   type LpToken,
   type PickSide,
 } from "./lp-shared";
@@ -205,6 +209,7 @@ export function LiquidityStatus({
 export function LiquidityModal({
   pool: initialPool,
   pools,
+  position,
   holdings: holdingsProp,
   holdingsLoading: holdingsLoadingProp,
   onClose,
@@ -212,6 +217,8 @@ export function LiquidityModal({
   /** Prefill a pool to manage. */
   pool: DefiPoolDto;
   pools: DefiPoolDto[];
+  /** The NFT "Manage" was clicked on; the Remove tab selects it once it is listed. */
+  position?: bigint | null;
   /** Prefetched wallet holdings from the parent page (preferred). */
   holdings?: WalletHolding[];
   holdingsLoading?: boolean;
@@ -259,6 +266,8 @@ export function LiquidityModal({
   const [removePct, setRemovePct] = useState(100);
   const [selectedPos, setSelectedPos] = useState<bigint | null>(null);
   const [unlimitedApproval, setUnlimitedApproval] = useState(false);
+  // The deposit the typed amounts were last broadcast in (see clearsSentAmounts).
+  const sentDeposit = useRef<string | null>(null);
 
   // The send in flight waits on its own receipt, so tracking polls only after.
   const tracking = useLiquidityTransaction(address, { poll: !busy });
@@ -278,37 +287,45 @@ export function LiquidityModal({
 
   const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
+  // The fee pills also offer the pool the modal opened on and the one selected
+  // when the list leaves them out: "Manage" opens an NFT's own tier even when only
+  // another tier is listed (poolForPosition), and a refresh can drop either.
   const pairPools = useMemo(() => {
     if (!tokenA || !tokenB) return [];
-    return findPoolsForPair(pools, tokenA.address, tokenB.address);
-  }, [pools, tokenA, tokenB]);
+    return findPoolsForPair(withPools(pools, initialPool, selectedPool), tokenA.address, tokenB.address);
+  }, [pools, initialPool, selectedPool, tokenA, tokenB]);
 
+  // The selection follows the pair, never a refresh of the list (nextSelectedPool).
   useEffect(() => {
-    if (!tokenA || !tokenB) {
-      setSelectedPool(null);
-      return;
-    }
-    const matches = findPoolsForPair(pools, tokenA.address, tokenB.address);
-    if (matches.length === 0) {
-      setSelectedPool(null);
-      return;
-    }
-    setSelectedPool((prev) => {
-      if (prev && matches.some((m) => m.poolHash === prev.poolHash)) return prev;
-      return matches[0];
-    });
+    setSelectedPool((prev) =>
+      tokenA && tokenB ? nextSelectedPool(prev, pools, tokenA.address, tokenB.address) : null,
+    );
   }, [tokenA, tokenB, pools]);
 
   // A new pair starts with no amounts. Keyed on the pair alone, not the pool
   // list: My Nest's widget re-fetches its pools every minute, and clearing on that
   // refresh wiped typed amounts and the chosen NFT while the modal stayed open (on
-  // staging the first NFT was then silently re-chosen). The chosen NFT needs no
-  // reset here: the effect below re-checks it whenever the pool's positions change.
+  // staging the first NFT was then silently re-chosen). Neither the pool nor the
+  // chosen NFT changes on a refresh: the effect above keeps the pool, and the one
+  // below re-checks the NFT whenever the pool's positions change.
   useEffect(() => {
     setAmount0("");
     setAmount1("");
     setQuoted(null);
+    sentDeposit.current = null;
   }, [tokenA, tokenB]);
+
+  // A deposit sent from this form ended in a way that means it went through, or
+  // may have: clear its amounts as a direct success does, so Add is not left one
+  // click from a second deposit once a handed-off send confirms.
+  const trackedEnding = tracking.resolved;
+  useEffect(() => {
+    if (!clearsSentAmounts(trackedEnding, sentDeposit.current)) return;
+    sentDeposit.current = null;
+    setAmount0("");
+    setAmount1("");
+    setQuoted(null);
+  }, [trackedEnding]);
 
   const depositA = useMemo(() => {
     if (!selectedPool || !tokenA || !tokenB) return tokenA;
@@ -392,11 +409,12 @@ export function LiquidityModal({
     return positionsForPool(positions, pool.token0Address, pool.token1Address, fee);
   }, [positions, positionsOwner, address, pool, fee]);
 
+  // Prefers the NFT "Manage" was clicked on over the first one listed: with two
+  // NFTs in one tier, "Remove 100%" otherwise exited the other one.
+  const wantedPosition = position ?? null;
   useEffect(() => {
-    setSelectedPos((previous) => matchingPositions.some((p) => p.tokenId === previous)
-      ? previous
-      : matchingPositions[0]?.tokenId ?? null);
-  }, [matchingPositions]);
+    setSelectedPos((previous) => nextSelectedPosition(previous, matchingPositions, wantedPosition));
+  }, [matchingPositions, wantedPosition]);
 
   const addRows = useMemo<DisclosureRow[]>(() => {
     if (!pool || !depositA || !depositB || !depositDecimals) return [];
@@ -472,6 +490,8 @@ export function LiquidityModal({
     setStatus("Confirm in your wallet…");
     setTxHash(null);
     setHandoff(false);
+    // The last transaction's ending has been seen; it must not speak for this action.
+    tracking.acknowledge();
   };
   const onBroadcast = (hash: `0x${string}`) => {
     setTxHash(hash);
@@ -506,7 +526,10 @@ export function LiquidityModal({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
-        onBroadcast,
+        onBroadcast: (hash) => {
+          sentDeposit.current = hash;
+          onBroadcast(hash);
+        },
         // Passed explicitly, not left to defaults: these are the two numbers the
         // summary above the button promised, so they have to be the same numbers.
         slippageBps: DEFAULT_SLIPPAGE_BPS,
