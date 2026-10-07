@@ -75,6 +75,8 @@ function makeService(repos: IRepositories, dexOver: Partial<DexConfig> = {}): An
   const dex: DexConfig = {
     factories: [],
     v3Factories: [],
+    trustedFactories: [],
+    poolProvenance: "observe",
     v3RefreshIntervalMs: 0,
     v3RefreshMaxPools: 0,
     v4PoolManagers: [],

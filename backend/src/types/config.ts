@@ -227,13 +227,31 @@ export interface V4SwapReconcileConfig {
   readonly trailingBlocks: number;
 }
 
+/**
+ * DEX_POOL_PROVENANCE: what V2/V3 pool discovery does with a pool whose
+ * provenance it cannot establish (see PairService). `observe` stores the pool
+ * as before and counts it; `enforce` drops it. A pool that is proven
+ * inconsistent is dropped in both modes.
+ */
+export type PoolProvenanceMode = "observe" | "enforce";
+
 /** DEX / token addresses discovered for the chain. Never hardcoded in logic. */
 export interface DexConfig {
-  /** Uniswap-V2-compatible factory addresses to track (lowercased). */
+  /** Uniswap-V2-compatible factory addresses (lowercased). Part of {@link trustedFactories}. */
   readonly factories: string[];
-  /** Uniswap-V3-compatible factory addresses (lowercased). Informational: V3 pools
-   * are discovered from their own Swap/Mint/Burn events regardless of factory. */
+  /** Uniswap-V3-compatible factory addresses (lowercased). Part of {@link trustedFactories}. */
   readonly v3Factories: string[];
+  /**
+   * Every factory whose pool registrations discovery trusts, lowercased and
+   * de-duplicated: DEX_FACTORY_ADDRESSES, DEX_V3_FACTORY_ADDRESSES, the
+   * launchpad registry's pool factories and DEX_TRUSTED_FACTORY_ADDRESSES.
+   * A PairCreated log emitted by one of these registers a pool on its own; a
+   * pool found any other way must name one of these as its factory and be
+   * registered there before it counts as trusted.
+   */
+  readonly trustedFactories: string[];
+  /** DEX_POOL_PROVENANCE (default `observe`). */
+  readonly poolProvenance: PoolProvenanceMode;
   /** How often to refresh V3 pool TVL/price from chain (ms). */
   readonly v3RefreshIntervalMs: number;
   /** Max V3 pools (most-recently-active first) to refresh each cycle. */

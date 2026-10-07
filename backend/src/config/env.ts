@@ -1,10 +1,11 @@
 import { config as loadDotenv } from "dotenv";
 
 import { TELEGRAM_BOT_USERNAME_RE, resolveExternalChannels } from "../alerts/externalChannels";
+import { LAUNCHPADS } from "../launchpads/registry";
 import { parseDiscordWebhookUrl } from "../notify/discordWebhookApi";
 import { decodeSecretBoxKey } from "../notify/secretBox";
 import { TELEGRAM_CHAT_ID_RE, parseTelegramBotToken } from "../notify/telegramApi";
-import type { AppConfig, LogLevel, NestRole, OpsNotifyWireFormat } from "../types";
+import type { AppConfig, LogLevel, NestRole, OpsNotifyWireFormat, PoolProvenanceMode } from "../types";
 
 /**
  * Loads and validates configuration from the environment exactly once.
@@ -272,6 +273,17 @@ function parseLogLevel(fallback: LogLevel): LogLevel {
   return raw as LogLevel;
 }
 
+/**
+ * DEX_POOL_PROVENANCE, default `observe`. A typo must not silently pick a
+ * mode: either one would be wrong for the operator who meant the other.
+ */
+function parsePoolProvenance(): PoolProvenanceMode {
+  const raw = process.env.DEX_POOL_PROVENANCE?.trim().toLowerCase();
+  if (!raw) return "observe";
+  if (raw === "observe" || raw === "enforce") return raw;
+  throw new Error(`DEX_POOL_PROVENANCE must be one of observe, enforce, got ${quoteRejected(raw)}`);
+}
+
 export interface LoadConfigResult {
   readonly config: AppConfig;
   /** Non-fatal warnings surfaced during load (logged after the logger exists). */
@@ -311,11 +323,29 @@ export function loadConfig(): LoadConfigResult {
     );
   }
 
+  // The trusted factory set is a union so that no factory the code already
+  // knows about can drop out of it through a missing .env line. The launchpad
+  // registry's pool factories (Pons, Party, Openfair) live only in code, and the
+  // V3 list used to be documentation only; leaving either out would reject every
+  // new pad launch pool or every new V3 pool.
   const factories = parseAddressList("DEX_FACTORY_ADDRESSES");
-  if (factories.length === 0) {
+  const v3Factories = parseAddressList("DEX_V3_FACTORY_ADDRESSES");
+  const trustedFactories = [
+    ...new Set([
+      ...factories,
+      ...v3Factories,
+      ...LAUNCHPADS.flatMap((pad) => pad.poolFactories.map((f) => f.toLowerCase())),
+      ...parseAddressList("DEX_TRUSTED_FACTORY_ADDRESSES"),
+    ]),
+  ];
+  const poolProvenance = parsePoolProvenance();
+  if (trustedFactories.length === 0) {
     warnings.push(
-      "DEX_FACTORY_ADDRESSES is empty — new V2/V3 pool discovery is disabled " +
-        "for both PairCreated and swap/sync events. Configure trusted factories.",
+      "No trusted DEX factory is configured (DEX_FACTORY_ADDRESSES, DEX_V3_FACTORY_ADDRESSES, " +
+        "DEX_TRUSTED_FACTORY_ADDRESSES and the launchpad registry are all empty) — " +
+        (poolProvenance === "enforce"
+          ? "with DEX_POOL_PROVENANCE=enforce no new V2/V3 pool will be discovered."
+          : "every newly discovered V2/V3 pool will be counted as untrusted."),
     );
   }
 
@@ -492,7 +522,9 @@ export function loadConfig(): LoadConfigResult {
     },
     dex: {
       factories,
-      v3Factories: parseAddressList("DEX_V3_FACTORY_ADDRESSES"),
+      v3Factories,
+      trustedFactories,
+      poolProvenance,
       v3RefreshIntervalMs: Math.max(5000, parseInteger("V3_REFRESH_INTERVAL_MS", 20000)),
       v3RefreshMaxPools: Math.max(0, parseInteger("V3_REFRESH_MAX_POOLS", 200)),
       // V4 singleton PoolManagers (pools.trade et al). Empty = v4 ingestion

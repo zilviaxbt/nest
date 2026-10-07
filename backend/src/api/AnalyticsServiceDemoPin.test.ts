@@ -46,6 +46,8 @@ function service(rows: TraderLeaderboardRow[]): AnalyticsService {
   const dex = {
     factories: [],
     v3Factories: [],
+    trustedFactories: [],
+    poolProvenance: "observe",
     v3RefreshIntervalMs: 0,
     v3RefreshMaxPools: 0,
     v4PoolManagers: [],

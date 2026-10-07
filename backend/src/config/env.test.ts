@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveExternalChannels } from "../alerts/externalChannels";
+import { LAUNCHPADS } from "../launchpads/registry";
 import {
   ALERTS_DISCORD_USERNAME_DEFAULT,
   API_RATE_LIMIT_AUTHED_RPM_DEFAULT,
@@ -77,6 +78,10 @@ const TOUCHED = [
   "TOKEN_METADATA_SWEEP",
   "API_RATE_LIMIT_RPM",
   "API_RATE_LIMIT_AUTHED_RPM",
+  "DEX_FACTORY_ADDRESSES",
+  "DEX_V3_FACTORY_ADDRESSES",
+  "DEX_TRUSTED_FACTORY_ADDRESSES",
+  "DEX_POOL_PROVENANCE",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -153,6 +158,10 @@ function setEnv(overrides: Record<string, string> = {}): void {
     TOKEN_METADATA_SWEEP: "",
     API_RATE_LIMIT_RPM: "",
     API_RATE_LIMIT_AUTHED_RPM: "",
+    DEX_FACTORY_ADDRESSES: "",
+    DEX_V3_FACTORY_ADDRESSES: "",
+    DEX_TRUSTED_FACTORY_ADDRESSES: "",
+    DEX_POOL_PROVENANCE: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -379,6 +388,85 @@ describe("explorer fast-forward tripwire (loadConfig)", () => {
       EXPLORER_BACKFILL_BLOCKS: "5000",
     });
     expect(() => loadConfig()).not.toThrow();
+  });
+});
+
+/**
+ * Pool discovery treats the trusted factory set as a security boundary, so a
+ * factory the code already knows must never drop out of it through a missing
+ * .env line, and the provenance mode must never be guessed from a typo.
+ */
+describe("trusted DEX factories and DEX_POOL_PROVENANCE (loadConfig)", () => {
+  const V2_A = "0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f";
+  const V2_B = "0xfc2e4da3edb2e18100473339c763705d263d20a9";
+  const V3 = "0x1f7d7550b1b028f7571e69a784071f0205fd2efa";
+  const EXTRA = "0xe0c4ceb92d08ca985bb70fe0a22feb121a9854a8";
+  const PAD_POOL_FACTORIES = LAUNCHPADS.flatMap((pad) => pad.poolFactories);
+
+  it("unites both DEX lists, every launchpad pool factory and the extra list, lowercased and once each", () => {
+    setEnv({
+      DEX_FACTORY_ADDRESSES: `${V2_A.toUpperCase()},${V2_B}`,
+      DEX_V3_FACTORY_ADDRESSES: V3,
+      DEX_TRUSTED_FACTORY_ADDRESSES: `${EXTRA}, ${V2_A}`,
+    });
+    const { dex } = loadConfig().config;
+    expect(dex.trustedFactories).toEqual([V2_A, V2_B, V3, ...PAD_POOL_FACTORIES, EXTRA]);
+    // The source lists keep their own meaning (labels, metrics).
+    expect(dex.factories).toEqual([V2_A, V2_B]);
+    expect(dex.v3Factories).toEqual([V3]);
+  });
+
+  it("includes the V3 factory and the Pons, Party and Openfair pool factories", () => {
+    setEnv({ DEX_FACTORY_ADDRESSES: V2_A, DEX_V3_FACTORY_ADDRESSES: V3 });
+    const { trustedFactories } = loadConfig().config.dex;
+    expect(trustedFactories).toContain(V3);
+    expect(trustedFactories).toEqual(
+      expect.arrayContaining([
+        "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd",
+        "0xe51960f1b45f1c9fb6d166e6a884f866fc70433b",
+        "0x1ac9db4a2608ba45d6127b1737949b51bb54b7f3",
+      ]),
+    );
+  });
+
+  it("still trusts the launchpad pool factories with every list unset, so it does not warn", () => {
+    setEnv();
+    const { config, warnings } = loadConfig();
+    expect(config.dex.trustedFactories).toEqual(PAD_POOL_FACTORIES);
+    expect(warnings.some((w) => w.startsWith("No trusted DEX factory"))).toBe(false);
+  });
+
+  it("defaults DEX_POOL_PROVENANCE to observe and accepts either mode in any case", () => {
+    setEnv();
+    expect(loadConfig().config.dex.poolProvenance).toBe("observe");
+    setEnv({ DEX_POOL_PROVENANCE: " Enforce " });
+    expect(loadConfig().config.dex.poolProvenance).toBe("enforce");
+    setEnv({ DEX_POOL_PROVENANCE: "observe" });
+    expect(loadConfig().config.dex.poolProvenance).toBe("observe");
+  });
+
+  it("refuses an unknown DEX_POOL_PROVENANCE instead of guessing a mode", () => {
+    setEnv({ DEX_POOL_PROVENANCE: "enforced" });
+    expect(() => loadConfig()).toThrow(/DEX_POOL_PROVENANCE must be one of observe, enforce/);
+  });
+
+  it("warns with the mode's consequence when the trusted set is empty", async () => {
+    vi.resetModules();
+    vi.doMock("../launchpads/registry", () => ({ LAUNCHPADS: [] }));
+    try {
+      const { loadConfig: loadWithoutPads } = await import("./env");
+      setEnv();
+      expect(loadWithoutPads().warnings).toContainEqual(
+        expect.stringContaining("every newly discovered V2/V3 pool will be counted as untrusted"),
+      );
+      setEnv({ DEX_POOL_PROVENANCE: "enforce" });
+      expect(loadWithoutPads().warnings).toContainEqual(
+        expect.stringContaining("no new V2/V3 pool will be discovered"),
+      );
+    } finally {
+      vi.doUnmock("../launchpads/registry");
+      vi.resetModules();
+    }
   });
 });
 
