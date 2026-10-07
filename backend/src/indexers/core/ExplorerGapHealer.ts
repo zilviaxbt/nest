@@ -1,5 +1,6 @@
 import type { ILifecycle, ILogger } from "../../interfaces";
-import type { IExplorerRepositories } from "../../database/repositories/explorer";
+import type { IExplorerRepositories, PartitionGateError } from "../../database/repositories/explorer";
+import { isPartitionGateError } from "../../database/repositories/explorer";
 import type { CoreIndexer } from "./CoreIndexer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import type { IChainClient } from "../../interfaces";
@@ -49,6 +50,14 @@ import {
  * Every block the fallback fills keeps its ledger row, marked healed via
  * 'fallback', and is counted on the dashboard record and logged as a warning,
  * so fallback use is always visible (owner, 2026-10-06).
+ *
+ * Partition gate errors (Explorer Plan A, amendment A8) are a closed gate,
+ * never a chunk failure: a heal that fails because no partition holds its
+ * blocks (MissingPartitionError) or because a still-plain table's cutover
+ * CHECK rejects its rows (LegacyRangeViolation) says nothing about the node,
+ * so it counts no attempt, never sends the chunk to block-by-block isolation
+ * and never writes explorer_blocked_blocks. The chunk stays owed and retries
+ * once the partition manager (told by CoreIndexer) has fixed the cause.
  */
 
 /** Pause healing above this live lag; resume under RESUME_LAG_BLOCKS. */
@@ -213,6 +222,7 @@ export class ExplorerGapHealer implements ILifecycle {
     try {
       healed = await this.indexer.healRange(from, to);
     } catch (err) {
+      if (isPartitionGateError(err)) return this.partitionGateClosed(err, from, to);
       return this.chunkFailed(gap, next, from, to, describe(err));
     }
     if (!healed) {
@@ -238,6 +248,16 @@ export class ExplorerGapHealer implements ILifecycle {
       await this.repos.gaps.advance(gap.fromBlock, gap.toBlock, to + 1);
       this.range = { from: to + 1, to: gap.toBlock };
     }
+  }
+
+  /** A partition gate error: the range stays owed, no attempt is counted, nothing is set aside. */
+  private partitionGateClosed(err: PartitionGateError, from: number, to: number): number {
+    this.logger.warn("Gap chunk waits on the partition manager; not counted as a failure", {
+      from,
+      to,
+      error: err.message,
+    });
+    return GATE_SLEEP_MS;
   }
 
   /** Count a chunk failure; the same chunk failing CHUNK_MAX_ATTEMPTS times is isolated. */
@@ -293,7 +313,22 @@ export class ExplorerGapHealer implements ILifecycle {
         await this.refreshLedger();
         return;
       }
-      const outcome = await this.healBlock(n);
+      let outcome: "node" | "fallback" | "blocked";
+      try {
+        outcome = await this.healBlock(n);
+      } catch (err) {
+        if (!isPartitionGateError(err)) throw err;
+        // Not the node's fault: stop here without advancing; the blocks set
+        // aside so far stay in the ledger and the chunk stays owed.
+        this.logger.warn("Block-by-block healing interrupted by a partition gate error; the chunk stays owed", {
+          from,
+          to,
+          at: n,
+          error: err.message,
+        });
+        await this.refreshLedger();
+        return;
+      }
       if (outcome === "blocked") blocked.push(n);
       else {
         healed += 1;
@@ -332,6 +367,7 @@ export class ExplorerGapHealer implements ILifecycle {
       if (await this.indexer.healRange(n, n)) return "node";
       reason = "window could not be prepared";
     } catch (err) {
+      if (isPartitionGateError(err)) throw err;
       reason = describe(err);
     }
     if (this.fallback) {
@@ -348,6 +384,7 @@ export class ExplorerGapHealer implements ILifecycle {
         }
         reason += "; fallback: window could not be prepared";
       } catch (err) {
+        if (isPartitionGateError(err)) throw err;
         reason += `; fallback: ${describe(err)}`;
       }
     }
@@ -392,6 +429,14 @@ export class ExplorerGapHealer implements ILifecycle {
         }
         reason = `${source}: window could not be prepared`;
       } catch (err) {
+        if (isPartitionGateError(err)) {
+          // The block is fine; the store is not ready for it. Leave its row as it was.
+          this.logger.warn("Blocked-block retry waits on the partition manager", {
+            block: b.blockNumber,
+            error: err.message,
+          });
+          break;
+        }
         reason = `${source}: ${describe(err)}`;
       }
       await this.repos.gaps.recordBlocked(b.blockNumber, reason.slice(0, REASON_MAX_CHARS), Date.now());

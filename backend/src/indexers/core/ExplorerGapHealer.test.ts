@@ -11,6 +11,7 @@ import {
 import type { CoreIndexer } from "./CoreIndexer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { BLOCKED_RETRY_BASE_MS, CHUNK_MAX_ATTEMPTS, ExplorerGapHealer } from "./ExplorerGapHealer";
+import { LegacyRangeViolation, MissingPartitionError } from "../../database/repositories/explorer";
 
 /**
  * The healer's contract (owner ruling 2026-08-26 — never have gaps): owed
@@ -577,5 +578,75 @@ describe("ExplorerGapHealer — block-by-block healing yields and stops like eve
     expect(h.blocked.map((b) => b.blockNumber)).toEqual([1_005, 1_006, 1_007]);
     expect(h.blocked[0].attempts).toBe(2);
     expect(parseExplorerHealerRecord(h.writes.at(-1)![1])!.blockedBlocks).toBe(3);
+  });
+});
+
+describe("ExplorerGapHealer — partition gate errors are a closed gate (Explorer Plan A, amendment A8)", () => {
+  const T0 = Date.UTC(2026, 9, 8, 13, 0, 0);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const owed = () => [{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }];
+  const missing = () => new MissingPartitionError("logs", 1_000, null);
+  const legacy = () => new LegacyRangeViolation("logs", "logs_legacy_range", null);
+
+  it.each([
+    ["MissingPartitionError", missing],
+    ["LegacyRangeViolation", legacy],
+  ] as const)("%s: no attempt counted, never isolated, nothing set aside, the range stays owed", async (_name, err) => {
+    const { healer, book, blocked, healRange, repos } = makeHealer({
+      gaps: owed(),
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: async () => {
+        throw err();
+      },
+    });
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS * 3; i++) expect(await healer.healOnce()).toBe(5_000);
+    expect(book).toEqual(owed());
+    expect(blocked).toEqual([]);
+    expect(repos.gaps.recordBlocked).not.toHaveBeenCalled();
+    // Every call was the whole chunk: block-by-block isolation never started.
+    expect(healRange.mock.calls.every(([from, to]) => from === 1_000 && to === 1_063)).toBe(true);
+    expect((healer as unknown as { failing: unknown }).failing).toBeNull();
+  });
+
+  it("a partition gate error during block-by-block isolation stops the walk: no block set aside for it, nothing advanced", async () => {
+    let gate = false;
+    const { healer, book, blocked, healRange } = makeHealer({
+      gaps: owed(),
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: async (from: number, to: number) => {
+        if (from !== to) throw new Error("getLogs failed: block body not found"); // the chunk keeps failing
+        if (from === 1_002) gate = true;
+        if (gate) throw missing();
+        return true;
+      },
+    });
+    for (let attempt = 1; attempt <= CHUNK_MAX_ATTEMPTS; attempt++) await healer.healOnce();
+    expect(healRange.mock.calls.filter(([f, t]) => f === t).map(([f]) => f)).toEqual([1_000, 1_001, 1_002]);
+    expect(blocked).toEqual([]);
+    expect(book).toEqual(owed());
+  });
+
+  it("a blocked block whose retry hits a partition gate error keeps its row untouched", async () => {
+    const { healer, blocked, repos } = makeHealer({
+      gaps: [],
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: async () => {
+        throw legacy();
+      },
+    });
+    await repos.gaps.recordBlocked(42, "block body not found", T0 - BLOCKED_RETRY_BASE_MS - 1);
+    vi.mocked(repos.gaps.recordBlocked).mockClear();
+    await healer.healOnce();
+    expect(repos.gaps.recordBlocked).not.toHaveBeenCalled();
+    expect(blocked).toEqual([expect.objectContaining({ blockNumber: 42, attempts: 1, reason: "block body not found" })]);
   });
 });

@@ -34,6 +34,12 @@ const TOUCHED = [
   "EXPLORER_TX_RETENTION_MULTIPLIER",
   "EXPLORER_PRUNE_BATCH_ROWS",
   "EXPLORER_PRUNE_INTERVAL_MS",
+  "EXPLORER_PARTITION_MANAGER_ENABLED",
+  "EXPLORER_PARTITION_AHEAD",
+  "EXPLORER_PARTITION_TICK_MS",
+  "EXPLORER_PARTITION_RETIRE_WINDOW_UTC",
+  "EXPLORER_PARTITION_CONSUMER_HOLD_HOURS",
+  "EXPLORER_PARTITION_TEST_BLOCKS",
   "LOG_CHUNK_SIZE",
   "CONFIRMATIONS",
   "MAX_MARKET_CAP_USD",
@@ -104,6 +110,12 @@ function setEnv(overrides: Record<string, string> = {}): void {
     EXPLORER_TX_RETENTION_MULTIPLIER: "",
     EXPLORER_PRUNE_BATCH_ROWS: "",
     EXPLORER_PRUNE_INTERVAL_MS: "",
+    EXPLORER_PARTITION_MANAGER_ENABLED: "",
+    EXPLORER_PARTITION_AHEAD: "",
+    EXPLORER_PARTITION_TICK_MS: "",
+    EXPLORER_PARTITION_RETIRE_WINDOW_UTC: "",
+    EXPLORER_PARTITION_CONSUMER_HOLD_HOURS: "",
+    EXPLORER_PARTITION_TEST_BLOCKS: "",
     LOG_CHUNK_SIZE: "",
     CONFIRMATIONS: "",
     MAX_MARKET_CAP_USD: "",
@@ -944,5 +956,44 @@ describe("EXPLORER_HEAL_FALLBACK_RPC_URL (loadConfig)", () => {
     const { config, warnings } = loadConfig();
     expect(config.explorer.healFallbackRpcUrl).toBe("rpc.example.test");
     expect(warnings.some((w) => w.startsWith("EXPLORER_HEAL_FALLBACK_RPC_URL is not an http(s) or ws(s) URL"))).toBe(true);
+  });
+});
+
+describe("EXPLORER_PARTITION_* (loadConfig, Explorer Plan A PR-3)", () => {
+  it("defaults: on, 3 ahead, 5-minute ticks, the 12-20 UTC band, a 72 h consumer hold, no test width", () => {
+    setEnv({});
+    expect(loadConfig().config.explorer.partitionManager).toEqual({
+      enabled: true,
+      ahead: 3,
+      tickMs: 300_000,
+      retireWindowUtc: { startHour: 12, endHour: 20 },
+      consumerHoldHours: 72,
+      testBlocks: undefined,
+    });
+  });
+
+  it("takes valid values, clamps the rest, and warns (by name) on a malformed band, keeping 12-20", () => {
+    setEnv({
+      EXPLORER_PARTITION_MANAGER_ENABLED: "false",
+      EXPLORER_PARTITION_AHEAD: "40",
+      EXPLORER_PARTITION_TICK_MS: "1000",
+      EXPLORER_PARTITION_RETIRE_WINDOW_UTC: "14-18",
+      EXPLORER_PARTITION_CONSUMER_HOLD_HOURS: "0",
+      EXPLORER_PARTITION_TEST_BLOCKS: "50000",
+    });
+    expect(loadConfig().config.explorer.partitionManager).toEqual({
+      enabled: false,
+      ahead: 12,
+      tickMs: 30_000,
+      retireWindowUtc: { startHour: 14, endHour: 18 },
+      consumerHoldHours: 0,
+      testBlocks: 50_000,
+    });
+    for (const bad of ["20-12", "12:00-20:00", "12-25", "noon"]) {
+      setEnv({ EXPLORER_PARTITION_RETIRE_WINDOW_UTC: bad });
+      const { config, warnings } = loadConfig();
+      expect(config.explorer.partitionManager.retireWindowUtc).toEqual({ startHour: 12, endHour: 20 });
+      expect(warnings.some((w) => w.startsWith("EXPLORER_PARTITION_RETIRE_WINDOW_UTC must be"))).toBe(true);
+    }
   });
 });

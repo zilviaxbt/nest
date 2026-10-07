@@ -52,6 +52,20 @@ export class ChangeGatedRecord<T extends object> {
     this.keepaliveMs = opts.keepaliveMs ?? null;
   }
 
+  /**
+   * Write `content` now, whatever changed or however recently: for a writer
+   * that must have a record durable before its next step (the partition
+   * manager records a DETACH before issuing it). Throws when the write fails.
+   */
+  public async write(content: T, nowMs: number = Date.now()): Promise<void> {
+    const contentKey = JSON.stringify(content);
+    const body = this.opts.stampField ? { ...content, [this.opts.stampField]: nowMs } : content;
+    this.lastAttemptAt = nowMs;
+    await this.meta.set(this.key, JSON.stringify(body));
+    this.lastWritten = contentKey;
+    this.lastWriteAt = nowMs;
+  }
+
   /** Offer the current content; true when it was written. Never throws. */
   public async offer(content: T, nowMs: number = Date.now(), o: { keepalive?: boolean } = {}): Promise<boolean> {
     if (this.inflight) return false;
@@ -154,6 +168,245 @@ export function parseExplorerHealerRecord(raw: string | undefined | null): Explo
     updatedAt,
   };
 
+}
+
+/* ------------------------------------------ explorer partition manager */
+
+/** Explorer meta key ExplorerPartitionManager (explorer role) writes (design §7). */
+export const EXPLORER_PARTITIONS_KEY = "monitor:partitions:explorer";
+/** Unchanged state is still rewritten this often, so a running manager never reads stale. */
+export const EXPLORER_PARTITIONS_KEEPALIVE_MS = 5 * 60_000;
+/** A record older than this no longer describes the manager (design §7: warning). */
+export const EXPLORER_PARTITIONS_STALE_MS = 15 * 60_000;
+/** CoreIndexer stamps this whenever a window failed on a missing partition (design §7). */
+export const EXPLORER_PARTITION_MISS_KEY = "explorer:partition_miss_at";
+/** A miss this recent is critical (design §7). */
+export const PARTITION_MISS_CRITICAL_MS = 10 * 60_000;
+/** The status record keeps this many DDL events: the audit trail (design §7). */
+export const PARTITION_EVENTS_KEPT = 50;
+
+/** How the manager found public.<t>. */
+export type PartitionTableMode = "plain" | "partitioned" | "missing" | "other";
+
+/** One DDL action (or refusal) of the manager: the audit trail. */
+export interface PartitionEvent {
+  at: number;
+  table: string;
+  action: string;
+  leaf: string | null;
+  /** null = MINVALUE or not applicable. */
+  lo: number | null;
+  hi: number | null;
+  detail: string | null;
+}
+
+/** A leaf the manager detached (or is detaching), until it is dropped. */
+export interface DetachedLeafEntry {
+  leaf: string;
+  lo: number | null;
+  hi: number;
+  /** When the manager recorded the DETACH (before issuing it). */
+  at: number;
+  /** 'detaching' until the catalog shows the leaf detached. */
+  state: "detaching" | "detached";
+}
+
+export interface PartitionTableStatus {
+  mode: PartitionTableMode;
+  /** Attached, not detach-pending children. */
+  leaves: number;
+  /** Lowest lower bound; null when it is MINVALUE (legacy or base) or there is no leaf. */
+  lowestLo: number | null;
+  highestHi: number | null;
+  /** Contiguous coverage above the head, in blocks and in hours at 10 blocks/s. */
+  runwayBlocks: number | null;
+  runwayHours: number | null;
+  retentionFloor: number;
+  storageFloor: number;
+  /** When the manager last raised the storage floor (unix ms). */
+  storageFloorAt: number | null;
+  detachPending: { leaf: string; since: number } | null;
+  legacy: { attached: boolean; c: number | null; bytes: number | null; xidAge: number | null } | null;
+  /** Bytes of the attached, not pending leaves; null when not measured. */
+  bytes: number | null;
+  /** Invariant violations (design §5.2 step 3): critical. */
+  violations: string[];
+  /** Why the next retirement does not run now: window / dump / lag / dex / switch / retention / consumer:<key> / … */
+  blockedBy: string[];
+  /** The next leaf to retire, once its floor, grace and chain time allow it. */
+  next: { leaf: string; hi: number; eligibleSince: number | null } | null;
+  detached: DetachedLeafEntry[];
+  /** `<t>_legacy_range` on the plain table (amendment A1), or null. */
+  staleCheck: {
+    c: number | null;
+    validated: boolean;
+    distance: number | null;
+    level: "none" | "warn" | "critical" | "drop";
+  } | null;
+  /** Children of `<t>_tail`: a copy-back in progress (amendment A3); never touched. */
+  copyback: string[];
+}
+
+export interface ExplorerPartitionsRecord {
+  /** EXPLORER_PARTITION_MANAGER_ENABLED: false = observe only, no DDL. */
+  enabled: boolean;
+  /** Blocks per leaf. */
+  width: number;
+  ahead: number;
+  head: number | null;
+  retentionDays: number;
+  pruneEnabled: boolean | null;
+  /** unix seconds of the retention floors' last raise (explorer:retention_floors `at`), or null. */
+  floorsAt: number | null;
+  /** The pruner's chain-time hold and block-distance refusals (same process). */
+  floorsHeld: boolean;
+  floorsRefused: string[];
+  /** Fresh roster records without explorer-storage/2 while a table is partitioned (amendment A4). */
+  rosterViolations: string[];
+  tables: Record<string, PartitionTableStatus>;
+  lastPassAt: number | null;
+  lastError: string | null;
+  recentEvents: PartitionEvent[];
+  updatedAt: number;
+}
+
+const PARTITION_TABLE_MODES: readonly PartitionTableMode[] = ["plain", "partitioned", "missing", "other"];
+const STALE_CHECK_LEVELS = ["none", "warn", "critical", "drop"] as const;
+
+function stringList(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+}
+
+function objectOrNull(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function parseDetached(v: unknown): DetachedLeafEntry[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((d): DetachedLeafEntry[] => {
+    const e = objectOrNull(d);
+    const hi = finiteOrNull(e?.hi);
+    const at = finiteOrNull(e?.at);
+    if (!e || typeof e.leaf !== "string" || hi === null || at === null) return [];
+    return [{ leaf: e.leaf, lo: finiteOrNull(e.lo), hi, at, state: e.state === "detached" ? "detached" : "detaching" }];
+  });
+}
+
+function parseTableStatus(v: unknown): PartitionTableStatus | null {
+  const o = objectOrNull(v);
+  const mode = PARTITION_TABLE_MODES.find((m) => m === o?.mode);
+  if (!o || !mode) return null;
+  const pending = objectOrNull(o.detachPending);
+  const pendingSince = finiteOrNull(pending?.since);
+  const legacy = objectOrNull(o.legacy);
+  const next = objectOrNull(o.next);
+  const nextHi = finiteOrNull(next?.hi);
+  const check = objectOrNull(o.staleCheck);
+  return {
+    mode,
+    leaves: finiteOrNull(o.leaves) ?? 0,
+    lowestLo: finiteOrNull(o.lowestLo),
+    highestHi: finiteOrNull(o.highestHi),
+    runwayBlocks: finiteOrNull(o.runwayBlocks),
+    runwayHours: finiteOrNull(o.runwayHours),
+    retentionFloor: finiteOrNull(o.retentionFloor) ?? 0,
+    storageFloor: finiteOrNull(o.storageFloor) ?? 0,
+    storageFloorAt: finiteOrNull(o.storageFloorAt),
+    detachPending:
+      pending && typeof pending.leaf === "string" && pendingSince !== null
+        ? { leaf: pending.leaf, since: pendingSince }
+        : null,
+    legacy: legacy
+      ? {
+          attached: legacy.attached === true,
+          c: finiteOrNull(legacy.c),
+          bytes: finiteOrNull(legacy.bytes),
+          xidAge: finiteOrNull(legacy.xidAge),
+        }
+      : null,
+    bytes: finiteOrNull(o.bytes),
+    violations: stringList(o.violations),
+    blockedBy: stringList(o.blockedBy),
+    next:
+      next && typeof next.leaf === "string" && nextHi !== null
+        ? { leaf: next.leaf, hi: nextHi, eligibleSince: finiteOrNull(next.eligibleSince) }
+        : null,
+    detached: parseDetached(o.detached),
+    staleCheck: check
+      ? {
+          c: finiteOrNull(check.c),
+          validated: check.validated === true,
+          distance: finiteOrNull(check.distance),
+          level: STALE_CHECK_LEVELS.find((l) => l === check.level) ?? "none",
+        }
+      : null,
+    copyback: stringList(o.copyback),
+  };
+}
+
+function parseEvents(v: unknown): PartitionEvent[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((e): PartitionEvent[] => {
+    const x = objectOrNull(e);
+    const at = finiteOrNull(x?.at);
+    if (!x || at === null || typeof x.table !== "string" || typeof x.action !== "string") return [];
+    return [
+      {
+        at,
+        table: x.table,
+        action: x.action,
+        leaf: typeof x.leaf === "string" ? x.leaf : null,
+        lo: finiteOrNull(x.lo),
+        hi: finiteOrNull(x.hi),
+        detail: typeof x.detail === "string" ? x.detail : null,
+      },
+    ];
+  });
+}
+
+/** The manager's record, or null when absent or unreadable in its core fields. */
+export function parseExplorerPartitionsRecord(raw: string | undefined | null): ExplorerPartitionsRecord | null {
+  const o = parseObject(raw);
+  if (!o || typeof o.enabled !== "boolean") return null;
+  const updatedAt = finiteOrNull(o.updatedAt);
+  const width = finiteOrNull(o.width);
+  const tablesIn = objectOrNull(o.tables);
+  if (updatedAt === null || width === null || width <= 0 || !tablesIn) return null;
+  const tables: Record<string, PartitionTableStatus> = {};
+  for (const [k, v] of Object.entries(tablesIn)) {
+    const t = parseTableStatus(v);
+    if (t) tables[k] = t;
+  }
+  return {
+    enabled: o.enabled,
+    width,
+    ahead: finiteOrNull(o.ahead) ?? 0,
+    head: finiteOrNull(o.head),
+    retentionDays: finiteOrNull(o.retentionDays) ?? 0,
+    pruneEnabled: typeof o.pruneEnabled === "boolean" ? o.pruneEnabled : null,
+    floorsAt: finiteOrNull(o.floorsAt),
+    floorsHeld: o.floorsHeld === true,
+    floorsRefused: stringList(o.floorsRefused),
+    rosterViolations: stringList(o.rosterViolations),
+    tables,
+    lastPassAt: finiteOrNull(o.lastPassAt),
+    lastError: typeof o.lastError === "string" ? o.lastError : null,
+    recentEvents: parseEvents(o.recentEvents),
+    updatedAt,
+  };
+}
+
+/** `explorer:partition_miss_at`: `{"at":<unix ms>,"table":…,"block":…}` (a bare number is read as `at`). */
+export function parsePartitionMiss(
+  raw: string | undefined | null,
+): { at: number; table: string | null; block: number | null } | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const bare = Number(raw);
+  if (Number.isFinite(bare)) return { at: bare, table: null, block: null };
+  const o = parseObject(raw);
+  const at = finiteOrNull(o?.at);
+  if (!o || at === null) return null;
+  return { at, table: typeof o.table === "string" ? o.table : null, block: finiteOrNull(o.block) };
 }
 
 /* ------------------------------------------------------- token listings */

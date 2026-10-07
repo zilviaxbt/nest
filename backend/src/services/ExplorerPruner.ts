@@ -269,6 +269,16 @@ export class ExplorerPruner implements ILifecycle {
     this.firstRun.unref?.();
   }
 
+  /**
+   * The floors' hold and refusals as of the last pass, for the partition
+   * manager's status record (same process; design §7): whether the
+   * chain-time check holds every raise, and which tables' floors the
+   * block-distance check refuses.
+   */
+  public floorStatus(): { held: boolean; refused: ExplorerHistoryTable[] } {
+    return { held: this.floorsHeld, refused: [...this.floorsRefused] };
+  }
+
   public async stop(): Promise<void> {
     this.running = false;
     if (this.firstRun) {
