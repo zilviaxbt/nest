@@ -37,7 +37,17 @@ const LINK_PATTERNS: { reason: string; re: RegExp }[] = [
   {
     reason: "bare-domain",
     re: new RegExp(
-      String.raw`(?<![\w.])(?:[a-z0-9](?:[a-z0-9-]{0,63})?\s*\.\s*)+(?:${LINK_TLDS})(?![a-z0-9])`,
+      String.raw`(?<![\w.])[a-z0-9](?:[a-z0-9-]{0,63})?\s*\.\s*(?:${LINK_TLDS})(?![a-z0-9])`,
+    ),
+  },
+  {
+    // Hosts with subdomains ("login.evil.com", "app.uniswap.org"), which the
+    // single-label rule above cannot see. Whitespace may come before a dot but
+    // never after one, so "login .evil .com" is caught while abbreviations in
+    // prose ("e.g. so cool", "i.e. it works", "a.m. to p.m.") are not.
+    reason: "multi-label",
+    re: new RegExp(
+      String.raw`(?<![\w.])(?:[a-z0-9](?:[a-z0-9-]{0,63})?\s*\.)+(?:${LINK_TLDS})(?![a-z0-9])`,
     ),
   },
   {

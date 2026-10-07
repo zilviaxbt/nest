@@ -40,6 +40,9 @@ describe("findBlockedContent — links are blocked", () => {
     "SCAM.COM",
     "login.evil.com",
     "deep.login.evil.com/path",
+    "app.uniswap.org",
+    "a.b.c.io",
+    "login .evil .com",
     "evil。com",
     "evil．com",
     "evil｡com",
@@ -48,6 +51,11 @@ describe("findBlockedContent — links are blocked", () => {
     "https : / / evil.io",
   ])("blocks %j", (msg) => {
     expect(blocked(msg)).toBe(true);
+  });
+
+  it("reports subdomain hosts under their own reason", () => {
+    expect(findBlockedContent("login.evil.com")).toEqual({ reason: "multi-label" });
+    expect(findBlockedContent("evil.com")).toEqual({ reason: "bare-domain" });
   });
 });
 
@@ -65,6 +73,15 @@ describe("findBlockedContent — ordinary chat passes", () => {
     "this pumps... hard",
     "ok.",
     "v2.1.1 released",
+    // Abbreviations followed by a word that happens to be a TLD: each block
+    // costs a spam strike, so these must never read as subdomains.
+    "e.g. so cool",
+    "i.e. it works",
+    "e.g. in the morning",
+    "u.s. to moon",
+    "a.m. to p.m.",
+    "node.js rocks",
+    "version 1.2.3 is out",
   ])("allows %j", (msg) => {
     expect(blocked(msg)).toBe(false);
   });
