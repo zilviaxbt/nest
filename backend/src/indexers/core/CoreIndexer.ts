@@ -1,3 +1,4 @@
+import { META_REL_BLOCK, withRelationshipCoverage } from "./relationshipCoverage";
 import type {
   IChainClient,
   ILifecycle,
@@ -596,14 +597,15 @@ export class CoreIndexer implements ILifecycle {
         const result = await this.commitWindow(prepared, { backfillFloor: prepared.from });
         const hook = this.config.onHistoryRangePersisted;
         if (hook && result.novel.length) {
-          // Aggregate only the blocks this window genuinely inserted, as exact
+          // Aggregate only novel blocks behind the pre-ingest relationship watermark;
+          // the forward pass owns newer blocks. Use exact
           // contiguous runs — not the window span. A re-walked window (or one
           // holding sparse address-backfill rows) contains blocks whose deltas
           // the additive relationship table already absorbed; spanning them
           // would double-count. Fresh walks are fully novel, so this stays the
           // single whole-window call it always was. Don't stall the getLogs
           // walker on local SQL rollups.
-          const runs = contiguousRuns(result.novel);
+          const runs = contiguousRuns(result.novel.filter((block) => block <= result.preRelWatermark));
           void (async () => {
             for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
           })().catch((err) => {
@@ -815,7 +817,7 @@ export class CoreIndexer implements ILifecycle {
        */
       backfillFloor?: number;
     },
-  ): Promise<{ from: number; to: number; count: number; novel: number[]; persistMs: number }> {
+  ): Promise<{ from: number; to: number; count: number; novel: number[]; persistMs: number; preRelWatermark: number }> {
     const tPersist0 = Date.now();
     const count = prepared.decoded.length;
     const live = prepared.advanceLiveWatermark;
@@ -829,12 +831,17 @@ export class CoreIndexer implements ILifecycle {
     // Outcome counter: rows landing is the outcome; count it for every live
     // commit (stale-generation ones included — their rows land too), inside
     // the same transaction as the rows so the counter can never overclaim.
-    const nextIngestTotal = live ? this.ingestCounterTotal + count : this.ingestCounterTotal;
+    let nextIngestTotal = this.ingestCounterTotal;
     let staleSkip: "stale-generation" | "watermark-regression" | null = null;
     let novel: number[] = [];
+    let preRelWatermark = -1;
     // Filled inside the transaction, counted only once it commits.
     const tally = emptyTally();
-    await this.inPersistTransaction(async (tx) => {
+    await withRelationshipCoverage(this.repos, () => this.inPersistTransaction(async (tx) => {
+      nextIngestTotal = live ? this.ingestCounterTotal + count : this.ingestCounterTotal;
+      // Capture before these rows become visible. Repair callbacks may cover
+      // only blocks already behind the forward aggregator; it owns newer ones.
+      preRelWatermark = (await tx.meta.getNumber(META_REL_BLOCK)) ?? -1;
       novel = await this.persistWindow(tx, prepared.decoded, tally);
       if (opts?.backfillFloor !== undefined) {
         await tx.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, opts.backfillFloor);
@@ -864,8 +871,7 @@ export class CoreIndexer implements ILifecycle {
           }
         }
       }
-    });
-    this.ingestCounterTotal = nextIngestTotal;
+    }).then(() => { this.ingestCounterTotal = nextIngestTotal; }));
     this.countRetention(tally);
     if (staleSkip) {
       this.logger.warn("Stale window committed data only — watermark left untouched", {
@@ -883,7 +889,7 @@ export class CoreIndexer implements ILifecycle {
       persistMs: Date.now() - tPersist0,
       live,
     });
-    return { from: prepared.from, to: prepared.to, count, novel, persistMs: Date.now() - tPersist0 };
+    return { from: prepared.from, to: prepared.to, count, novel, persistMs: Date.now() - tPersist0, preRelWatermark };
   }
 
   /**
@@ -1014,12 +1020,13 @@ export class CoreIndexer implements ILifecycle {
     const prepared = await this.prepareWindow(from, to, { advanceLiveWatermark: false, client: via });
     if (!prepared || prepared.from !== from) return false;
     const result = await this.commitWindow(prepared);
-    // Feed the relationship aggregator exactly the blocks this pass inserted,
+    // Feed only novel blocks at/below the pre-ingest relationship watermark;
+    // the forward aggregator owns newer rows. Use those exact blocks,
     // as contiguous runs — the same contract the history walk honors, so the
     // additive graph never double-counts a re-walked block.
     const hook = this.config.onHistoryRangePersisted;
     if (hook && result.novel.length) {
-      const runs = contiguousRuns(result.novel);
+      const runs = contiguousRuns(result.novel.filter((block) => block <= result.preRelWatermark));
       void (async () => {
         for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
       })().catch((err) => {
@@ -1041,13 +1048,22 @@ export class CoreIndexer implements ILifecycle {
    * this call only refreshed its rows. Throws, committing nothing, when a
    * transaction's receipt could not be fetched (see {@link fetchBlock}).
    */
-  public async ingestBlock(blockNumber: number): Promise<boolean> {
+  public async ingestBlock(
+    blockNumber: number, onCoverage?: (preRelationshipWatermark: number) => void,
+  ): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
     if (!decoded) return false;
-    const tally = emptyTally();
-    const novel = await this.inPersistTransaction((tx) => this.persistWindow(tx, [decoded], tally));
-    this.countRetention(tally);
-    return novel.includes(blockNumber);
+    return withRelationshipCoverage(this.repos, async () => {
+      let preRelationshipWatermark = -1;
+      const tally = emptyTally();
+      const novel = await this.inPersistTransaction(async (tx) => {
+        preRelationshipWatermark = (await tx.meta.getNumber(META_REL_BLOCK)) ?? -1;
+        return this.persistWindow(tx, [decoded], tally);
+      });
+      this.countRetention(tally);
+      onCoverage?.(preRelationshipWatermark);
+      return novel.includes(blockNumber);
+    });
   }
 
   /**

@@ -3,7 +3,7 @@ import type { IExplorerMeta } from "../../database/repositories/explorer";
 import { BlockscoutClient } from "../../services/BlockscoutClient";
 import { mapWithConcurrency } from "../../utils/concurrency";
 import { contiguousRuns, type CoreIndexer } from "./CoreIndexer";
-import { META_REL_BLOCK, type RelationshipAggregator } from "./RelationshipAggregator";
+import type { RelationshipAggregator } from "./RelationshipAggregator";
 
 /** Meta queue of lowercase addresses waiting for on-demand backfill. */
 export const META_ADDR_BACKFILL_QUEUE = "explorer:addr_backfill_queue";
@@ -276,17 +276,18 @@ export class AddressBackfiller implements ILifecycle {
         startedAt: Date.now(),
       });
 
-      // Watermark BEFORE ingestion: a block we insert at or below it was missed
-      // by the sweep (it passed while the block was absent) and is ours to
-      // aggregate exactly once; a block above it is left for the sweep. Reading
-      // after ingestion would be ambiguous — the sweep may have advanced over a
-      // chunk containing our freshly-committed rows and counted them already.
-      const relWatermark = (await this.meta.getNumber(META_REL_BLOCK)) ?? -1;
+      // Capture each block's coverage boundary inside its source commit. A
+      // job-wide pre-read races the forward sweep while RPC fetches are pending.
+      const repairNovel: number[] = [];
 
       let done = 0;
       const novel: number[] = [];
       await mapWithConcurrency(blocks, this.config.concurrency, async (blockNumber) => {
-        if (await this.coreIndexer!.ingestBlock(blockNumber)) novel.push(blockNumber);
+        let preRelWatermark = -1;
+        if (await this.coreIndexer!.ingestBlock(blockNumber, (watermark) => { preRelWatermark = watermark; })) {
+          novel.push(blockNumber);
+          if (blockNumber <= preRelWatermark) repairNovel.push(blockNumber);
+        }
         done += 1;
         if (done === blocks.length || done % 5 === 0) {
           await this.writeStatus(a, {
@@ -308,7 +309,7 @@ export class AddressBackfiller implements ILifecycle {
       // over any path that could permanently inflate the additive table. The
       // history walk's fire-and-forget aggregation hook shares the same trade.
       const runs = contiguousRuns(
-        novel.sort((x, y) => x - y).filter((b) => b <= relWatermark),
+        repairNovel.sort((x, y) => x - y),
       );
       for (const [runFrom, runTo] of runs) {
         await this.relationships!.aggregateRange(runFrom, runTo);

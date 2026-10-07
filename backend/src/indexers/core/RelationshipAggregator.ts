@@ -2,9 +2,10 @@ import type { IChainClient, ILifecycle, ILogger } from "../../interfaces";
 import type { IExplorerRepositories } from "../../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { RelationshipDeltaAccumulator } from "./relationshipDeltas";
+import { META_REL_BLOCK, withRelationshipCoverage } from "./relationshipCoverage";
 
 /** Highest block the relationship aggregator has processed (shared explorer meta). */
-export const META_REL_BLOCK = "explorerRelBlock";
+export { META_REL_BLOCK } from "./relationshipCoverage";
 
 /** Pause aggregation above this explorer live lag; resume under RESUME_LAG_BLOCKS. */
 const PAUSE_LAG_BLOCKS = 500;
@@ -24,9 +25,11 @@ export interface RelationshipAggregatorConfig {
  * deltas are accumulated, so opening a graph never scans an address's full history.
  * NOTE: applyDeltas is ADDITIVE — re-aggregating a range double-counts its edges.
  * Every caller must guarantee exactly-once coverage: the loop via this watermark,
- * the history walker and AddressBackfiller by aggregating only the exact blocks
- * they genuinely inserted. Rewinding `explorerRelBlock` is NOT a safe re-run; a
- * rebuild means clearing address_relationships first.
+ * the history walker and AddressBackfiller by aggregating only novel blocks
+ * at or below the pre-ingest relationship watermark. Newer blocks belong to
+ * the forward pass, even when inserted by a history/repair path. Rewinding
+ * `explorerRelBlock` is NOT a safe re-run; a rebuild means clearing
+ * address_relationships first.
  *
  * The watermark sweep yields to the explorer's catch-up on the same sticky
  * hysteresis as ExplorerGapHealer (pause >PAUSE_LAG_BLOCKS behind head, resume
@@ -108,33 +111,28 @@ export class RelationshipAggregator implements ILifecycle {
     // META_REL_BLOCK is untouched and the deferred range is re-attempted from
     // last+1 on the next permitted pass (the watermark is the queue).
     if (!(await this.permitted())) return 0;
-    const head = await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
-    if (head === undefined) return 0;
-    const last = (await this.repos.meta.getNumber(META_REL_BLOCK)) ?? -1;
-    let from = last + 1;
-    if (from > head) return 0;
-
-    // Skip empty block gaps. The `transactions` table is NOT contiguous: the core
-    // indexer's cold-start window and its lag safety-valve leave permanent history
-    // gaps, and everything below the earliest ingested block is empty too. Crawling
-    // those gaps one chunk at a time would stall relationships (and bubble-map edges)
-    // for days, so jump straight to the next block that actually has data.
-    const nextData = await this.repos.relationships.nextDataBlock(from);
-    if (nextData === null || nextData > head) return 0; // no ingested data ahead yet
-    if (nextData > from) {
-      this.logger.info("Skipping empty block gap in relationship aggregation", {
-        from,
-        resumeAt: nextData,
-        skipped: nextData - from,
-      });
-      await this.repos.meta.setNumber(META_REL_BLOCK, nextData - 1);
-      from = nextData;
-    }
-
-    const to = Math.min(head, from + this.config.chunkBlocks - 1);
-    await this.aggregateRange(from, to);
-    await this.repos.meta.setNumber(META_REL_BLOCK, to);
-    return to - from + 1;
+    // Serialize passes within the supported single explorer process. The delta
+    // writes and cursor share one transaction: retries cannot reapply committed
+    // edges after a cursor-write failure.
+    return withRelationshipCoverage(this.repos, () => this.repos.transaction(async (tx) => {
+      const head = await tx.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+      if (head === undefined) return 0;
+      const last = (await tx.meta.getNumber(META_REL_BLOCK)) ?? -1;
+      let from = last + 1;
+      if (from > head) return 0;
+      const nextData = await tx.relationships.nextDataBlock(from);
+      if (nextData === null || nextData > head) return 0;
+      if (nextData > from) {
+        this.logger.info("Skipping empty block gap in relationship aggregation", {
+          from, resumeAt: nextData, skipped: nextData - from,
+        });
+        from = nextData;
+      }
+      const to = Math.min(head, from + this.config.chunkBlocks - 1);
+      await this.aggregateRange(from, to, tx);
+      await tx.meta.setNumber(META_REL_BLOCK, to);
+      return to - from + 1;
+    }));
   }
 
   /**
@@ -144,11 +142,13 @@ export class RelationshipAggregator implements ILifecycle {
    * transaction that inserted its block (relationshipDeltas.ts, Explorer Plan
    * A PR-2). A row is either stored or not, so each is counted once.
    */
-  public async aggregateRange(from: number, to: number): Promise<void> {
+  public async aggregateRange(
+    from: number, to: number, repos: IExplorerRepositories = this.repos,
+  ): Promise<void> {
     const deltas = new RelationshipDeltaAccumulator();
-    deltas.addTxAggs(await this.repos.relationships.aggregateTxRange(from, to));
-    deltas.addTransferAggs(await this.repos.relationships.aggregateTransferRange(from, to));
-    await this.repos.relationships.applyDeltas(deltas.toArray());
+    deltas.addTxAggs(await repos.relationships.aggregateTxRange(from, to));
+    deltas.addTransferAggs(await repos.relationships.aggregateTransferRange(from, to));
+    await repos.relationships.applyDeltas(deltas.toArray());
   }
 
   private sleep(ms: number): Promise<void> {
