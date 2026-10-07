@@ -13,8 +13,9 @@
  *     covered = min(qty, position) at lifetime avg cost; qty is DERIVED as
  *     amount_usd / price_usd (the only derivation the archive supports, so
  *     the live path uses it too and both share units); rows with unusable
- *     usd/price count in trade_count but move no PnL state and do NOT count
- *     in priced_trade_count (the board's published coverage).
+ *     usd/price count in trade_count and do NOT count in priced_trade_count.
+ *     Unpriced buys add no basis; unpriced sells retire tracked inventory and
+ *     mark the row stale without changing previously realized history.
  *   - trader/side: swap_archive rows already carry the resolved trader and
  *     side (src/indexers/swaps/SwapIndexer.toArchive).
  *
