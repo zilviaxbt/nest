@@ -25,7 +25,7 @@ export function readLiquidityTransaction(owner: string): LiquidityTransaction | 
             ["pending", "confirmed", "reverted"].includes(row.status ?? "")) {
           const cached = memory.get(key);
           if (!cached || row.submittedAt! > cached.submittedAt ||
-              (row.hash === cached.hash && cached.status === "pending" && row.status !== "pending")) {
+              (row.submittedAt === cached.submittedAt && row.hash === cached.hash && cached.status === "pending" && row.status !== "pending")) {
             memory.set(key, row as LiquidityTransaction);
           }
         }
@@ -55,4 +55,27 @@ export class LiquidityPendingError extends Error {
 export function assertNoPendingLiquidity(owner: string): void {
   const row = readLiquidityTransaction(owner);
   if (row?.status === "pending") throw new LiquidityPendingError(row.hash);
+}
+
+const submissions = new Set<string>();
+
+/** Reserve before opening the wallet; queued concurrent calls must not broadcast twice. */
+export async function withLiquiditySubmissionLock<T>(owner: string, submit: () => Promise<T>): Promise<T> {
+  const key = `${RH_CHAIN_ID}:${owner.toLowerCase()}`;
+  const busy = () => new Error("A liquidity transaction is already awaiting wallet confirmation. Finish it before continuing.");
+  if (submissions.has(key)) throw busy();
+  submissions.add(key);
+  try {
+    if (typeof navigator !== "undefined" && navigator.locks) {
+      return await navigator.locks.request(prefix + key, { ifAvailable: true }, async (lock) => {
+        if (!lock) throw busy();
+        assertNoPendingLiquidity(owner);
+        return submit();
+      });
+    }
+    assertNoPendingLiquidity(owner);
+    return await submit();
+  } finally {
+    submissions.delete(key);
+  }
 }

@@ -42,6 +42,7 @@ import {
   assertNoPendingLiquidity,
   LiquidityPendingError,
   writeLiquidityTransaction,
+  withLiquiditySubmissionLock,
 } from "./pending";
 
 const MAX_UINT128 = (1n << 128n) - 1n;
@@ -160,22 +161,23 @@ async function submitLiquidityTransaction(
   value?: bigint,
   onBroadcast?: (hash: `0x${string}`) => void,
 ): Promise<`0x${string}`> {
-  assertNoPendingLiquidity(owner);
-  const hash = await sendTx(provider, owner, to, data, value);
-  const row = { owner, hash, chainId: RH_CHAIN_ID, submittedAt: Date.now(), status: "pending" as const };
-  writeLiquidityTransaction(row);
-  try { onBroadcast?.(hash); } catch { /* Keep tracking the broadcast even if a UI callback fails. */ }
-  try {
-    await waitReceipt(hash);
-    writeLiquidityTransaction({ ...row, status: "confirmed" });
-  } catch (error) {
-    if (error instanceof Error && error.message === "Transaction reverted") {
-      writeLiquidityTransaction({ ...row, status: "reverted" });
-      throw error;
+  return withLiquiditySubmissionLock(owner, async () => {
+    const hash = await sendTx(provider, owner, to, data, value);
+    const row = { owner, hash, chainId: RH_CHAIN_ID, submittedAt: Date.now(), status: "pending" as const };
+    writeLiquidityTransaction(row);
+    try { onBroadcast?.(hash); } catch { /* Keep tracking the broadcast even if a UI callback fails. */ }
+    try {
+      await waitReceipt(hash);
+      writeLiquidityTransaction({ ...row, status: "confirmed" });
+    } catch (error) {
+      if (error instanceof Error && error.message === "Transaction reverted") {
+        writeLiquidityTransaction({ ...row, status: "reverted" });
+        throw error;
+      }
+      throw new LiquidityPendingError(hash);
     }
-    throw new LiquidityPendingError(hash);
-  }
-  return hash;
+    return hash;
+  });
 }
 
 async function waitReceipt(

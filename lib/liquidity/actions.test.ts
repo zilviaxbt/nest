@@ -867,3 +867,20 @@ describe("liquidity review regressions", () => {
     expect(await liquidityTransactionStatus(recorded.hash)).toBe("confirmed");
   });
 });
+
+it("reserves the action while the wallet is open and rejects a concurrent deposit", async () => {
+  const { client } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
+  setLiquidityReadClient(client);
+  let broadcast!: (hash: string) => void;
+  const sent = vi.fn(() => new Promise<string>(resolve => { broadcast = resolve; }));
+  const provider = { request: async ({ method }: { method: string }) =>
+    method === "eth_chainId" ? TARGET_CHAIN.chainIdHex : sent() } as unknown as EIP1193Provider;
+  const params = { provider, owner: OWNER, version: "v2" as const, poolAddress: POOL,
+    tokenA: TOKEN_A, tokenB: TOKEN_B, amountA: "1", amountB: "1", useNativeEth: false };
+  const first = addLiquidity(params);
+  await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+  await expect(addLiquidity(params)).rejects.toThrow("already awaiting wallet confirmation");
+  broadcast(`0x${"34".repeat(32)}`);
+  await first;
+  expect(sent).toHaveBeenCalledTimes(1);
+});
