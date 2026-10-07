@@ -1,7 +1,8 @@
 import type { IChainClient, ILifecycle, ILogger, IMetaRepository, IRepositories } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
 import { extractIpfsCandidates, ipfsGatewayUrl, pickImageFromMetadata } from "./launchImage";
-import { fetchPublicBytes } from "../utils/publicHttp";
+import { stripBom } from "../nft/nftImage";
+import { fetchPublicBytes, PublicHttpError, publicHttpFailureCounts } from "../utils/publicHttp";
 
 /**
  * Launch images from the launch tx itself (see launchImage.ts for the
@@ -15,6 +16,8 @@ import { fetchPublicBytes } from "../utils/publicHttp";
  *    PERMANENTLY (the row leaves the queue forever);
  *  - gateway 404s stamp only once the launch is a week old (fresh pins may
  *    still be propagating);
+ *  - metadata over the size cap, and a gateway redirect chain the fetcher
+ *    refuses, are definitive like a 404 (see refusalVerdict);
  *  - transient failures (timeouts, 5xx, RPC null) never stamp — an in-memory
  *    backoff map keeps them from hot-looping, and a restart merely re-asks.
  *
@@ -44,6 +47,36 @@ const ATTEMPT_CAP = 20_000;
 /** A 404 on a launch older than this is a permanent verdict. */
 const NOT_FOUND_FINAL_AGE_SEC = 7 * 86_400;
 const GATE_SLEEP_MS = 15_000;
+
+/**
+ * What a fetcher refusal says about a CID, in resolveOne's terms:
+ *  - "final": the metadata is over the size cap. Content is addressed by
+ *    hash, so every gateway would serve the same bytes; no other is asked.
+ *  - "gateway": that gateway's redirect chain was refused (too long, or
+ *    leading to a non-public address, an odd port or a scheme we never
+ *    fetch). Definitive like a 4xx from it, but the other gateways may
+ *    still serve the CID directly, so they are asked.
+ *  - "transient": timeouts, busy, network failures and compressed bodies,
+ *    and also a non-public DNS answer for a gateway host itself (no
+ *    redirect followed). The hosts are fixed public services, so that
+ *    means this box's resolver is misbehaving, and our own environment
+ *    must never become a permanent stamp.
+ */
+function refusalVerdict(error: unknown): "final" | "gateway" | "transient" {
+  if (!(error instanceof PublicHttpError)) return "transient";
+  switch (error.reason) {
+    case "limit":
+      return "final";
+    case "redirect":
+      return "gateway";
+    case "destination":
+    case "url":
+    case "port":
+      return error.redirects > 0 ? "gateway" : "transient";
+    default:
+      return "transient";
+  }
+}
 
 export class LaunchImageJob implements ILifecycle {
   private readonly logger: ILogger;
@@ -144,7 +177,12 @@ export class LaunchImageJob implements ILifecycle {
         }
       }
       if (stored > 0 || stamped > 0) {
-        this.logger.debug("Launch images pass", { stored, stamped, tried: batch.length });
+        this.logger.debug("Launch images pass", {
+          stored,
+          stamped,
+          tried: batch.length,
+          fetchFailures: publicHttpFailureCounts(),
+        });
       }
     } catch (err) {
       this.logger.warn("Launch image tick failed; next tick retries", {
@@ -209,7 +247,7 @@ export class LaunchImageJob implements ILifecycle {
         if (type.includes("json") || type.startsWith("text/plain")) {
           try {
             const image = pickImageFromMetadata(
-              JSON.parse(res.body.toString("utf8")) as unknown,
+              JSON.parse(stripBom(res.body.toString("utf8"))) as unknown,
               gateway,
             );
             return { url: image, definitive: true };
@@ -218,8 +256,11 @@ export class LaunchImageJob implements ILifecycle {
           }
         }
         return { url: null, definitive: true }; // resolves to non-image junk
-      } catch {
-        // network/timeout — try the next gateway, verdict stays transient
+      } catch (err) {
+        const verdict = refusalVerdict(err);
+        if (verdict === "final") return { url: null, definitive: true };
+        if (verdict === "gateway") definitive = true;
+        // otherwise network/timeout/busy — try the next gateway, verdict stays transient
       }
     }
     return { url: null, definitive };
