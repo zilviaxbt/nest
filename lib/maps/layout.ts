@@ -1,4 +1,5 @@
 import type { NestEdge, NestNode } from "./types";
+import { graphLevels } from "./graph-levels";
 
 export interface LayoutPosition {
   x: number;
@@ -152,9 +153,12 @@ export function mergeGraphs(
   incoming: { nodes: NestNode[]; edges: NestEdge[] },
 ): { nodes: NestNode[]; edges: NestEdge[] } {
   const nodeMap = new Map(existing.nodes.map((n) => [n.address.toLowerCase(), n]));
+  const center = existing.nodes.find(n => n.isCenter)?.address;
+  const expanded = incoming.nodes.find(n => n.isCenter);
+  const offset = expanded ? nodeMap.get(expanded.address.toLowerCase())?.level ?? 0 : 0;
   for (const n of incoming.nodes) {
     const key = n.address.toLowerCase();
-    if (!nodeMap.has(key)) nodeMap.set(key, n);
+    if (!nodeMap.has(key)) nodeMap.set(key, { ...n, isCenter: center ? false : n.isCenter, level: offset + (n.level ?? 1) });
   }
 
   const edgeMap = new Map(existing.edges.map((e) => [e.id, e]));
@@ -162,8 +166,10 @@ export function mergeGraphs(
     if (!edgeMap.has(e.id)) edgeMap.set(e.id, e);
   }
 
+  const nodes = [...nodeMap.values()];
+  const levels = center ? graphLevels(nodes, [...edgeMap.values()], center) : null;
   return {
-    nodes: [...nodeMap.values()],
+    nodes: nodes.map(n => ({ ...n, level: levels?.get(n.address.toLowerCase()) ?? n.level })),
     edges: [...edgeMap.values()],
   };
 }

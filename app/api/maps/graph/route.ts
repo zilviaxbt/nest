@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
+import { mapsTimeRangeError } from "@/lib/maps/capabilities";
 import { apiError } from "@/lib/api-error";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { readJsonBody } from "@/lib/http/read-json-body";
@@ -28,13 +29,16 @@ export async function POST(request: NextRequest) {
       return Response.json({ error: "Invalid body", details: parsed.error.flatten() }, { status: 400 });
     }
 
-    const { address, viewMode, source: bodySource } = parsed.data;
+    const { address, viewMode, depth, timeRange, source: bodySource } = parsed.data;
+    const rangeError = mapsTimeRangeError(timeRange);
+    if (rangeError) return Response.json({ error: rangeError }, { status: 400 });
     const source = resolveMapsSource(request, bodySource);
 
     if (source === "indexer") {
-      return Response.json({ graph: await indexerExpandGraph(address, viewMode) });
+      return Response.json({ graph: await indexerExpandGraph(address, viewMode, depth) });
     }
 
+    if (depth != null && depth > 1) return Response.json({ error: "Demo graphs support depth=1 only" }, { status: 400 });
     return Response.json({ graph: mockExpandGraph(address, viewMode) });
   } catch (e) {
     console.error("POST /api/maps/graph", e);

@@ -1,3 +1,6 @@
+import { graphLabelTypes } from "@/lib/maps/labels";
+import { graphLevels } from "@/lib/maps/graph-levels";
+import { finiteUsd } from "@/lib/maps/values";
 import type { BundleCluster, NestEdge, NestGraph, NestNode, NodeCategory } from "@/lib/maps/types";
 import type { EntityType, ExplorerGraphResponse } from "./types";
 
@@ -47,6 +50,8 @@ export function explorerGraphToNest(resp: ExplorerGraphResponse): NestGraph {
     return {
       address: n.address,
       category: entityToCategory(n.type),
+      labels: graphLabelTypes(n.type, n.label),
+      balanceUsd: finiteUsd(n.metrics?.balanceUsd),
       nickname: n.label ?? n.name ?? n.symbol ?? undefined,
       isCenter,
       level: isCenter ? 0 : 1,
@@ -92,18 +97,22 @@ export function explorerGraphToNest(resp: ExplorerGraphResponse): NestGraph {
       target: e.target,
       value: "0",
       txCount: e.transactionCount,
+      valueUsd: finiteUsd(e.valueUsd),
+      timestamp: e.lastSeen ? Date.parse(e.lastSeen) : undefined,
       direction: e.direction === "INBOUND" ? "in" : e.direction === "OUTBOUND" ? "out" : "swap",
       tokenAddress: tokenAddresses[0],
       tokenSymbol,
     };
   });
 
+  const levels = graphLevels(nodes, edges, resp.rootNode.address);
   return {
-    nodes,
+    nodes: nodes.map(n => ({ ...n, level: levels.get(n.address.toLowerCase()) ?? n.level })),
     edges,
     centerAddress: resp.rootNode.address,
     viewMode: resp.rootNode.type === "TOKEN" ? "token" : "wallet",
     generatedAt: Date.now(),
+    truncated: resp.truncated,
   };
 }
 
