@@ -206,6 +206,15 @@ export interface MonitorConfig {
    * Set 0 to hide the budget %.
    */
   readonly uniswapApiRpsLimit: number;
+  /**
+   * Optional Postgres URL of a SELECT-only login for the SQL console's DEX
+   * source (MONITOR_DEX_PG_URL). Unset, console statements run on a client of
+   * the writer's own pool, read-only, rolled back and destroyed afterwards.
+   * Never required, never logged.
+   */
+  readonly dexPgUrl: string | undefined;
+  /** The same for the console's explorer source (MONITOR_EXPLORER_PG_URL). */
+  readonly explorerPgUrl: string | undefined;
 }
 
 /** Treasury wallet tracking for the ops dashboard. */

@@ -63,6 +63,8 @@ const TOUCHED = [
   "OPS_NOTIFY_CONFIG_KEY",
   "OPS_NOTIFY_CONFIG_KEY_PREV",
   "MONITOR_INGEST_TOKEN",
+  "MONITOR_DEX_PG_URL",
+  "MONITOR_EXPLORER_PG_URL",
   "ALERTS_TELEGRAM_ENABLED",
   "ALERTS_TELEGRAM_BOT_TOKEN",
   "ALERTS_TELEGRAM_BOT_USERNAME",
@@ -150,6 +152,8 @@ function setEnv(overrides: Record<string, string> = {}): void {
     OPS_NOTIFY_CONFIG_KEY: "",
     OPS_NOTIFY_CONFIG_KEY_PREV: "",
     MONITOR_INGEST_TOKEN: "",
+    MONITOR_DEX_PG_URL: "",
+    MONITOR_EXPLORER_PG_URL: "",
     ALERTS_TELEGRAM_ENABLED: "",
     ALERTS_TELEGRAM_BOT_TOKEN: "",
     ALERTS_TELEGRAM_BOT_USERNAME: "",
@@ -1086,6 +1090,25 @@ describe("MONITOR_INGEST_TOKEN floor (loadConfig)", () => {
     expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
     setEnv({ MONITOR_INGEST_TOKEN: "" });
     expect(loadConfig().config.monitor.ingestToken).toBeUndefined();
+  });
+});
+
+describe("SQL console monitor logins (MONITOR_DEX_PG_URL / MONITOR_EXPLORER_PG_URL)", () => {
+  const DEX_URL = "postgres://nest_monitor_ro:monitor-secret-0123@db.internal:5432/nest";
+
+  it("are optional: unset or blank leaves both undefined", () => {
+    setEnv();
+    const { config } = loadConfig();
+    expect(config.monitor.dexPgUrl).toBeUndefined();
+    expect(config.monitor.explorerPgUrl).toBeUndefined();
+  });
+
+  it("are read trimmed, each on its own, and never echoed in a boot warning", () => {
+    setEnv({ MONITOR_DEX_PG_URL: `  ${DEX_URL}\r` });
+    const { config, warnings } = loadConfig();
+    expect(config.monitor.dexPgUrl).toBe(DEX_URL);
+    expect(config.monitor.explorerPgUrl).toBeUndefined();
+    expect(warnings.join("\n")).not.toContain("monitor-secret");
   });
 });
 
