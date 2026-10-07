@@ -45,7 +45,10 @@
  *     the live normalizer can never double-write
  *   - pricing: native and WETH (WRAPPED_NATIVE_ADDRESS) value 1:1 at 18
  *     decimals; other ERC-20 currencies store price_native NULL and are KEPT —
- *     the standalone script has no PriceService (honest null, never guessed)
+ *     the standalone script has no PriceService (honest null, never guessed).
+ *     The live normalizer values USDG at the native/USD rate in force at the
+ *     sale's block; scripts/repair-nft-usdg-prices.mjs gives backfilled USDG
+ *     rows that value wherever the reference pool's trades are still stored
  *
  * CHECKPOINTED: with --write, progress persists in the explorer meta table
  * under 'script:nft_sales_backfill_block' after every chunk, so a rerun
