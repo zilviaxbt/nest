@@ -122,6 +122,27 @@ describe("ExplorerService", () => {
     expect(health.blockCount).toBe(1);
   });
 
+  it("reads a transaction's logs and transfers at the transaction's own block (Plan A PR-2 byTx hint)", async () => {
+    const hints: Array<[string, string, number]> = [];
+    const spy = <T>(name: string, repo: { byTx(hash: string, block: number): Promise<T> }) => {
+      const real = repo.byTx.bind(repo);
+      repo.byTx = (hash: string, block: number) => {
+        hints.push([name, hash, block]);
+        return real(hash, block);
+      };
+    };
+    spy("logs", ctx.env.explorer.logs);
+    spy("tokenTransfers", ctx.env.explorer.tokenTransfers);
+    spy("nativeTransfers", ctx.env.explorer.nativeTransfers);
+    const page = await ctx.service.getTransaction("0xtxa");
+    expect(page?.tokenTransfers).toHaveLength(1);
+    expect(hints).toEqual([
+      ["logs", "0xtxa", 50],
+      ["tokenTransfers", "0xtxa", 50],
+      ["nativeTransfers", "0xtxa", 50],
+    ]);
+  });
+
   describe("health cache (the status endpoint every page polls)", () => {
     afterEach(() => {
       vi.restoreAllMocks();

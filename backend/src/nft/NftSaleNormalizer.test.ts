@@ -238,6 +238,31 @@ describe("NftSaleNormalizer", () => {
     });
   });
 
+  it("asks for the fallback's transactions and WETH legs within the chunk's blocks (Plan A PR-2 ranged hash sets)", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.nft.upsertTransfers([transfer({ txHash: "0xw1" })]);
+    await env.explorer.transactions.upsertMany([tx({ hash: "0xw1", value: "0" })]);
+    const ranges: unknown[][] = [];
+    const market = env.explorer.nftMarket;
+    const txs = market.transactionsByHashes.bind(market);
+    const legs = market.tokenTransfersByTxHashes.bind(market);
+    market.transactionsByHashes = (hashes, from, to) => {
+      ranges.push(["transactions", hashes, from, to]);
+      return txs(hashes, from, to);
+    };
+    market.tokenTransfersByTxHashes = (hashes, token, from, to) => {
+      ranges.push(["weth", hashes, token, from, to]);
+      return legs(hashes, token, from, to);
+    };
+    await makeNormalizer(env).runOnce();
+    // The chunk is (watermark 99, last 200]: every open hash's transaction is inside it.
+    expect(ranges).toEqual([
+      ["transactions", ["0xw1"], 100, 200],
+      ["weth", ["0xw1"], WETH, 100, 200],
+    ]);
+  });
+
   it("does NOT match transfers without payment, direct transfers, or contract parties", async () => {
     const env = makeEnv();
     await seedWatermarks(env, 100, 200);

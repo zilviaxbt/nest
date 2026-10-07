@@ -1,4 +1,4 @@
-import { type CatalogExecutor, listLiveChildren } from "./pgCatalog";
+import { type CatalogExecutor, type LiveChild, listLiveChildren } from "./pgCatalog";
 
 /**
  * Planner-estimate row count for tables where exact COUNT(*) is a full scan.
@@ -24,11 +24,17 @@ import { type CatalogExecutor, listLiveChildren } from "./pgCatalog";
  * estimate is the sum of the attached children's reltuples, read from the
  * catalog without opening any child (pgCatalog.ts). It is never exact, and a
  * child that has not been analyzed yet counts 0 until autovacuum reaches it.
+ *
+ * `childWeight` scales each child's estimate for a partitioned parent (the
+ * explorer's retention floors count only the part of a partition above the
+ * floor, Explorer Plan A PR-2); it is never consulted for a plain table, and
+ * the sum is rounded. Default: every child in full.
  */
 export async function approxPgCount(
   exec: CatalogExecutor,
   table: string,
   exact: () => Promise<number>,
+  childWeight?: (child: LiveChild) => number,
 ): Promise<number> {
   const qualified = `public.${table}`;
   const { rows } = await exec.query<{ kind: string | null; c: string | number | null }>(
@@ -37,7 +43,8 @@ export async function approxPgCount(
   );
   if (rows[0]?.kind === "p") {
     const children = await listLiveChildren(exec, qualified);
-    return children.reduce((sum, child) => sum + child.tuples, 0);
+    if (!childWeight) return children.reduce((sum, child) => sum + child.tuples, 0);
+    return Math.round(children.reduce((sum, child) => sum + child.tuples * childWeight(child), 0));
   }
   const estimate = rows[0]?.c == null ? -1 : Number(rows[0].c);
   if (estimate >= 0) return estimate;

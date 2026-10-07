@@ -114,7 +114,7 @@ describe("logs.pruneOlderThanChunk (SQLite)", () => {
     expect(await explorer.logs.pruneOlderThanChunk(100, 3)).toBe(2);
     expect(await explorer.logs.pruneOlderThanChunk(100, 3)).toBe(0);
     // The in-window row survives.
-    expect(await explorer.logs.byTx("0xnew")).toHaveLength(1);
+    expect(await explorer.logs.byTx("0xnew", 500)).toHaveLength(1);
   });
 });
 
@@ -322,7 +322,7 @@ describe("nativeTransfers.pruneOlderThanChunk (SQLite)", () => {
     expect(await explorer.nativeTransfers.pruneOlderThanChunk(100, 2)).toBe(1);
     expect(await explorer.nativeTransfers.pruneOlderThanChunk(100, 2)).toBe(0);
     expect(await explorer.nativeTransfers.count()).toBe(1);
-    expect(await explorer.nativeTransfers.byTx("0xnew")).toBeDefined();
+    expect(await explorer.nativeTransfers.byTx("0xnew", 500)).toBeDefined();
   });
 });
 
@@ -350,12 +350,12 @@ describe("SQLite twin of the Plan A PR-1 writer contracts", () => {
     const { explorer } = makeEnv();
     await explorer.logs.insertMany([storedLog("0xa", 10), { ...storedLog("0xa", 10), data: "0xdup" }]);
     await explorer.logs.insertMany([{ ...storedLog("0xa", 10), data: "0xlater" }, storedLog("0xb", 11)]);
-    expect((await explorer.logs.byTx("0xa")).map((l) => l.data)).toEqual(["0x"]);
-    expect(await explorer.logs.byTx("0xb")).toHaveLength(1);
+    expect((await explorer.logs.byTx("0xa", 10)).map((l) => l.data)).toEqual(["0x"]);
+    expect(await explorer.logs.byTx("0xb", 11)).toHaveLength(1);
 
     await explorer.nativeTransfers.insertMany([storedNative("0xn", 10), { ...storedNative("0xn", 10), value: "9" }]);
     await explorer.nativeTransfers.insertMany([{ ...storedNative("0xn", 10), value: "8" }]);
-    expect((await explorer.nativeTransfers.byTx("0xn"))?.value).toBe("1");
+    expect((await explorer.nativeTransfers.byTx("0xn", 10))?.value).toBe("1");
     expect(await explorer.nativeTransfers.count()).toBe(1);
   });
 
@@ -374,5 +374,44 @@ describe("SQLite twin of the Plan A PR-1 writer contracts", () => {
       fee: "42000",
     });
     expect(await explorer.transactions.countMissingReceipts()).toBe(0);
+  });
+});
+
+describe("SQLite twin of the Plan A PR-2 contracts (retention floors)", () => {
+  it("keeps no floors: writers skip nothing, there is no state to publish, a write is a no-op", async () => {
+    const { explorer } = makeEnv();
+    const zeros = { logs: 0, token_transfers: 0, native_transfers: 0, transactions: 0 };
+    expect(await explorer.retention.readForWrite()).toEqual({ floors: zeros, cutoffs: zeros });
+    expect(await explorer.retention.readState()).toBeNull();
+    await explorer.retention.writeRecord({ policy: { days: 7, txMult: 2 }, cutoffs: zeros, floors: { ...zeros, logs: 9 }, at: 1 });
+    expect(await explorer.retention.readForWrite()).toEqual({ floors: zeros, cutoffs: zeros });
+  });
+
+  it("readers ignore the block hints and keep today's hash lookups and SQL", async () => {
+    const { explorer } = makeEnv();
+    await explorer.logs.insertMany([storedLog("0xh", 10)]);
+    await explorer.nativeTransfers.insertMany([storedNative("0xh", 10)]);
+    await explorer.transactions.upsertMany([storedTx("0xh", 10)]);
+    // A hint that does not match the row's block still finds it: SQLite is keyed on the hash.
+    expect(await explorer.logs.byTx("0xh", 999)).toHaveLength(1);
+    expect(await explorer.nativeTransfers.byTx("0xh", 999)).toBeDefined();
+    expect(await explorer.nftMarket.transactionsByHashes(["0xh"], 500, 600)).toHaveLength(1);
+  });
+
+  it("blocks.maxNumberBefore and tsAtOrBelow answer from the blocks table", async () => {
+    const { explorer } = makeEnv();
+    await explorer.blocks.upsertMany(
+      [10, 11, 20].map((n) => ({
+        number: n, hash: `0xb${n}`, parentHash: null, ts: n === 11 ? 1_000 : n * 100, miner: null, gasUsed: "0",
+        gasLimit: "0", baseFee: null, txCount: 0, nativeValue: "0", tokenTransferCount: 0, contractDeployments: 0,
+        failedTxCount: 0, indexedAt: 0,
+      })),
+    );
+    // Blocks 10 and 11 share ts 1000: the highest number of the group wins.
+    expect(await explorer.blocks.maxNumberBefore(1_001)).toBe(11);
+    expect(await explorer.blocks.maxNumberBefore(1_000)).toBeNull();
+    expect(await explorer.blocks.maxNumberBefore(99_999)).toBe(20);
+    expect(await explorer.blocks.tsAtOrBelow(19)).toBe(1_000);
+    expect(await explorer.blocks.tsAtOrBelow(9)).toBeNull();
   });
 });

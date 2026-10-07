@@ -116,6 +116,7 @@ import {
   ExplorerPruner,
   isExplorerPruneEnabled,
   META_EXPLORER_PRUNE_ENABLED,
+  reconcileRetentionFloorsAtBoot,
   GapReplayer,
   PairHourlyBackfiller,
   PairHourlyPruner,
@@ -697,6 +698,9 @@ export class Application {
           liveReceipts: config.explorer.liveReceipts,
           onHistoryRangePersisted: (from, to) =>
             this.relationshipAggregator!.aggregateRange(from, to),
+          // The aggregator above is wired, so rows past retention that are
+          // not stored get their Nest Maps edges inline (Plan A PR-2).
+          relationshipEdges: true,
         },
         this.logger,
       );
@@ -1599,6 +1603,26 @@ export class Application {
         }
       } catch (err) {
         this.logger.error("ERC-20 delta floor not seeded at boot; windows with new transfers retry the seed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (runExplorer) {
+      // Retention floors under a longer window than they were computed for
+      // are lowered before any writer reads them (Explorer Plan A amendment
+      // A5); this role is their only writer. Never held, not even after a
+      // long downtime or during a node stall. Non-fatal: should it fail,
+      // writers keep the old floors until the pruner's next publish lowers
+      // them (retention on), or the next boot does (retention off).
+      try {
+        await reconcileRetentionFloorsAtBoot(
+          this.explorerRepos,
+          { days: this.config.explorer.retentionDays, txMult: this.config.explorer.txRetentionMultiplier },
+          this.logger.child("explorer-pruner"),
+        );
+      } catch (err) {
+        this.logger.error("Retention floors not reconciled at boot", {
           error: err instanceof Error ? err.message : String(err),
         });
       }

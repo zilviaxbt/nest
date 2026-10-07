@@ -204,7 +204,7 @@ export class NftSaleNormalizer implements ILifecycle {
     const rows: StoredNftSale[] = [];
     const claimedTx = new Set<string>();
     rows.push(...(await this.venuePass(from, to, legsByTx, claimedTx)));
-    rows.push(...(await this.fallbackPass(legsByTx, claimedTx)));
+    rows.push(...(await this.fallbackPass(from, to, legsByTx, claimedTx)));
 
     return market.insertSales(rows);
   }
@@ -314,6 +314,8 @@ export class NftSaleNormalizer implements ILifecycle {
   /* ---------------------------- fallback pass ----------------------------- */
 
   private async fallbackPass(
+    from: number,
+    to: number,
     legsByTx: Map<string, TransferLeg[]>,
     claimedTx: Set<string>,
   ): Promise<StoredNftSale[]> {
@@ -321,8 +323,11 @@ export class NftSaleNormalizer implements ILifecycle {
     const openTx = [...legsByTx.keys()].filter((h) => !claimedTx.has(h));
     if (openTx.length === 0) return [];
 
+    // Every open hash is the transaction of an NFT transfer in [from, to], so
+    // its transaction and its WETH legs are in those blocks too; the range
+    // lets a partitioned table reach only the partitions holding them.
     const txByHash = new Map<string, StoredTransaction>();
-    for (const tx of await market.transactionsByHashes(openTx)) txByHash.set(tx.hash, tx);
+    for (const tx of await market.transactionsByHashes(openTx, from, to)) txByHash.set(tx.hash, tx);
 
     // Contract-ness of every party + mediator in one bulk read. Unknown
     // addresses read as EOAs — the honest default on a partially-indexed store.
@@ -341,7 +346,7 @@ export class NftSaleNormalizer implements ILifecycle {
     const weth = this.config.wrappedNative.toLowerCase();
     const wethByTx = new Map<string, { to: string; amount: string }[]>();
     if (weth) {
-      for (const t of await market.tokenTransfersByTxHashes(openTx, weth)) {
+      for (const t of await market.tokenTransfersByTxHashes(openTx, weth, from, to)) {
         const list = wethByTx.get(t.txHash);
         const entry = { to: t.to, amount: t.amount };
         if (list) list.push(entry);

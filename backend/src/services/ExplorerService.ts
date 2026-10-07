@@ -414,10 +414,14 @@ export class ExplorerService {
   public async getTransaction(hash: string) {
     const tx = await this.explorer.transactions.get(hash);
     if (!tx) return null;
+    // A transaction's logs and transfers share its block. Passing it lets each
+    // lookup reach one partition once Explorer Plan A partitions the tables,
+    // and each applies its own table's retention floor: a transaction kept
+    // past the base window still renders without its logs and transfers.
     const [rawLogs, rawTransfers, nativeTransferRow] = await Promise.all([
-      this.explorer.logs.byTx(hash),
-      this.explorer.tokenTransfers.byTx(hash),
-      this.explorer.nativeTransfers.byTx(hash),
+      this.explorer.logs.byTx(hash, tx.blockNumber),
+      this.explorer.tokenTransfers.byTx(hash, tx.blockNumber),
+      this.explorer.nativeTransfers.byTx(hash, tx.blockNumber),
     ]);
     const logs = rawLogs.map((l) => ({
       ...l,

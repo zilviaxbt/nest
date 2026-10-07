@@ -144,6 +144,12 @@ export interface RoleRosterEntry {
   startedAt: number;
   /** Constructor names of every lifecycle component the process started. */
   jobs: string[];
+  /**
+   * Build contracts the process advertises (RoleRosterReporter's
+   * ROLE_CAPABILITIES, e.g. `explorer-storage/2`); empty for a build older
+   * than the field. Data only: not rendered.
+   */
+  capabilities?: string[];
   /** When this role last flushed its report (unix ms). */
   updatedAt: number;
   /** True when the role hasn't reported recently (process likely down). */

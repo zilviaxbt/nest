@@ -46,9 +46,28 @@ import type {
   TxDirection,
   TxReceiptData,
 } from "./IExplorerRepositories";
+import type { IExplorerRetentionRepository, RetentionState } from "./IExplorerRepositories";
 import { META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
 import { type BalanceDelta, mergeBalanceDeltas, parseDeltaFloor } from "./balanceDeltas";
 import { aggregate1155Deltas, coalesceNftOwnership, NFT_BURN_ADDRESSES } from "./NftRepository";
+import {
+  EXPLORER_HISTORY_TABLES,
+  type ExplorerHistoryTable,
+  META_EXPLORER_LEGACY_PREFIX,
+  META_EXPLORER_RETENTION_FLOORS,
+  META_EXPLORER_STORAGE_FLOORS,
+  parseLegacyLo,
+  parseRetentionFloors,
+  parseStorageFloors,
+  RETENTION_WRITE_VIEW_KEYS,
+  type RetentionFloorsRecord,
+  type RetentionWriteView,
+  serializeRetentionFloors,
+  type TableNumbers,
+  writeViewFromMeta,
+  ZERO_TABLE_NUMBERS,
+} from "./retentionFloors";
+import type { LiveChild } from "../pgCatalog";
 
 const MAX_HI = Number.MAX_SAFE_INTEGER;
 const PG_PARAM_LIMIT = 60000;
@@ -112,9 +131,6 @@ function sortByConflictKey<T>(rows: T[], key: (row: T) => string): T[] {
   });
 }
 
-/** The explorer history tables Explorer Plan A partitions on block_number. */
-type ExplorerHistoryTable = "logs" | "token_transfers" | "native_transfers" | "transactions";
-
 /**
  * One bounded retention chunk for the ExplorerPruner: delete at most `limit`
  * rows with ts < cutoffTs from the table itself, never from a partition.
@@ -149,6 +165,149 @@ async function pruneChunkOnly(
     [cutoffTs, limit],
   );
   return res.rowCount ?? 0;
+}
+
+// ----------------------------- retention floors ------------------------------
+
+/** One meta read of several keys; every floors read (writer, publisher, readers) is this statement. */
+const META_KEYS_SQL = `SELECT key, value FROM meta WHERE key = ANY($1::text[])`;
+
+async function readMetaKeys(exec: PgExecutor, keys: readonly string[]): Promise<Map<string, string>> {
+  const { rows } = await exec.query<{ key: string; value: string }>(META_KEYS_SQL, [[...keys]]);
+  return new Map(rows.map((r) => [r.key, r.value]));
+}
+
+/** What user-facing reads apply: the retention floors, and the legacy leaf bounds counts scale by. */
+interface ReaderFloors {
+  /** Per table: no row below this block is shown (the retention floor; 0 = everything). */
+  readonly floors: TableNumbers;
+  /** Per table: `lo` of `explorer:partitioning:legacy:<table>`, once the cutover swapped it. */
+  readonly legacyLo: Partial<Record<ExplorerHistoryTable, number>>;
+}
+
+const OPEN_READER_FLOORS: ReaderFloors = { floors: ZERO_TABLE_NUMBERS, legacyLo: {} };
+const READER_FLOOR_KEYS = [
+  META_EXPLORER_RETENTION_FLOORS,
+  ...EXPLORER_HISTORY_TABLES.map((t) => `${META_EXPLORER_LEGACY_PREFIX}${t}`),
+];
+
+/** Default staleness of the per-process reader floors (design §4.1). */
+export const RETENTION_FLOOR_TTL_MS = 30_000;
+
+/**
+ * The retention floors user-facing reads apply, read at most once per TTL per
+ * process and shared by every repository set built over one pool (so the
+ * transaction-bound sets too). Floors move once per pruner pass; on a plain
+ * table the pruner's deletes already hide what a floor would, so a stale floor
+ * there changes nothing, and once partitioned a floor at most this old only
+ * keeps rows today's pruner has just deleted visible a little longer. A
+ * missing key reads as 0 and a failed read keeps the last value read (0
+ * before the first), failing open to "everything stored is visible". A read
+ * runs on the caller's own executor, so a reader inside a transaction never
+ * waits for a second pool connection, and concurrent misses share one read.
+ * The process's own floor writes invalidate it.
+ */
+class RetentionFloorCache {
+  private value: ReaderFloors | undefined;
+  private readAt = 0;
+  private inflight: { promise: Promise<ReaderFloors> } | null = null;
+  /** Bumped by every invalidation, so a read that started before one never repopulates the cache. */
+  private generation = 0;
+
+  constructor(
+    private readonly ttlMs: number,
+    private readonly now: () => number,
+  ) {}
+
+  public read(exec: PgExecutor): Promise<ReaderFloors> {
+    if (this.value && this.now() - this.readAt < this.ttlMs) return Promise.resolve(this.value);
+    if (this.inflight) return this.inflight.promise;
+    const holder: { promise: Promise<ReaderFloors> } = { promise: this.fetch(exec, this.generation) };
+    this.inflight = holder;
+    void holder.promise.finally(() => {
+      if (this.inflight === holder) this.inflight = null;
+    });
+    return holder.promise;
+  }
+
+  public invalidate(): void {
+    this.value = undefined;
+    this.inflight = null;
+    this.generation++;
+  }
+
+  private async fetch(exec: PgExecutor, generation: number): Promise<ReaderFloors> {
+    try {
+      const values = await readMetaKeys(exec, READER_FLOOR_KEYS);
+      const record = parseRetentionFloors(values.get(META_EXPLORER_RETENTION_FLOORS));
+      const legacyLo: Partial<Record<ExplorerHistoryTable, number>> = {};
+      for (const t of EXPLORER_HISTORY_TABLES) {
+        const lo = parseLegacyLo(values.get(`${META_EXPLORER_LEGACY_PREFIX}${t}`));
+        if (lo !== undefined) legacyLo[t] = lo;
+      }
+      const view: ReaderFloors = { floors: record?.floors ?? ZERO_TABLE_NUMBERS, legacyLo };
+      if (generation === this.generation) {
+        this.value = view;
+        this.readAt = this.now();
+      }
+      return view;
+    } catch {
+      return this.value ?? OPEN_READER_FLOORS;
+    }
+  }
+}
+
+/**
+ * How much of a partition's row estimate a floor-scaled count keeps (design
+ * §4.4): a partition wholly at or above the floor counts in full, one wholly
+ * below counts 0, and one the floor cuts counts the part of its range above
+ * the floor, assuming uniform density. The legacy partition starts at
+ * MINVALUE, so its range starts at the `lo` the cutover recorded; a MINVALUE
+ * partition without one (a fresh store's base) and any bound that is not a
+ * finite range count in full. Never used on a plain table.
+ */
+function floorWeight(view: ReaderFloors, t: ExplorerHistoryTable): (child: LiveChild) => number {
+  const floor = view.floors[t];
+  return (child) => {
+    const b = child.bound;
+    if (!b || b.kind !== "range" || b.hi === Infinity) return 1;
+    if (b.hi <= floor) return 0;
+    const lo = b.lo === -Infinity ? view.legacyLo[t] : b.lo;
+    if (lo === undefined || lo >= floor) return 1;
+    if (b.hi <= lo) return 0;
+    return (b.hi - floor) / (b.hi - lo);
+  };
+}
+
+/** Where every repository reads its floors from (one cache per pool). */
+type FloorSource = (exec: PgExecutor) => Promise<ReaderFloors>;
+
+class PgRetentionRepository implements IExplorerRetentionRepository {
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly cache: RetentionFloorCache,
+  ) {}
+
+  public async readForWrite(): Promise<RetentionWriteView> {
+    // The floors, the storage floors and the operator's prune switch, in one statement.
+    return writeViewFromMeta(await readMetaKeys(this.exec, RETENTION_WRITE_VIEW_KEYS));
+  }
+
+  public async readState(): Promise<RetentionState> {
+    const values = await readMetaKeys(this.exec, [META_EXPLORER_RETENTION_FLOORS, META_EXPLORER_STORAGE_FLOORS]);
+    return {
+      record: parseRetentionFloors(values.get(META_EXPLORER_RETENTION_FLOORS)),
+      storage: parseStorageFloors(values.get(META_EXPLORER_STORAGE_FLOORS)),
+    };
+  }
+
+  public async writeRecord(record: RetentionFloorsRecord): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      [META_EXPLORER_RETENTION_FLOORS, serializeRetentionFloors(record)],
+    );
+    this.cache.invalidate();
+  }
 }
 
 // --------------------------------- mappers ----------------------------------
@@ -486,6 +645,23 @@ class PgBlockRepository {
     );
     return rows[0] != null ? Number(rows[0].n) : null;
   }
+  public async maxNumberBefore(before: number): Promise<number | null> {
+    // idx_blocks_ts (ts DESC) read from the first entry below the cutoff; the
+    // number tiebreak sorts only the one timestamp group it lands in (about
+    // ten blocks share a second on this chain).
+    const { rows } = await this.exec.query<{ n: number }>(
+      `SELECT number AS n FROM blocks WHERE ts < $1 ORDER BY ts DESC, number DESC LIMIT 1`,
+      [before],
+    );
+    return rows[0] != null ? Number(rows[0].n) : null;
+  }
+  public async tsAtOrBelow(number: number): Promise<number | null> {
+    const { rows } = await this.exec.query<{ ts: number }>(
+      `SELECT ts FROM blocks WHERE number <= $1 ORDER BY number DESC LIMIT 1`,
+      [number],
+    );
+    return rows[0] != null ? Number(rows[0].ts) : null;
+  }
   public async countInRange(from: number, to: number): Promise<number> {
     if (from > to) return 0;
     const { rows } = await this.exec.query<{ c: number }>(
@@ -683,7 +859,15 @@ async function txUpdateTargets(
 }
 
 class PgTransactionRepository {
-  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly batch: Batch,
+    private readonly floors: FloorSource,
+  ) {}
+  /** The transactions retention floor user-facing reads apply (Explorer Plan A PR-2). */
+  private async floor(): Promise<number> {
+    return (await this.floors(this.exec)).floors.transactions;
+  }
   public async upsert(t: StoredTransaction): Promise<void> {
     await this.upsertMany([t]);
   }
@@ -728,25 +912,40 @@ class PgTransactionRepository {
     });
   }
   public async get(hash: string): Promise<StoredTransaction | undefined> {
-    const { rows } = await this.exec.query<TxRow>(`SELECT * FROM transactions WHERE hash=$1`, [
+    // Every user-facing read below adds `block_number >= floor`: the rows
+    // below it are exactly the ones today's pruner deletes (retentionFloors.ts),
+    // and on a partitioned table the predicate prunes the partitions below it
+    // at plan time (node-postgres plans each unnamed statement with its values).
+    const { rows } = await this.exec.query<TxRow>(`SELECT * FROM transactions WHERE hash=$1 AND block_number >= $2`, [
       hash.toLowerCase(),
+      await this.floor(),
     ]);
-    return rows[0] ? toTx(rows[0]) : undefined;
+    // A hash is unique in a plain table. Once partitioned it is unique per
+    // partition, and a deep reorg that moves a transaction across a partition
+    // boundary leaves a copy on each side (Plan A amendment A10); the newer
+    // block is the one the old single-row upsert would have kept. Picked here
+    // rather than by ORDER BY, which would read every partition's probe anyway.
+    let newest: TxRow | undefined;
+    for (const r of rows) if (!newest || Number(r.block_number) > Number(newest.block_number)) newest = r;
+    return newest ? toTx(newest) : undefined;
   }
   public async latest(limit: number, before?: number): Promise<StoredTransaction[]> {
+    const floor = await this.floor();
     const { rows } =
       before != null
         ? await this.exec.query<TxRow>(
-            `SELECT * FROM transactions WHERE block_number < $1 ORDER BY block_number DESC, tx_index DESC LIMIT $2`,
-            [before, limit],
+            `SELECT * FROM transactions WHERE block_number < $1 AND block_number >= $3 ORDER BY block_number DESC, tx_index DESC LIMIT $2`,
+            [before, limit, floor],
           )
         : await this.exec.query<TxRow>(
-            `SELECT * FROM transactions ORDER BY block_number DESC, tx_index DESC LIMIT $1`,
-            [limit],
+            `SELECT * FROM transactions WHERE block_number >= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $1`,
+            [limit, floor],
           );
     return rows.map(toTx);
   }
   public async byBlock(blockNumber: number, limit = 1000): Promise<StoredTransaction[]> {
+    // A block below the floor shows no transactions, as today once pruned.
+    if (blockNumber < (await this.floor())) return [];
     const { rows } = await this.exec.query<TxRow>(
       `SELECT * FROM transactions WHERE block_number=$1 ORDER BY tx_index ASC LIMIT $2`,
       [blockNumber, limit],
@@ -760,17 +959,18 @@ class PgTransactionRepository {
     before = MAX_HI,
   ): Promise<StoredTransaction[]> {
     const a = address.toLowerCase();
+    const floor = await this.floor();
     if (direction === "from") {
       const { rows } = await this.exec.query<TxRow>(
-        `SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
-        [a, before, limit],
+        `SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+        [a, before, limit, floor],
       );
       return rows.map(toTx);
     }
     if (direction === "to") {
       const { rows } = await this.exec.query<TxRow>(
-        `SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
-        [a, before, limit],
+        `SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+        [a, before, limit, floor],
       );
       return rows.map(toTx);
     }
@@ -778,29 +978,37 @@ class PgTransactionRepository {
     // instead of an OR predicate, whose BitmapOr materializes EVERY matching row
     // for a hot address before the top-N sort. UNION, not UNION ALL: a
     // self-transfer (from_addr = to_addr) matches both branches and must not
-    // duplicate — same shape as PgSwapRepository.recentByWallet.
+    // duplicate — same shape as PgSwapRepository.recentByWallet. The floor is
+    // in both probes, so neither spends its LIMIT on rows the result drops.
     const { rows } = await this.exec.query<TxRow>(
       `SELECT * FROM (
-         (SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
+         (SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
          UNION
-         (SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
+         (SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
        ) u ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
-      [a, before, limit],
+      [a, before, limit, floor],
     );
     return rows.map(toTx);
   }
   public async count(): Promise<number> {
     // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
-    return approxPgCount(this.exec, "transactions", async () => {
-      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM transactions`);
-      return rows[0].c;
-    });
+    // Partitioned: each partition scaled to its part above the floor.
+    const view = await this.floors(this.exec);
+    return approxPgCount(
+      this.exec,
+      "transactions",
+      async () => {
+        const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM transactions`);
+        return rows[0].c;
+      },
+      floorWeight(view, "transactions"),
+    );
   }
   public async countForAddress(address: string): Promise<number> {
     const a = address.toLowerCase();
     const { rows } = await this.exec.query<{ c: number }>(
-      `SELECT COUNT(*) AS c FROM transactions WHERE from_addr=$1 OR to_addr=$1`,
-      [a],
+      `SELECT COUNT(*) AS c FROM transactions WHERE (from_addr=$1 OR to_addr=$1) AND block_number >= $2`,
+      [a, await this.floor()],
     );
     return rows[0].c;
   }
@@ -930,7 +1138,11 @@ class PgTransactionRepository {
 }
 
 class PgLogRepository {
-  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly batch: Batch,
+    private readonly floors: FloorSource,
+  ) {}
   public async insertMany(logs: StoredLog[]): Promise<void> {
     if (!logs.length) return;
     // Targetless DO NOTHING: it arbitrates on the unique key of the relation
@@ -954,10 +1166,16 @@ class PgLogRepository {
       ),
     );
   }
-  public async byTx(hash: string): Promise<StoredLog[]> {
+  public async byTx(hash: string, blockNumber: number): Promise<StoredLog[]> {
+    // The transaction's own block: on a partitioned table this is a probe of
+    // one partition's key instead of every partition's (byTx hints, Explorer
+    // Plan A PR-2). Below the logs floor the answer is [], as once pruned.
+    // Should a deep reorg have moved the transaction (amendment A10), the
+    // rows its old block left behind are no longer shown with it.
+    if (blockNumber < (await this.floors(this.exec)).floors.logs) return [];
     const { rows } = await this.exec.query<LogRow>(
-      `SELECT * FROM logs WHERE tx_hash=$1 ORDER BY log_index ASC`,
-      [hash.toLowerCase()],
+      `SELECT * FROM logs WHERE block_number=$2 AND tx_hash=$1 ORDER BY log_index ASC`,
+      [hash.toLowerCase(), blockNumber],
     );
     return rows.map(toLog);
   }
@@ -970,7 +1188,15 @@ class PgLogRepository {
 }
 
 class PgTokenTransferRepository {
-  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly batch: Batch,
+    private readonly floors: FloorSource,
+  ) {}
+  /** The token_transfers retention floor user-facing reads apply (Explorer Plan A PR-2). */
+  private async floor(): Promise<number> {
+    return (await this.floors(this.exec)).floors.token_transfers;
+  }
   public async insertMany(transfers: StoredTokenTransfer[]): Promise<void> {
     if (!transfers.length) return;
     // Rows only. Balance deltas used to ride this statement's RETURNING (PK
@@ -1066,10 +1292,12 @@ class PgTokenTransferRepository {
       return rows[0].c;
     });
   }
-  public async byTx(hash: string): Promise<StoredTokenTransfer[]> {
+  public async byTx(hash: string, blockNumber: number): Promise<StoredTokenTransfer[]> {
+    // As PgLogRepository.byTx: one partition, [] below the floor.
+    if (blockNumber < (await this.floor())) return [];
     const { rows } = await this.exec.query<TransferRow>(
-      `SELECT * FROM token_transfers WHERE tx_hash=$1 ORDER BY log_index ASC`,
-      [hash.toLowerCase()],
+      `SELECT * FROM token_transfers WHERE block_number=$2 AND tx_hash=$1 ORDER BY log_index ASC`,
+      [hash.toLowerCase(), blockNumber],
     );
     return rows.map(toTransfer);
   }
@@ -1080,24 +1308,27 @@ class PgTokenTransferRepository {
     beforeLog = 0,
   ): Promise<StoredTokenTransfer[]> {
     // Composite cursor via Pg row-value comparison; (before, 0) reproduces the
-    // legacy bare-block `block_number < before` exactly.
+    // legacy bare-block `block_number < before` exactly. The cursor implies
+    // block_number <= before, but a row comparison does not prune partitions
+    // (PostgreSQL 16), so that bound is spelled out beside the floor.
     const { rows } = await this.exec.query<TransferRow>(
-      `SELECT * FROM token_transfers WHERE token=$1 AND (block_number, log_index) < ($2, $3) ORDER BY block_number DESC, log_index DESC LIMIT $4`,
-      [token.toLowerCase(), before, beforeLog, limit],
+      `SELECT * FROM token_transfers WHERE token=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4`,
+      [token.toLowerCase(), before, beforeLog, limit, await this.floor()],
     );
     return rows.map(toTransfer);
   }
   public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredTokenTransfer[]> {
     const a = address.toLowerCase();
     // Ordered LIMIT probes + UNION (not ALL — a from=to self-transfer matches
-    // both branches) instead of a BitmapOr that materializes all matches.
+    // both branches) instead of a BitmapOr that materializes all matches. The
+    // floor is in both probes (see PgTransactionRepository.byAddress).
     const { rows } = await this.exec.query<TransferRow>(
       `SELECT * FROM (
-         (SELECT * FROM token_transfers WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3)
+         (SELECT * FROM token_transfers WHERE from_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, log_index DESC LIMIT $3)
          UNION
-         (SELECT * FROM token_transfers WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3)
+         (SELECT * FROM token_transfers WHERE to_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, log_index DESC LIMIT $3)
        ) u ORDER BY block_number DESC, log_index DESC LIMIT $3`,
-      [a, before, limit],
+      [a, before, limit, await this.floor()],
     );
     return rows.map(toTransfer);
   }
@@ -1121,17 +1352,24 @@ class PgTokenTransferRepository {
   }
   public async countByToken(token: string): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(
-      `SELECT COUNT(*) AS c FROM token_transfers WHERE token=$1`,
-      [token.toLowerCase()],
+      `SELECT COUNT(*) AS c FROM token_transfers WHERE token=$1 AND block_number >= $2`,
+      [token.toLowerCase(), await this.floor()],
     );
     return rows[0].c;
   }
   public async count(): Promise<number> {
     // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
-    return approxPgCount(this.exec, "token_transfers", async () => {
-      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_transfers`);
-      return rows[0].c;
-    });
+    // Partitioned: each partition scaled to its part above the floor.
+    const view = await this.floors(this.exec);
+    return approxPgCount(
+      this.exec,
+      "token_transfers",
+      async () => {
+        const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_transfers`);
+        return rows[0].c;
+      },
+      floorWeight(view, "token_transfers"),
+    );
   }
   public async firstInboundByToken(
     token: string,
@@ -1140,11 +1378,11 @@ class PgTokenTransferRepository {
     const { rows } = await this.exec.query<{ address: string; ts: number; block_number: number }>(
       `SELECT to_addr AS address, MIN(ts) AS ts, MIN(block_number) AS block_number
        FROM token_transfers
-       WHERE token=$1 AND to_addr != from_addr
+       WHERE token=$1 AND to_addr != from_addr AND block_number >= $3
        GROUP BY to_addr
        ORDER BY ts ASC
        LIMIT $2`,
-      [token.toLowerCase(), limit],
+      [token.toLowerCase(), limit, await this.floor()],
     );
     return rows.map((r) => ({ address: r.address, ts: Number(r.ts), blockNumber: Number(r.block_number) }));
   }
@@ -1717,7 +1955,11 @@ class PgNftRepository {
 }
 
 class PgNativeTransferRepository {
-  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly batch: Batch,
+    private readonly floors: FloorSource,
+  ) {}
   public async insertMany(rows: StoredNativeTransfer[]): Promise<void> {
     if (!rows.length) return;
     // Targetless DO NOTHING for the reason PgLogRepository.insertMany gives:
@@ -1735,15 +1977,25 @@ class PgNativeTransferRepository {
   }
   public async count(): Promise<number> {
     // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
-    return approxPgCount(this.exec, "native_transfers", async () => {
-      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM native_transfers`);
-      return rows[0].c;
-    });
+    // Partitioned: each partition scaled to its part above the floor.
+    const view = await this.floors(this.exec);
+    return approxPgCount(
+      this.exec,
+      "native_transfers",
+      async () => {
+        const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM native_transfers`);
+        return rows[0].c;
+      },
+      floorWeight(view, "native_transfers"),
+    );
   }
-  public async byTx(hash: string): Promise<StoredNativeTransfer | undefined> {
-    const { rows } = await this.exec.query<NtRow>(`SELECT * FROM native_transfers WHERE tx_hash=$1`, [
-      hash.toLowerCase(),
-    ]);
+  public async byTx(hash: string, blockNumber: number): Promise<StoredNativeTransfer | undefined> {
+    // As PgLogRepository.byTx: one partition, nothing below the floor.
+    if (blockNumber < (await this.floors(this.exec)).floors.native_transfers) return undefined;
+    const { rows } = await this.exec.query<NtRow>(
+      `SELECT * FROM native_transfers WHERE block_number=$2 AND tx_hash=$1`,
+      [hash.toLowerCase(), blockNumber],
+    );
     return rows[0] ? toNt(rows[0]) : undefined;
   }
   public async byBlockRange(fromBlock: number, toBlock: number): Promise<StoredNativeTransfer[]> {
@@ -2375,11 +2627,14 @@ class PgNftMarketRepository {
     }));
   }
 
-  public async transactionsByHashes(hashes: string[]): Promise<StoredTransaction[]> {
+  public async transactionsByHashes(hashes: string[], fromBlock: number, toBlock: number): Promise<StoredTransaction[]> {
     if (!hashes.length) return [];
+    // The block range lets a partitioned table prune to the chunk's
+    // partitions; without it a hash list probes every partition's key.
+    // Internal (the NFT normalizer): not retention-floored.
     const { rows } = await this.exec.query<TxRow>(
-      `SELECT * FROM transactions WHERE hash = ANY($1)`,
-      [hashes],
+      `SELECT * FROM transactions WHERE block_number BETWEEN $2 AND $3 AND hash = ANY($1)`,
+      [hashes, fromBlock, toBlock],
     );
     return rows.map(toTx);
   }
@@ -2387,11 +2642,13 @@ class PgNftMarketRepository {
   public async tokenTransfersByTxHashes(
     hashes: string[],
     token: string,
+    fromBlock: number,
+    toBlock: number,
   ): Promise<StoredTokenTransfer[]> {
     if (!hashes.length) return [];
     const { rows } = await this.exec.query<TransferRow>(
-      `SELECT * FROM token_transfers WHERE token = $1 AND tx_hash = ANY($2)`,
-      [token.toLowerCase(), hashes],
+      `SELECT * FROM token_transfers WHERE block_number BETWEEN $3 AND $4 AND token = $1 AND tx_hash = ANY($2)`,
+      [token.toLowerCase(), hashes, fromBlock, toBlock],
     );
     return rows.map(toTransfer);
   }
@@ -3221,28 +3478,46 @@ class PgExplorerGapRepository implements IExplorerGapRepository {
 }
 
 /** Build the full explorer repository set bound to one executor (pool or tx client). */
-function buildSet(exec: PgExecutor, batch: Batch): Omit<IExplorerRepositories, "transaction"> {
+function buildSet(
+  exec: PgExecutor,
+  batch: Batch,
+  floors: RetentionFloorCache,
+): Omit<IExplorerRepositories, "transaction"> {
+  const floorSource: FloorSource = (e) => floors.read(e);
   return {
     blocks: new PgBlockRepository(exec, batch),
-    transactions: new PgTransactionRepository(exec, batch),
-    logs: new PgLogRepository(exec, batch),
-    tokenTransfers: new PgTokenTransferRepository(exec, batch),
+    transactions: new PgTransactionRepository(exec, batch, floorSource),
+    logs: new PgLogRepository(exec, batch, floorSource),
+    tokenTransfers: new PgTokenTransferRepository(exec, batch, floorSource),
     nft: new PgNftRepository(exec, batch),
     nftMarket: new PgNftMarketRepository(exec, batch),
-    nativeTransfers: new PgNativeTransferRepository(exec, batch),
+    nativeTransfers: new PgNativeTransferRepository(exec, batch, floorSource),
     contractCreations: new PgContractCreationRepository(exec, batch),
     relationships: new PgRelationshipRepository(exec, batch),
     addresses: new PgAddressRepository(exec, batch),
     labels: new PgLabelRepository(exec),
     gaps: new PgExplorerGapRepository(exec),
+    retention: new PgRetentionRepository(exec, floors),
     meta: new PgExplorerMeta(exec),
   };
 }
 
+export interface PgExplorerRepositoryOptions {
+  /**
+   * How long user-facing reads may keep using retention floors they read
+   * (default {@link RETENTION_FLOOR_TTL_MS}). 0 re-reads on every call.
+   */
+  readonly retentionFloorTtlMs?: number;
+}
+
 /** Postgres-backed implementation of {@link IExplorerRepositories}. */
-export function createPgExplorerRepositories(pg: PgDatabase): IExplorerRepositories {
+export function createPgExplorerRepositories(
+  pg: PgDatabase,
+  options: PgExplorerRepositoryOptions = {},
+): IExplorerRepositories {
+  const floors = new RetentionFloorCache(options.retentionFloorTtlMs ?? RETENTION_FLOOR_TTL_MS, () => Date.now());
   const make = (exec: PgExecutor, batch: Batch): IExplorerRepositories => ({
-    ...buildSet(exec, batch),
+    ...buildSet(exec, batch, floors),
     transaction: async <T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> =>
       batch(async (client) => {
         // Inside the tx, every repo write must land on the same client, and any

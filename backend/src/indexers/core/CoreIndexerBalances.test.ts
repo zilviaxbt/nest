@@ -172,7 +172,7 @@ describe("ERC-20 balance deltas follow block novelty", () => {
 
     expect(balance(BOB)).toBe(5);
     expect(balance(ALICE)).toBe(-12);
-    expect(await env.explorer.tokenTransfers.byTx(`0xa${(76_600_150).toString(16)}t0`)).toHaveLength(1);
+    expect(await env.explorer.tokenTransfers.byTx(`0xa${(76_600_150).toString(16)}t0`, 76_600_150)).toHaveLength(1);
   });
 
   it("the boot seed puts D at the lowest owed block, so that late heal keeps its deltas end to end", async () => {
@@ -209,7 +209,7 @@ describe("ERC-20 balance deltas follow block novelty", () => {
     expect(await indexer.ingestBlock(60_000_000)).toBe(true);
     expect(balance(BOB)).toBeUndefined();
     // The rows are stored exactly as before; only the delta is withheld.
-    expect(await env.explorer.tokenTransfers.byTx(`0xa${(60_000_000).toString(16)}t0`)).toHaveLength(1);
+    expect(await env.explorer.tokenTransfers.byTx(`0xa${(60_000_000).toString(16)}t0`, 60_000_000)).toHaveLength(1);
   });
 
   it("(was wrong) a window straddling D applies the blocks at or above it, whatever their ts", async () => {
@@ -254,7 +254,7 @@ describe("ERC-20 balance deltas follow block novelty", () => {
     // address_stats rule). The replacement's rows are stored for display.
     expect(balance(BOB)).toBe(5);
     expect(balance(CAROL)).toBeUndefined();
-    expect(await env.explorer.tokenTransfers.byTx(`0xc${(1_000).toString(16)}t0`)).toHaveLength(1);
+    expect(await env.explorer.tokenTransfers.byTx(`0xc${(1_000).toString(16)}t0`, 1_000)).toHaveLength(1);
   });
 
   it("the healer and the live tail on the same block apply its deltas once, whichever commits first", async () => {

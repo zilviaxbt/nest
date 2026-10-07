@@ -381,6 +381,8 @@ function fakeRepos() {
   const results: unknown[][] = [];
   const exec: PgExecutor = {
     query: async <T>(text: string, params?: readonly unknown[]) => {
+      // The retention-floor meta read (no floors here) is not what these pin.
+      if (text.startsWith("SELECT key, value FROM meta WHERE key = ANY(")) return { rows: [] as T[], rowCount: 0 };
       statements.push({ text, params: [...(params ?? [])] });
       const rows = (results.shift() ?? []) as T[];
       return { rows, rowCount: rows.length };
@@ -502,9 +504,12 @@ describe("PgTokenTransferRepository (SQL shape)", () => {
     const { statements, repos } = fakeRepos();
     await repos.tokenTransfers.byToken(NFT, 25, 100, 3);
     expect(statements[0].text).toContain("(block_number, log_index) < ($2, $3)");
-    expect(statements[0].params).toEqual([NFT, 100, 3, 25]);
+    // $5 is the retention floor (none here); the cursor's block bound is
+    // spelled out too, because a row comparison does not prune partitions.
+    expect(statements[0].text).toContain("AND block_number >= $5 AND block_number <= $2");
+    expect(statements[0].params).toEqual([NFT, 100, 3, 25, 0]);
     await repos.tokenTransfers.byToken(NFT, 25, 100);
-    expect(statements[1].params).toEqual([NFT, 100, 0, 25]);
+    expect(statements[1].params).toEqual([NFT, 100, 0, 25, 0]);
   });
 });
 

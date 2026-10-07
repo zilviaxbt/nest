@@ -1,7 +1,7 @@
 import type { IChainClient, ILifecycle, ILogger } from "../../interfaces";
-import type { AddressRelationship } from "../../types";
 import type { IExplorerRepositories } from "../../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
+import { RelationshipDeltaAccumulator } from "./relationshipDeltas";
 
 /** Highest block the relationship aggregator has processed (shared explorer meta). */
 export const META_REL_BLOCK = "explorerRelBlock";
@@ -137,51 +137,18 @@ export class RelationshipAggregator implements ILifecycle {
     return to - from + 1;
   }
 
-  /** Aggregate a specific block range into relationship deltas. */
+  /**
+   * Aggregate a specific block range into relationship deltas. It reads
+   * stored rows only, so a row CoreIndexer did not store because it is past
+   * retention is never counted here: its edges were applied inline, in the
+   * transaction that inserted its block (relationshipDeltas.ts, Explorer Plan
+   * A PR-2). A row is either stored or not, so each is counted once.
+   */
   public async aggregateRange(from: number, to: number): Promise<void> {
-    const deltas = new Map<string, AddressRelationship>();
-    const key = (src: string, dst: string) => `${src}|${dst}`;
-    const ensure = (src: string, dst: string, firstTs: number, lastTs: number): AddressRelationship => {
-      const k = key(src, dst);
-      let d = deltas.get(k);
-      if (!d) {
-        d = {
-          src,
-          dst,
-          firstTs,
-          lastTs,
-          txCount: 0,
-          successCount: 0,
-          failCount: 0,
-          nativeValue: "0",
-          tokenTransferCount: 0,
-          contractCalls: 0,
-        };
-        deltas.set(k, d);
-      } else {
-        d.firstTs = Math.min(d.firstTs, firstTs);
-        d.lastTs = Math.max(d.lastTs, lastTs);
-      }
-      return d;
-    };
-
-    for (const row of await this.repos.relationships.aggregateTxRange(from, to)) {
-      if (!row.dst) continue;
-      const d = ensure(row.src, row.dst, row.firstTs, row.lastTs);
-      d.txCount += row.tx;
-      d.successCount += row.success;
-      d.failCount += row.fail;
-      d.contractCalls += row.calls;
-      d.nativeValue = (BigInt(d.nativeValue) + BigInt(Math.round(row.nativeVal ?? 0))).toString();
-    }
-
-    for (const row of await this.repos.relationships.aggregateTransferRange(from, to)) {
-      if (!row.dst) continue;
-      const d = ensure(row.src, row.dst, row.firstTs, row.lastTs);
-      d.tokenTransferCount += row.tt;
-    }
-
-    await this.repos.relationships.applyDeltas([...deltas.values()]);
+    const deltas = new RelationshipDeltaAccumulator();
+    deltas.addTxAggs(await this.repos.relationships.aggregateTxRange(from, to));
+    deltas.addTransferAggs(await this.repos.relationships.aggregateTransferRange(from, to));
+    await this.repos.relationships.applyDeltas(deltas.toArray());
   }
 
   private sleep(ms: number): Promise<void> {

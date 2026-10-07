@@ -27,6 +27,7 @@ import type {
 import type { TxDirection, TxReceiptData } from "./TransactionRepository";
 import type { HolderBalance } from "./TokenTransferRepository";
 import type { BalanceDelta } from "./balanceDeltas";
+import type { RetentionFloorsRecord, RetentionWriteView, TableNumbers } from "./retentionFloors";
 
 export type { AddressTouch } from "./AddressRepository";
 export type { BalanceDelta } from "./balanceDeltas";
@@ -116,6 +117,20 @@ export interface IBlockRepository {
    * even when the history tables below the cutoff are gone.
    */
   minNumberSince(since: number): Promise<number | null>;
+  /**
+   * Highest block number with ts < before, or null when none: the retention
+   * floor of a cutoff is this + 1 (ExplorerPruner). The highest, not the
+   * first at or after the cutoff, so that an unhealed gap just above the
+   * cutoff stays at or above the floor. One idx_blocks_ts seek plus a sort of
+   * the one timestamp group it lands in.
+   */
+  maxNumberBefore(before: number): Promise<number | null>;
+  /**
+   * ts of the highest indexed block at or below `number`, or null when none:
+   * the chain time ExplorerPruner checks the wall clock against before it
+   * moves a retention floor. One primary-key seek.
+   */
+  tsAtOrBelow(number: number): Promise<number | null>;
   /** Count of blocks with number in the inclusive range [from, to]. */
   countInRange(from: number, to: number): Promise<number>;
   /**
@@ -137,6 +152,17 @@ export interface ITransactionRepository {
    * conflicted rows that would change, valid on a plain or a partitioned table.
    */
   upsertMany(txs: StoredTransaction[]): Promise<void>;
+  // User-facing reads below (get, latest, byBlock, byAddress, count,
+  // countForAddress) show no row below the transactions retention floor on
+  // Postgres (Explorer Plan A PR-2, retentionFloors.ts): exactly the rows
+  // today's pruner leaves, on a plain or a partitioned table. Internal
+  // readers (blocksMissingReceipts, the relationship and NFT range reads) are
+  // not floored: what they can still use is strictly more complete.
+  /**
+   * The stored transaction with this hash. Should a deep reorg have left a
+   * copy in two partitions, the one at the higher block (what the old
+   * single-row upsert would have kept).
+   */
   get(hash: string): Promise<StoredTransaction | undefined>;
   latest(limit: number, beforeBlock?: number): Promise<StoredTransaction[]>;
   byBlock(blockNumber: number, limit?: number): Promise<StoredTransaction[]>;
@@ -146,6 +172,7 @@ export interface ITransactionRepository {
     limit: number,
     beforeBlock?: number,
   ): Promise<StoredTransaction[]>;
+  /** Estimated; on a partitioned table each partition is scaled to its part above the floor. */
   count(): Promise<number>;
   countForAddress(address: string): Promise<number>;
   /** Pending-receipt backlog; an estimate on Postgres, never an exact count of a partitioned table. */
@@ -181,7 +208,14 @@ export interface ILogRepository {
    * partitioned it, the key of the partition the row lands in.
    */
   insertMany(logs: StoredLog[]): Promise<void>;
-  byTx(hash: string): Promise<StoredLog[]>;
+  /**
+   * A transaction's logs. `blockNumber` is the block of the transaction row
+   * (a transaction's logs share its block) and is required, so the lookup
+   * reaches one partition once the table is partitioned on block_number. On
+   * Postgres: [] when the block is below the logs retention floor, else
+   * `block_number = blockNumber AND tx_hash = hash`. SQLite ignores the hint.
+   */
+  byTx(hash: string, blockNumber: number): Promise<StoredLog[]>;
   // NOTE: there is deliberately no byAddress here. It existed with zero
   // callers, and its index (idx_logs_address_block, 12 GB) cost write
   // amplification on the hottest insert path in the system for nothing.
@@ -235,11 +269,18 @@ export interface ITokenTransferRepository {
    * states (deltaFloor.balanceReseedRefusal).
    */
   backfillBalances(): Promise<number>;
-  byTx(hash: string): Promise<StoredTokenTransfer[]>;
+  // User-facing reads (byTx, byToken, byAddress, countByToken, count,
+  // firstInboundByToken) show no row below the token_transfers retention
+  // floor on Postgres (see ITransactionRepository); byBlockRange and
+  // firstBlockInRange are internal and unfloored.
+  /** A transaction's transfers; `blockNumber` as {@link ILogRepository.byTx}. */
+  byTx(hash: string, blockNumber: number): Promise<StoredTokenTransfer[]>;
   /**
    * Newest-first transfers with a composite (block, logIndex) tuple cursor:
    * rows strictly before (beforeBlock, beforeLogIndex). beforeLogIndex 0 (the
    * default) reproduces the legacy bare-block cursor, so both stay supported.
+   * On Postgres the cursor also bounds block_number <= beforeBlock, which it
+   * implies, because a row comparison does not prune partitions.
    */
   byToken(
     token: string,
@@ -454,10 +495,22 @@ export interface INftMarketRepository {
   nftTransfersInRange(fromBlock: number, toBlock: number): Promise<StoredNftTransfer[]>;
   /** ERC-1155 transfer legs in the inclusive block range (fallback-matcher source). */
   nft1155TransfersInRange(fromBlock: number, toBlock: number): Promise<StoredNft1155Transfer[]>;
-  /** Transactions by hash (chunked IN — the fallback matcher's value/mediator read). */
-  transactionsByHashes(hashes: string[]): Promise<StoredTransaction[]>;
-  /** `token` (e.g. WETH) transfer legs within the given txs (payment detection). */
-  tokenTransfersByTxHashes(hashes: string[], token: string): Promise<StoredTokenTransfer[]>;
+  /**
+   * Transactions by hash (chunked IN — the fallback matcher's value/mediator
+   * read), among those in the inclusive [fromBlock, toBlock]. The range is
+   * required: every hash the normalizer asks for comes from an NFT transfer of
+   * the chunk it is processing, so its transaction is in that chunk's blocks,
+   * and the bound lets the lookup reach only the partitions holding them.
+   * SQLite ignores it. Not retention-floored (internal).
+   */
+  transactionsByHashes(hashes: string[], fromBlock: number, toBlock: number): Promise<StoredTransaction[]>;
+  /** `token` (e.g. WETH) transfer legs within the given txs (payment detection); range as transactionsByHashes. */
+  tokenTransfersByTxHashes(
+    hashes: string[],
+    token: string,
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<StoredTokenTransfer[]>;
   /**
    * Which of `addrs` are known contracts (address_stats.is_contract or a
    * contract_creations row). Absence proves nothing — callers treat unknown
@@ -661,8 +714,13 @@ export interface INativeTransferRepository {
    * key of the partition the row lands in.
    */
   insertMany(rows: StoredNativeTransfer[]): Promise<void>;
+  /** Estimated, floor-scaled once partitioned (see ITransactionRepository.count). */
   count(): Promise<number>;
-  byTx(hash: string): Promise<StoredNativeTransfer | undefined>;
+  /**
+   * A transaction's native transfer; `blockNumber` as
+   * {@link ILogRepository.byTx}, with the native_transfers retention floor.
+   */
+  byTx(hash: string, blockNumber: number): Promise<StoredNativeTransfer | undefined>;
   // No byAddress: it had no caller (the address pages read transactions and
   // token_transfers), and its idx_nt_from_block / idx_nt_to_block are dead
   // weight on every insert (docs/runbooks/dead-indexes-2026-09-30.md).
@@ -827,9 +885,39 @@ export interface ExplorerGapSummary {
   newestTo: number | null;
 }
 
+/** The stored retention state the publisher and the boot reconciliation start from. */
+export interface RetentionState {
+  /** `explorer:retention_floors`, or undefined when absent or unreadable. */
+  readonly record: RetentionFloorsRecord | undefined;
+  /** `explorer:storage_floors` (the partition manager's), 0 for each table absent. */
+  readonly storage: TableNumbers;
+}
+
+/**
+ * Retention floors (Explorer Plan A PR-2, retentionFloors.ts). Postgres keeps
+ * them in two meta rows; the SQLite rollback store keeps none, so nothing is
+ * skipped or hidden there and retention stays the pruner's deletes alone.
+ */
+export interface IExplorerRetentionRepository {
+  /**
+   * What a writer skips, read inside the window's transaction in one
+   * statement: per table max(retention floor, storage floor) and the cutoff
+   * published with it, or the storage floors alone while the operator has
+   * paused pruning (`explorer:prune_enabled` off: a paused pruner deletes
+   * nothing, so nothing is skipped either). Absent or unreadable keys read as
+   * 0 (store everything, today's behaviour). SQLite: always zeros.
+   */
+  readForWrite(): Promise<RetentionWriteView>;
+  /** The stored record and storage floors; null when this store keeps no floors (SQLite). */
+  readState(): Promise<RetentionState | null>;
+  /** Replace `explorer:retention_floors`. ExplorerPruner is its only writer. */
+  writeRecord(record: RetentionFloorsRecord): Promise<void>;
+}
+
 export interface IExplorerRepositories {
   readonly blocks: IBlockRepository;
   readonly gaps: IExplorerGapRepository;
+  readonly retention: IExplorerRetentionRepository;
   readonly transactions: ITransactionRepository;
   readonly logs: ILogRepository;
   readonly tokenTransfers: ITokenTransferRepository;

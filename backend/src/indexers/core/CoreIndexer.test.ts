@@ -162,7 +162,7 @@ describe("CoreIndexer.ingestBlock", () => {
 
     expect(await env.explorer.blocks.count()).toBe(1);
     expect(await env.explorer.transactions.count()).toBe(2);
-    expect(await env.explorer.tokenTransfers.byTx("0xtx1")).toHaveLength(2);
+    expect(await env.explorer.tokenTransfers.byTx("0xtx1", 100)).toHaveLength(2);
     expect((await env.explorer.contractCreations.get(NEW_CONTRACT))?.creator).toBe(WALLET_B);
 
     const holders = await env.explorer.tokenTransfers.topHolders(TOKEN, 10);
@@ -257,7 +257,7 @@ describe("CoreIndexer receipts source", () => {
 
     expect(await env.explorer.transactions.count()).toBe(2);
     // Transfers only exist if receipt logs were read via eth_getBlockReceipts.
-    expect(await env.explorer.tokenTransfers.byTx("0xtx1")).toHaveLength(2);
+    expect(await env.explorer.tokenTransfers.byTx("0xtx1", 100)).toHaveLength(2);
     expect((await env.explorer.contractCreations.get(NEW_CONTRACT))?.creator).toBe(WALLET_B);
   });
 });
@@ -342,7 +342,7 @@ describe("CoreIndexer live receipts (EXPLORER_LIVE_RECEIPTS)", () => {
     expect(tx1?.status).toBe(1);
     expect(tx1?.gasUsed).toBe("51000");
     expect(tx1?.fee).toBe("510000");
-    expect(await env.explorer.tokenTransfers.byTx("0xtx1")).toHaveLength(2);
+    expect(await env.explorer.tokenTransfers.byTx("0xtx1", 100)).toHaveLength(2);
     expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(100);
   });
 
@@ -373,7 +373,7 @@ describe("CoreIndexer live receipts (EXPLORER_LIVE_RECEIPTS)", () => {
     // Degraded, not stalled: the window still lands via range logs...
     expect(logCalls).toBeGreaterThan(0);
     expect(await env.explorer.transactions.count()).toBe(2);
-    expect(await env.explorer.tokenTransfers.byTx("0xtx1")).toHaveLength(2);
+    expect(await env.explorer.tokenTransfers.byTx("0xtx1", 100)).toHaveLength(2);
     expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(100);
     // ...with receipt-only fields null (the enricher's job), like the fast path.
     const tx1 = await env.explorer.transactions.get("0xtx1");
@@ -539,7 +539,7 @@ describe("CoreIndexer token metadata batching", () => {
     expect(calls.getMany).toBe(1);
     expect(calls.get).toBe(0);
     // The batched metadata still lands on the stored transfer rows.
-    const rows = await env.explorer.tokenTransfers.byTx(b100.txHash);
+    const rows = await env.explorer.tokenTransfers.byTx(b100.txHash, 100);
     expect(rows).toHaveLength(3);
     expect(rows.every((r) => r.symbol === "TKA" || r.symbol === "TKB")).toBe(true);
     expect(rows.every((r) => r.decimals === 18)).toBe(true);
@@ -561,7 +561,7 @@ describe("CoreIndexer token metadata batching", () => {
     await seam.commitWindow(await seam.prepareWindow(101, 101, { advanceLiveWatermark: true }));
     expect(calls.getMany).toBe(1);
     expect(calls.get).toBe(0);
-    const rows = await env.explorer.tokenTransfers.byTx(b101.txHash);
+    const rows = await env.explorer.tokenTransfers.byTx(b101.txHash, 101);
     expect(rows[0]?.symbol).toBe("TKA");
   });
 
@@ -575,7 +575,7 @@ describe("CoreIndexer token metadata batching", () => {
 
     await seam.commitWindow(await seam.prepareWindow(100, 100, { advanceLiveWatermark: true }));
     expect(calls.getMany).toBe(1);
-    const before = await env.explorer.tokenTransfers.byTx(b100.txHash);
+    const before = await env.explorer.tokenTransfers.byTx(b100.txHash, 100);
     expect(before[0]?.symbol ?? null).toBeNull();
 
     // Metadata resolves out-of-band (TokenMetadataService) between windows. The
@@ -584,7 +584,7 @@ describe("CoreIndexer token metadata batching", () => {
     await env.repos.tokens.upsert(tokenRow(LATE_TOKEN, "LATE"));
     await seam.commitWindow(await seam.prepareWindow(101, 101, { advanceLiveWatermark: true }));
     expect(calls.getMany).toBe(2);
-    const after = await env.explorer.tokenTransfers.byTx(b101.txHash);
+    const after = await env.explorer.tokenTransfers.byTx(b101.txHash, 101);
     expect(after[0]?.symbol).toBe("LATE");
   });
 
@@ -604,7 +604,7 @@ describe("CoreIndexer token metadata batching", () => {
 
     expect(calls.getMany).toBe(1);
     expect(calls.get).toBe(0);
-    const rows = await env.explorer.tokenTransfers.byTx(b.txHash);
+    const rows = await env.explorer.tokenTransfers.byTx(b.txHash, 100);
     expect(rows.find((r) => r.token === TOKEN)?.symbol).toBe("TKA");
   });
 
