@@ -17,7 +17,7 @@ function harness(options: { trusted?: string[]; registered?: boolean; factory?: 
   const env = makeEnv();
   const metadata = { ensure: vi.fn(async () => undefined) };
   const contracts = { getPoolState: vi.fn(async () => ({ ...state, factory: options.factory ?? FACTORY })),
-    isRegisteredPool: vi.fn(async () => options.registered ?? true) };
+    poolRegistration: vi.fn(async () => (options.registered ?? true ? { status: "registered" } : { status: "other", registered: FACTORY })) };
   const service = new PairService(env.repos.pairs, metadata as never, contracts as never,
     env.logger, options.trusted ?? [FACTORY]);
   return { ...env, service, contracts, metadata };
@@ -49,14 +49,14 @@ describe("pool provenance and immutable identity", () => {
     await handler.handleEvent({ ...created(POOL), event: "Sync", args: { reserve0: "999", reserve1: "999" } });
     await handler.flush();
     expect(await h.repos.pairs.get(POOL)).toBeUndefined();
-    expect(h.contracts.isRegisteredPool).not.toHaveBeenCalled();
+    expect(h.contracts.poolRegistration).not.toHaveBeenCalled();
     expect(h.metadata.ensure).not.toHaveBeenCalled();
     h.db.close();
   });
   it("rejects a counterfeit that claims a trusted factory but is not registered there", async () => {
     const h = harness({ registered: false });
     expect(await h.service.ensure(POOL, 30, 40)).toBeUndefined();
-    expect(h.contracts.isRegisteredPool).toHaveBeenCalledWith(POOL, state);
+    expect(h.contracts.poolRegistration).toHaveBeenCalledWith(POOL, state);
     expect(await h.repos.pairs.get(POOL)).toBeUndefined();
     expect(h.metadata.ensure).not.toHaveBeenCalled();
     h.db.close();

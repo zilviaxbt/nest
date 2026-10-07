@@ -74,7 +74,7 @@ function harness(opts?: {
           feeTier: 3000,
         };
       },
-      isRegisteredPool: async () => true,
+      poolRegistration: async () => ({ status: "registered" }),
     } as never,
     { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
     ["0xfac0000000000000000000000000000000000000"],

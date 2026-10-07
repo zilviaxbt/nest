@@ -166,26 +166,148 @@ describe("Contracts factory reverse registration", () => {
   const state = { version: "v2" as const, factory, token0: TOKEN,
     token1: "0x3333333333333333333333333333333333333333", reserve0: 1n, reserve1: 2n,
     sqrtPriceX96: null, feeTier: 3000 };
+  const GET_PAIR = "0xe6a43905";
+  const GET_POOL_BY_FEE = "0x1698ee82";
+  /** getPool(address,address,int24): the Slipstream-style registry (Openfair, Ramses CL). */
+  const GET_POOL_BY_SPACING = "0x28af8d0b";
+  const TICK_SPACING = "0xd0c93a7c";
+  const address = (a: string) => abi.encode(["address"], [a]);
+
   it("calls getPair and accepts only the registered address", async () => {
     const contracts = new Contracts({ call: async (to: string, data: string) => {
       expect(to).toBe(factory);
-      expect(data.slice(0, 10)).toBe("0xe6a43905");
-      return abi.encode(["address"], [pool]);
+      expect(data.slice(0, 10)).toBe(GET_PAIR);
+      return address(pool);
     } } as never);
-    expect(await contracts.isRegisteredPool(pool, state)).toBe(true);
-    expect(await contracts.isRegisteredPool(TOKEN, state)).toBe(false);
+    expect(await contracts.poolRegistration(pool, state)).toEqual({ status: "registered" });
+    expect(await contracts.poolRegistration(TOKEN, state)).toEqual({ status: "other", registered: pool });
   });
+
   it("includes the v3 fee tier in getPool and refuses unknown tiers", async () => {
     let calls = 0;
     const contracts = new Contracts({ call: async (to: string, data: string) => {
       calls++;
       expect(to).toBe(factory);
-      expect(data.slice(0, 10)).toBe("0x1698ee82");
+      expect(data.slice(0, 10)).toBe(GET_POOL_BY_FEE);
       expect(BigInt("0x" + data.slice(-64))).toBe(500n);
-      return abi.encode(["address"], [pool]);
+      return address(pool);
     } } as never);
-    expect(await contracts.isRegisteredPool(pool, { ...state, version: "v3", feeTier: 500 })).toBe(true);
-    expect(await contracts.isRegisteredPool(pool, { ...state, version: "v3", feeTier: null })).toBe(false);
+    expect(await contracts.poolRegistration(pool, { ...state, version: "v3", feeTier: 500 })).toEqual({ status: "registered" });
+    expect(await contracts.poolRegistration(pool, { ...state, version: "v3", feeTier: null })).toEqual({ status: "unsupported" });
     expect(calls).toBe(1);
+  });
+
+  it("reports the zero address as unregistered, a state a lagging endpoint can produce", async () => {
+    const contracts = new Contracts({ call: async () => address("0x0000000000000000000000000000000000000000") } as never);
+    expect(await contracts.poolRegistration(pool, state)).toEqual({ status: "unregistered" });
+  });
+
+  it("asks a tickSpacing-keyed factory with the pool's own tickSpacing when the fee-keyed getter reverts", async () => {
+    const seen: string[] = [];
+    const contracts = new Contracts({ call: async (to: string, data: string) => {
+      const sel = data.slice(0, 10);
+      seen.push(`${to}:${sel}`);
+      if (sel === GET_POOL_BY_FEE) throw revertError();
+      if (sel === TICK_SPACING) return abi.encode(["int24"], [2000n]);
+      if (sel === GET_POOL_BY_SPACING) {
+        expect(BigInt("0x" + data.slice(-64))).toBe(2000n);
+        return address(pool);
+      }
+      throw new Error(`unexpected selector ${sel}`);
+    } } as never);
+    const v3 = { ...state, version: "v3" as const, feeTier: 10000 };
+    expect(await contracts.poolRegistration(pool, v3)).toEqual({ status: "registered" });
+    expect(seen).toEqual([`${factory}:${GET_POOL_BY_FEE}`, `${pool}:${TICK_SPACING}`, `${factory}:${GET_POOL_BY_SPACING}`]);
+  });
+
+  it("is unsupported when no getter answers or the pool names no factory, without guessing", async () => {
+    const reverting = new Contracts({ call: async () => {
+      throw revertError();
+    } } as never);
+    expect(await reverting.poolRegistration(pool, state)).toEqual({ status: "unsupported" });
+    expect(await reverting.poolRegistration(pool, { ...state, version: "v3", feeTier: 500 })).toEqual({ status: "unsupported" });
+    const silent = new Contracts({ call: async () => "0x" } as never); // method absent: undecodable answer
+    expect(await silent.poolRegistration(pool, state)).toEqual({ status: "unsupported" });
+    let calls = 0;
+    const unasked = new Contracts({ call: async () => {
+      calls++;
+      return address(pool);
+    } } as never);
+    expect(await unasked.poolRegistration(pool, { ...state, factory: "" })).toEqual({ status: "unsupported" });
+    expect(calls).toBe(0);
+  });
+
+  it("rethrows a transport failure from any registry read instead of answering", async () => {
+    const dark = new Contracts({ call: async () => {
+      throw transportError();
+    } } as never);
+    await expect(dark.poolRegistration(pool, state)).rejects.toThrow(/socket hang up/);
+    const spacingDark = new Contracts({ call: async (_to: string, data: string) => {
+      if (data.startsWith(GET_POOL_BY_FEE)) throw revertError();
+      throw transportError();
+    } } as never);
+    await expect(spacingDark.poolRegistration(pool, { ...state, version: "v3", feeTier: 500 })).rejects.toThrow(/socket hang up/);
+  });
+});
+
+/**
+ * factory() and fee() decide a pool's stored identity, which can no longer be
+ * rewritten, and whether it is trusted. Swallowing a transport failure there
+ * once stored "" or null for real pools; only a deterministic failure may.
+ */
+describe("Contracts.getPoolState identity reads", () => {
+  const pool = "0x1111111111111111111111111111111111111111";
+  const T0 = "0x4444444444444444444444444444444444444444";
+  const T1 = "0x5555555555555555555555555555555555555555";
+  const F = "0x2222222222222222222222222222222222222222";
+  const SELECTORS = {
+    token0: "0x0dfe1681",
+    token1: "0xd21220a7",
+    factory: "0xc45a0155",
+    getReserves: "0x0902f1ac",
+    slot0: "0x3850c7bd",
+    fee: "0xddca3f43",
+    balanceOf: "0x70a08231",
+  } as const;
+  type Fn = keyof typeof SELECTORS;
+  const answers: Record<Fn, () => string> = {
+    token0: () => abi.encode(["address"], [T0]),
+    token1: () => abi.encode(["address"], [T1]),
+    factory: () => abi.encode(["address"], [F]),
+    getReserves: () => abi.encode(["uint112", "uint112", "uint32"], [10n, 20n, 1n]),
+    slot0: () => abi.encode(["uint160", "int24", "uint16", "uint16", "uint16", "uint8", "bool"], [2n ** 96n, 0n, 0n, 0n, 0n, 0n, true]),
+    fee: () => abi.encode(["uint24"], [500n]),
+    balanceOf: () => abi.encode(["uint256"], [7n]),
+  };
+  /** A pool answering every read normally except the scripted overrides. */
+  function poolContracts(overrides: Partial<Record<Fn, () => string>>): Contracts {
+    return new Contracts({ call: async (_to: string, data: string) => {
+      const fn = (Object.keys(SELECTORS) as Fn[]).find((k) => data.startsWith(SELECTORS[k]));
+      if (!fn) throw new Error(`unexpected selector ${data.slice(0, 10)}`);
+      return (overrides[fn] ?? answers[fn])();
+    } } as never);
+  }
+  const fail = (err: () => Error) => () => {
+    throw err();
+  };
+
+  it("keeps an empty factory for a pool that deterministically has no factory()", async () => {
+    const state = await poolContracts({ factory: fail(revertError) }).getPoolState(pool);
+    expect(state).toMatchObject({ version: "v2", factory: "", token0: T0, token1: T1 });
+  });
+
+  it("rethrows a transport failure of factory() instead of resolving the pool with an empty factory", async () => {
+    await expect(poolContracts({ factory: fail(transportError) }).getPoolState(pool)).rejects.toThrow(/socket hang up/);
+  });
+
+  it("reads a V3 pool's fee tier, and null only when fee() deterministically fails", async () => {
+    const v3 = { getReserves: fail(revertError) };
+    expect((await poolContracts(v3).getPoolState(pool)).feeTier).toBe(500);
+    expect((await poolContracts({ ...v3, fee: fail(revertError) }).getPoolState(pool)).feeTier).toBeNull();
+  });
+
+  it("rethrows a transport failure of fee() instead of resolving the pool with a null tier", async () => {
+    const dark = poolContracts({ getReserves: fail(revertError), fee: fail(transportError) });
+    await expect(dark.getPoolState(pool)).rejects.toThrow(/socket hang up/);
   });
 });

@@ -211,7 +211,7 @@ describe("PairService discovery seam -> LaunchSynthesizer (integration)", () => 
           sqrtPriceX96: null,
           feeTier: 3000,
         }),
-        isRegisteredPool: async () => true,
+        poolRegistration: async () => ({ status: "registered" }),
       } as never,
       logger,
       [factory],

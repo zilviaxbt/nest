@@ -384,7 +384,7 @@ export class PairService {
       // A counterfeit pool can implement token0()/factory()/getReserves(). Its
       // factory must be trusted AND register this exact token pair / fee tier.
       if (!this.factories.has(state.factory.toLowerCase()) ||
-        !(await this.contracts.isRegisteredPool(address, state))) {
+        (await this.contracts.poolRegistration(address, state)).status !== "registered") {
         this.failed.set(address, { attempts: 0, retryAtMs: Infinity, permanent: true });
         this.logger.warn("Unregistered pool rejected", { address, factory: state.factory });
         return undefined;
