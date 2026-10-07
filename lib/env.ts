@@ -111,11 +111,16 @@ const envSchema = z.object({
    * Set this to `none` (or to the single header your proxy rewrites) whenever the
    * Next server itself is reachable from the internet: anything else lets a
    * client pick its own rate-limit bucket.
+   *
+   * The unset default stays `all` until every deployment is confirmed to set the
+   * variable: a `none` default would put all visitors of a deployment that never
+   * set it into one bucket. Production logs once at startup while it is unset
+   * (lib/http/client-ip.ts).
    */
   TRUST_PROXY_HEADERS: z
     .enum(["none", "cloudflare", "x-real-ip", "x-forwarded-for", "all"])
     .optional()
-    .default("none"),
+    .default("all"),
   /**
    * How many rightmost x-forwarded-for entries our own infrastructure appended.
    * A proxy appends, so only the rightmost entries are not client-supplied:
@@ -124,7 +129,8 @@ const envSchema = z.object({
    *
    * Deliberately has NO default. Guessing one hop on a two-hop path resolves every
    * request to the edge's address and collapses every user behind it into a single
-   * rate-limit bucket; unset or a shorter chain ignores the header instead.
+   * rate-limit bucket; unset therefore falls back to the historical leftmost-entry
+   * behaviour instead. Once set, a chain shorter than the count is ignored.
    * See lib/http/client-ip.ts.
    */
   TRUSTED_PROXY_HOPS: z.coerce.number().int().min(1).max(10).optional(),
