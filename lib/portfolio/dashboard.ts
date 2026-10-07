@@ -7,7 +7,9 @@
  *
  * Null discipline (the em-dash law): null means "not knowable", and it is
  * NEVER coerced to 0. Zero is reserved for genuinely-zero facts (an empty
- * wallet's value, a closed position's unrealized PnL).
+ * wallet's value, a closed position's unrealized PnL). A token the wallet
+ * still holds while the engine's position is closed is not closed: its
+ * unrealized reads unknown (see mergePositions).
  */
 
 export interface BalanceInput {
@@ -59,7 +61,11 @@ export interface DashboardPosition {
   valueUsd: number | null;
   /** 24h price change as a fraction (0.25 = +25%); null when unknown. */
   change24h: number | null;
-  /** trader_pnl numbers; null when this token has no PnL row at all. */
+  /**
+   * trader_pnl numbers; null when this token has no PnL row at all. Unrealized
+   * is also null when the wallet holds the token but the engine's position is
+   * closed: the engine's "closed = 0" describes its own book, not this balance.
+   */
   realizedPnl: number | null;
   unrealizedPnl: number | null;
   avgCostUsd: number | null;
@@ -92,6 +98,11 @@ export function mergePositions(
     const p = pnlByToken.get(key);
     const priceUsd = b.priceUsd ?? p?.currentPriceUsd ?? null;
     const valueUsd = b.valueUsd ?? (priceUsd !== null ? b.balance * priceUsd : null);
+    // Held, but the engine's position is closed: an unpriced sell retired it,
+    // or the tokens came back by plain transfer, which the engine never sees.
+    // Its unrealized 0 means "closed", which this balance is not, so the
+    // honest reading is unknown. (gainPct is already null at positionQty ≤ 0.)
+    const heldButClosed = p !== undefined && b.balance > 0 && p.positionQty <= 0;
     out.push({
       token: key,
       symbol: b.symbol,
@@ -101,7 +112,7 @@ export function mergePositions(
       valueUsd,
       change24h: changes[key] ?? null,
       realizedPnl: p ? p.realizedPnl : null,
-      unrealizedPnl: p ? p.unrealizedPnl : null,
+      unrealizedPnl: p && !heldButClosed ? p.unrealizedPnl : null,
       avgCostUsd: p ? p.avgCostUsd : null,
       gainPct: gainPct(p),
       stale: p?.stale ?? false,

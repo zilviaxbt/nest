@@ -354,6 +354,8 @@ GLOBAL DEFINITION OF DONE — a surface (and finally the program) ships only whe
 
 - 2026-10-07 — REPLAY COUNTER FOLLOWS THE RETIREMENT RULE (owner review pending): the trade replay's animated realized counter (/trader/[address]/replay/[token], ReplayPlayer runningPnl) now applies the same unpriced-sell retirement as the verified total beneath it, so for a trader with an unpriced sell it lands on that total instead of booking later sells against inventory that had already left (buy 10 @ $10, unpriced sell, sell 10 @ $100 animates $0, not +$900), and the "canonical figure" footnote shows less often. No layout, copy or styling changed.
 
+- 2026-10-07 — NESTFOLIO HELD-BUT-CLOSED UNREALIZED READS UNKNOWN (owner review pending): in /wallet's Token positions table, a token the wallet still holds while the PnL engine's position in it is closed (retired by an unpriced sell, or re-acquired by plain transfer, which the engine never sees) now shows an em dash in Unrealized instead of "$0.00" (Gain was already a dash) and sorts with the unknowns, and the Numbers strip's Cost basis ("open positions, seen buys") stops adding wallet qty × lifetime average cost for those tokens. Realized, value and qty are unchanged; the rule is one line in lib/portfolio/dashboard.ts mergePositions.
+
 ### OPEN items at program close
 - Mobile zone-sheets: DEFERRED — the bar links flagships directly; per-zone bottom sheets (rounded-t-lg, grab handle) remain unbuilt.
 - Keyboard layer (P2): unbuilt AND unscheduled — no wave ever carried it. ⌘K and ⌘1–9 exist; J/K row focus, "?" overlay, W watchlist, S swap do not. Acceptance criterion 8 is PARTIAL until it lands or is descoped by ruling.

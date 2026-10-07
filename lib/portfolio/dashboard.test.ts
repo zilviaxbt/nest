@@ -100,6 +100,31 @@ describe("mergePositions", () => {
     expect(out[0].valueUsd).toBe(50); // engine qty × live price
   });
 
+  it("reads unrealized as unknown when the wallet holds a token the engine has closed", () => {
+    // An unpriced sell retires the engine's position (2026-10-07) and plain
+    // transfers never reach it, so a still-held token can sit on a closed
+    // engine row whose unrealized is the API's "closed = 0". That zero is the
+    // engine's book, not this balance: unknown, never a fake 0.
+    const out = mergePositions(
+      [bal({ assetId: TKA, balance: 100, priceUsd: 2, valueUsd: 200 })],
+      [pnl({ token: TKA, realizedPnl: 12, positionQty: 0, avgCostUsd: 1, unrealizedPnl: 0 })],
+    );
+    expect(out[0].unrealizedPnl).toBeNull();
+    expect(out[0].gainPct).toBeNull();
+    // What IS known stays: realized history, and value from the wallet's truth.
+    expect(out[0].realizedPnl).toBe(12);
+    expect(out[0].avgCostUsd).toBe(1);
+    expect(out[0].valueUsd).toBe(200);
+  });
+
+  it("keeps the true zero for a closed position the wallet no longer holds", () => {
+    const out = mergePositions(
+      [bal({ assetId: TKA, balance: 0, priceUsd: 2, valueUsd: 0 })],
+      [pnl({ token: TKA, realizedPnl: 12, positionQty: 0, avgCostUsd: 1, unrealizedPnl: 0 })],
+    );
+    expect(out[0].unrealizedPnl).toBe(0);
+  });
+
   it("values a balance from qty × price when the API sent no valueUsd", () => {
     const out = mergePositions(
       [bal({ assetId: TKA, balance: 10, priceUsd: 3 })],
@@ -144,6 +169,24 @@ describe("buildNumbersStrip", () => {
     expect(strip.realizedPnl).toBe(100);
     expect(strip.unrealizedPnl).toBe(30);
     expect(strip.unpricedPositions).toBe(1);
+  });
+
+  it("leaves a held-but-closed token out of cost basis", () => {
+    // Its engine position is closed, so wallet qty × lifetime avg cost is not
+    // the cost of anything the engine tracks as open; counting it inflated the
+    // strip's "open positions, seen buys" basis.
+    const positions = mergePositions(
+      [
+        bal({ assetId: TKA, balance: 100, valueUsd: 110, priceUsd: 1.1 }),
+        bal({ assetId: TKB, balance: 40, valueUsd: 80, priceUsd: 2 }),
+      ],
+      [
+        pnl({ token: TKA, positionQty: 100, avgCostUsd: 0.5, currentPriceUsd: 1.1, unrealizedPnl: 60 }),
+        pnl({ token: TKB, positionQty: 0, avgCostUsd: 3, unrealizedPnl: 0 }),
+      ],
+    );
+    const strip = buildNumbersStrip(positions, [], totals, null);
+    expect(strip.costBasisUsd).toBeCloseTo(50, 8); // TKA's 100 × 0.5 only, not + 40 × 3
   });
 
   it("keeps unknowns null and true-empties zero", () => {
