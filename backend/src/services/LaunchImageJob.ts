@@ -1,6 +1,8 @@
 import type { IChainClient, ILifecycle, ILogger, IMetaRepository, IRepositories } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
 import { extractIpfsCandidates, ipfsGatewayUrl, pickImageFromMetadata } from "./launchImage";
+import { stripBom } from "../nft/nftImage";
+import { fetchPublicBytes, PublicHttpError, reportPublicHttpFailures } from "../utils/publicHttp";
 
 /**
  * Launch images from the launch tx itself (see launchImage.ts for the
@@ -14,6 +16,8 @@ import { extractIpfsCandidates, ipfsGatewayUrl, pickImageFromMetadata } from "./
  *    PERMANENTLY (the row leaves the queue forever);
  *  - gateway 404s stamp only once the launch is a week old (fresh pins may
  *    still be propagating);
+ *  - metadata over the size cap, and a gateway redirect chain the fetcher
+ *    refuses, are definitive like a 404 (see refusalVerdict);
  *  - transient failures (timeouts, 5xx, RPC null) never stamp — an in-memory
  *    backoff map keeps them from hot-looping, and a restart merely re-asks.
  *
@@ -43,6 +47,50 @@ const ATTEMPT_CAP = 20_000;
 /** A 404 on a launch older than this is a permanent verdict. */
 const NOT_FOUND_FINAL_AGE_SEC = 7 * 86_400;
 const GATE_SLEEP_MS = 15_000;
+
+/**
+ * What a fetcher refusal says about a CID, in resolveOne's terms:
+ *  - "final": the metadata is over the size cap. Content is addressed by
+ *    hash, so every gateway would serve the same bytes; no other is asked.
+ *  - "gateway": that gateway's redirect chain was refused (too long, or
+ *    leading off the gateway's own domain to a non-public address, an odd
+ *    port or a scheme we never fetch). Definitive like a 4xx from it, but
+ *    the other gateways may still serve the CID directly, so they are asked.
+ *  - "transient": timeouts, busy, network failures and compressed bodies,
+ *    and also an address, port or scheme refusal on the gateway's own
+ *    domain: its host itself, or a hop that stayed on it (dweb.link sends
+ *    path requests on to <cid>.ipfs.dweb.link). The gateways are fixed
+ *    public services and only their operators answer for those names, so a
+ *    non-public answer there means this box's resolver is misbehaving, and
+ *    our own environment must never become a permanent stamp.
+ */
+function refusalVerdict(error: unknown, gateway: string): "final" | "gateway" | "transient" {
+  if (!(error instanceof PublicHttpError)) return "transient";
+  switch (error.reason) {
+    case "limit":
+      return "final";
+    case "redirect":
+      return "gateway";
+    case "destination":
+    case "url":
+    case "port":
+      return error.redirects > 0 && leftGatewayDomain(error.target, gateway) ? "gateway" : "transient";
+    default:
+      return "transient";
+  }
+}
+
+/** True only for a refused URL known to be off the gateway's host and its subdomains. */
+function leftGatewayDomain(target: string | undefined, gateway: string): boolean {
+  if (target === undefined) return false;
+  const domain = new URL(gateway).hostname;
+  try {
+    const host = new URL(target).hostname;
+    return host !== domain && !host.endsWith(`.${domain}`);
+  } catch {
+    return false;
+  }
+}
 
 export class LaunchImageJob implements ILifecycle {
   private readonly logger: ILogger;
@@ -151,6 +199,7 @@ export class LaunchImageJob implements ILifecycle {
       });
     } finally {
       this.running = false;
+      reportPublicHttpFailures(this.logger);
     }
   }
 
@@ -187,30 +236,28 @@ export class LaunchImageJob implements ILifecycle {
     for (const gateway of GATEWAYS) {
       const url = ipfsGatewayUrl(cidPath, gateway);
       try {
-        const res = await fetch(url, {
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-          redirect: "follow",
+        const res = await fetchPublicBytes(url, {
+          timeoutMs: FETCH_TIMEOUT_MS,
+          maxBytes: METADATA_JSON_MAX_BYTES,
+          readBody: (_status, headers) => {
+            const type = String(headers["content-type"] ?? "").toLowerCase();
+            return type.includes("json") || type.startsWith("text/plain");
+          },
         });
-        if (!res.ok) {
+        if (res.status < 200 || res.status >= 300) {
           // 4xx = the CID genuinely doesn't resolve (garbled or unpinned):
           // that verdict can become final. 5xx/429 = try the next gateway.
           if (res.status >= 400 && res.status < 500 && res.status !== 429) definitive = true;
-          await res.body?.cancel();
           continue;
         }
-        const type = (res.headers.get("content-type") ?? "").toLowerCase();
+        const type = String(res.headers["content-type"] ?? "").toLowerCase();
         if (type.startsWith("image/") || type === "application/octet-stream") {
-          await res.body?.cancel();
           return { url, definitive: true };
         }
         if (type.includes("json") || type.startsWith("text/plain")) {
-          const length = Number(res.headers.get("content-length") ?? 0);
-          if (length > METADATA_JSON_MAX_BYTES) return { url: null, definitive: true };
-          const body = await res.arrayBuffer();
-          if (body.byteLength > METADATA_JSON_MAX_BYTES) return { url: null, definitive: true };
           try {
             const image = pickImageFromMetadata(
-              JSON.parse(Buffer.from(body).toString("utf8")) as unknown,
+              JSON.parse(stripBom(res.body.toString("utf8"))) as unknown,
               gateway,
             );
             return { url: image, definitive: true };
@@ -218,10 +265,12 @@ export class LaunchImageJob implements ILifecycle {
             return { url: null, definitive: true }; // unparseable — final
           }
         }
-        await res.body?.cancel();
         return { url: null, definitive: true }; // resolves to non-image junk
-      } catch {
-        // network/timeout — try the next gateway, verdict stays transient
+      } catch (err) {
+        const verdict = refusalVerdict(err, gateway);
+        if (verdict === "final") return { url: null, definitive: true };
+        if (verdict === "gateway") definitive = true;
+        // otherwise network/timeout/busy — try the next gateway, verdict stays transient
       }
     }
     return { url: null, definitive };
