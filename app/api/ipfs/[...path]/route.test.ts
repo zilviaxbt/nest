@@ -208,6 +208,89 @@ describe("IPFS image proxy", () => {
       vi.useRealTimers();
     }
   });
+
+  it("follows a gateway's redirect onto its own subdomain gateway, by hand", async () => {
+    const sub = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.startsWith("https://ipfs.io/")) return new Response(null, { status: 504 });
+      if (url.startsWith("https://dweb.link/")) {
+        return new Response(null, { status: 301, headers: { location: `https://${sub}.ipfs.dweb.link/logo.png` } });
+      }
+      if (url === `https://${sub}.ipfs.dweb.link/logo.png`) return png();
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { GET } = await import("./route");
+    expect((await get(GET, `${cid}/logo.png`)).status).toBe(200);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      `https://ipfs.io/ipfs/${cid}/logo.png`,
+      `https://dweb.link/ipfs/${cid}/logo.png`,
+      `https://${sub}.ipfs.dweb.link/logo.png`,
+    ]);
+    expect(fetcher.mock.calls.every(([, init]) => init?.redirect === "manual")).toBe(true);
+  });
+
+  it("follows a same-host relative redirect", async () => {
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === `https://ipfs.io/ipfs/${cid}/dir`) {
+        return new Response(null, { status: 301, headers: { location: `/ipfs/${cid}/dir/` } });
+      }
+      if (url === `https://ipfs.io/ipfs/${cid}/dir/`) return png();
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { GET } = await import("./route");
+    expect((await get(GET, `${cid}/dir`)).status).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    "http://169.254.169.254/latest/meta-data/",
+    "http://127.0.0.1:6379/",
+    "https://10.203.77.1/ipfs/x",
+    "https://evil.example/logo.png",
+    "https://dweb.link.evil.example/logo.png",
+    "http://dweb.link/ipfs/x",
+    "https://dweb.link:8443/ipfs/x",
+    "https://user:secret@dweb.link/ipfs/x",
+    "https://k51qzi5uqu5dlvj2baxnqndepeb86cbk3ng7n3i46uzyxzyqj2xjonzllnv0v8.ipns.dweb.link/logo.png",
+    "https://a.b.ipfs.dweb.link/logo.png",
+  ])("refuses a redirect to %s and moves on to the next gateway", async (location) => {
+    const cancelled = vi.fn();
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.startsWith("https://ipfs.io/")) {
+        return new Response(new ReadableStream({ cancel: cancelled }), { status: 302, headers: { location } });
+      }
+      if (url.startsWith("https://dweb.link/")) return png();
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { GET } = await import("./route");
+    expect((await get(GET, cid)).status).toBe(200);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      `https://ipfs.io/ipfs/${cid}`,
+      `https://dweb.link/ipfs/${cid}`,
+    ]);
+    expect(cancelled).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up on a gateway after three redirects", async () => {
+    let hop = 0;
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.startsWith("https://ipfs.io/")) {
+        hop += 1;
+        return new Response(null, { status: 307, headers: { location: `/ipfs/${cid}?hop=${hop}` } });
+      }
+      if (url.startsWith("https://dweb.link/")) return png();
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { GET } = await import("./route");
+    expect((await get(GET, cid)).status).toBe(200);
+    // The first request plus three followed hops; the fourth redirect is refused.
+    expect(fetcher.mock.calls.filter(([url]) => url.startsWith("https://ipfs.io/"))).toHaveLength(4);
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe(`https://dweb.link/ipfs/${cid}`);
+  });
 });
 
 type Handler = (typeof import("./route"))["GET"];

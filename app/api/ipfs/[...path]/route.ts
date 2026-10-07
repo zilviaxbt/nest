@@ -21,6 +21,27 @@ const GATEWAYS = [
 ] as const;
 
 /**
+ * dweb.link and w3s.link answer a path request by redirecting to their own
+ * subdomain gateway (<cid>.ipfs.dweb.link), so redirects are followed by
+ * hand and only onto a configured gateway host or its per-CID subdomain,
+ * over https on the default port, at most MAX_REDIRECTS times. A redirect
+ * anywhere else could aim the droplet at internal addresses (the metadata
+ * service, loopback, the WireGuard peer); that gateway counts as failed and
+ * the next one is tried.
+ */
+const GATEWAY_HOP_RES = GATEWAYS.map((base) => {
+  const host = new URL(base).hostname.replace(/\./g, "\\.");
+  return new RegExp(`^(?:[a-z0-9]{1,63}\\.ipfs\\.)?${host}$`);
+});
+const MAX_REDIRECTS = 3;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function isGatewayHop(target: URL): boolean {
+  return target.protocol === "https:" && !target.port && !target.username && !target.password &&
+    GATEWAY_HOP_RES.some((re) => re.test(target.hostname));
+}
+
+/**
  * What we re-serve: raster images, SVG, and the octet-stream some gateways
  * label images with. HTML, XML and everything else are refused. Media-type
  * parameters are stripped before the match.
@@ -143,14 +164,35 @@ function textResponse(body: string, status: number, headers: Record<string, stri
   return new Response(body, { status, headers: { ...headers, ...SAFETY_HEADERS } });
 }
 
+/**
+ * One gateway's answer, with its redirects followed under isGatewayHop's
+ * rules. Null when it redirected anywhere else, or too many times. One
+ * timeout covers every hop and the body read after it.
+ */
+async function fetchGateway(url: string): Promise<Response | null> {
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  let target = new URL(url);
+  for (let hops = 0; ; hops++) {
+    const res = await fetch(target.href, {
+      signal,
+      headers: { accept: "image/*" },
+      cache: "no-store",
+      redirect: "manual",
+    });
+    if (!REDIRECT_STATUSES.has(res.status)) return res;
+    await res.body?.cancel();
+    const location = res.headers.get("location");
+    if (!location || hops >= MAX_REDIRECTS) return null;
+    target = new URL(location, target);
+    if (!isGatewayHop(target)) return null;
+  }
+}
+
 async function fetchFromGateways(path: string): Promise<CacheHit | null> {
   for (const base of GATEWAYS) {
     try {
-      const res = await fetch(`${base}${path}`, {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: { accept: "image/*" },
-        cache: "no-store",
-      });
+      const res = await fetchGateway(`${base}${path}`);
+      if (!res) continue;
       if (!res.ok) {
         await res.body?.cancel();
         continue;
