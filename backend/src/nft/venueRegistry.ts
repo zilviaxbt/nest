@@ -5,7 +5,7 @@
  * registry style (backend/src/launchpads/registry.ts): a flat seeded array
  * plus prebuilt lookup maps.
  *
- * Attribution axis: `fillTopics` — topic0s of the venue's settlement/fill
+ * Attribution requires `fillTopics` AND `settlementContracts` — the venue's settlement/fill
  * events. The NftSaleNormalizer pulls stored logs by these topics and runs the
  * venue's `decoder` over each. A venue with empty fillTopics is REGISTERED but
  * not yet attributable — the discovery script
@@ -28,7 +28,7 @@ export interface NftVenueEntry {
   readonly fillTopics: readonly string[];
   /** Decoder for the fill events, or null while the ABI is unconfirmed. */
   readonly decoder: VenueFillDecoder | null;
-  /** Settlement contracts (lowercased) — excluded as fallback-matcher mediators. */
+  /** Authorized fill emitters (lowercased), also excluded as fallback mediators. */
   readonly settlementContracts: readonly string[];
   readonly listingClass: NftListingClass;
   /**
