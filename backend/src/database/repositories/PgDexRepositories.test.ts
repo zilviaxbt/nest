@@ -1909,3 +1909,20 @@ describe("PgTraderPnlRepository Top Traders board refresh", () => {
     await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBeNull();
   });
 });
+
+describe("Pg pair identity", () => {
+  it("conflict writes cannot replace identity or known fees", async () => {
+    const { repos, statements } = fakeRepos();
+    await repos.pairs.upsert({ address: "0xpool", token0: "0xa", token1: "0xb", factory: "0xfactory",
+      version: "v2", feeTier: 3000, sqrtPriceX96: null, createdBlock: 1, reserve0: "1", reserve1: "2",
+      lastBlock: 1, lastTs: 1 });
+    const update = updateClause(statements);
+    for (const field of ["token0", "token1", "factory", "version", "created_block", "reserve0", "reserve1"]) {
+      expect(update).not.toMatch(new RegExp(`(?:SET|,)\\s*${field} =`));
+    }
+    expect(update).toContain("pairs.token0 = EXCLUDED.token0");
+    expect(update).toContain("pairs.version = EXCLUDED.version");
+    expect(update).toContain("COALESCE(pairs.fee_tier, EXCLUDED.fee_tier)");
+    expect(update).toContain("pairs.pool_id IS NOT DISTINCT FROM EXCLUDED.pool_id");
+  });
+});

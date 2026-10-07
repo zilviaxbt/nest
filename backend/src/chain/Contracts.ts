@@ -45,6 +45,13 @@ const PAIR = new Interface([
   "function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)",
 ]);
 
+const V2_FACTORY = new Interface([
+  "function getPair(address token0, address token1) view returns (address)",
+]);
+const V3_FACTORY = new Interface([
+  "function getPool(address token0, address token1, uint24 fee) view returns (address)",
+]);
+
 export interface TokenMetadata {
   symbol: string;
   name: string;
@@ -118,6 +125,18 @@ function isDeterministicCallFailure(err: unknown): boolean {
 
 export class Contracts {
   constructor(private readonly client: IChainClient) {}
+
+  /** Verify the factory's reverse registration, rather than trusting factory(). */
+  public async isRegisteredPool(address: string, state: PoolState): Promise<boolean> {
+    if (state.version === "v3" && state.feeTier == null) return false;
+    const abi = state.version === "v2" ? V2_FACTORY : V3_FACTORY;
+    const method = state.version === "v2" ? "getPair" : "getPool";
+    const args = state.version === "v2"
+      ? [state.token0, state.token1]
+      : [state.token0, state.token1, state.feeTier];
+    const result = await this.client.call(state.factory, abi.encodeFunctionData(method, args));
+    return String(abi.decodeFunctionResult(method, result)[0]).toLowerCase() === address.toLowerCase();
+  }
 
   /** Read ERC-20 metadata, tolerating string- or bytes32-typed symbol/name. */
   public async getTokenMetadata(address: string): Promise<TokenMetadata> {

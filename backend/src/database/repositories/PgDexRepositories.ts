@@ -459,12 +459,11 @@ class PgPairRepository {
       `INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, pool_id, last_block, last_ts)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        ON CONFLICT (address) DO UPDATE SET
-         token0 = EXCLUDED.token0, token1 = EXCLUDED.token1,
-         factory = EXCLUDED.factory, version = EXCLUDED.version,
-         -- Keep a tier we already know if a later write cannot supply one.
-         fee_tier = COALESCE(EXCLUDED.fee_tier, pairs.fee_tier),
-         -- Same for the v4 PoolId — it never changes once known.
-         pool_id = COALESCE(EXCLUDED.pool_id, pairs.pool_id)`,
+         fee_tier = COALESCE(pairs.fee_tier, EXCLUDED.fee_tier),
+         pool_id = COALESCE(pairs.pool_id, EXCLUDED.pool_id)
+       WHERE pairs.token0 = EXCLUDED.token0 AND pairs.token1 = EXCLUDED.token1
+         AND pairs.factory = EXCLUDED.factory AND pairs.version = EXCLUDED.version
+         AND (pairs.pool_id IS NULL OR pairs.pool_id IS NOT DISTINCT FROM EXCLUDED.pool_id)`,
       [
         p.address.toLowerCase(),
         p.token0,

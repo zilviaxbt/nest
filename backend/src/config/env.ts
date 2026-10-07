@@ -314,8 +314,8 @@ export function loadConfig(): LoadConfigResult {
   const factories = parseAddressList("DEX_FACTORY_ADDRESSES");
   if (factories.length === 0) {
     warnings.push(
-      "DEX_FACTORY_ADDRESSES is empty — pairs will still be discovered dynamically " +
-        "from swap/sync events, but new-pair detection via PairCreated is disabled.",
+      "DEX_FACTORY_ADDRESSES is empty — new V2/V3 pool discovery is disabled " +
+        "for both PairCreated and swap/sync events. Configure trusted factories.",
     );
   }
 
