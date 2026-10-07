@@ -28,6 +28,12 @@ import { rawToNumber } from "../utils";
  *  - the late `getToken` re-check catches a base indexed during the loop;
  *  - `liquidityUsd > 0 ? … : null`;
  *  - the setImmediate yields every 2,048 pairs (event-loop relief, 2026-09-22).
+ *
+ * One deliberate change since the move (2026-10-06, native liquidity — see
+ * listingRebuildSql.ts): the fold also sums liquidity in native units, and a
+ * row's liquidityUsd is that native sum × ethUsd instead of the sum of the
+ * per-pair USD values (equal to the last ULP or two). Per-pair USD still
+ * drives the floor and the primary pool, and the NULL decision is unchanged.
  */
 export interface LegacyListingInput {
   /** Candidate pairs in listablePairs() order (quote index ASC, last_ts DESC). */
@@ -60,6 +66,7 @@ export async function legacyListingRows(input: LegacyListingInput): Promise<Toke
       volume24hNative: number;
       txns24h: number;
       liquidityUsd: number;
+      liquidityNative: number;
       lastTs: number;
       primaryPool: string;
       deepestLiq: number;
@@ -80,7 +87,9 @@ export async function legacyListingRows(input: LegacyListingInput): Promise<Toke
     if ((++scanned & 0x7ff) === 0) await new Promise<void>((r) => setImmediate(r));
     if (!(await isListable(pair, wnative, listedQuotes, excludeStableBases, input.isStablecoin))) continue;
 
-    const liquidityUsd = wethLiquidityUsd(pair, tokens, ethUsd, wnative);
+    const liquidityNative = wethLiquidityNative(pair, tokens, ethUsd, wnative);
+    // wethLiquidityUsd() exactly as before: (reserve × 2) × rate, 0 without a rate.
+    const liquidityUsd = ethUsd !== null ? liquidityNative * ethUsd : 0;
     if (liquidityUsd < input.minListingLiquidityUsd) continue;
 
     const pairStats = stats.get(pair.address);
@@ -98,6 +107,7 @@ export async function legacyListingRows(input: LegacyListingInput): Promise<Toke
       volume24hNative: 0,
       txns24h: 0,
       liquidityUsd: 0,
+      liquidityNative: 0,
       lastTs: 0,
       primaryPool: pair.address,
       deepestLiq: -1,
@@ -109,6 +119,7 @@ export async function legacyListingRows(input: LegacyListingInput): Promise<Toke
     existing.volume24hNative += volNative;
     existing.txns24h += pairStats?.txCount ?? 0;
     existing.liquidityUsd += liquidityUsd;
+    existing.liquidityNative += liquidityNative;
     existing.pairCount += 1;
     if (pair.lastTs > existing.lastTs) existing.lastTs = pair.lastTs;
 
@@ -127,6 +138,8 @@ export async function legacyListingRows(input: LegacyListingInput): Promise<Toke
   for (const [address, agg] of byBase) {
     if ((++assembled & 0x7ff) === 0) await new Promise<void>((r) => setImmediate(r));
     if (!tokens.has(address) && !(await input.getToken(address))) continue;
+    // NULL iff the USD sum is not > 0 (which also means a rate exists).
+    const listed = agg.liquidityUsd > 0 && ethUsd !== null;
     rows.push({
       address,
       primaryPool: agg.primaryPool,
@@ -134,7 +147,8 @@ export async function legacyListingRows(input: LegacyListingInput): Promise<Toke
       volume24hNative: agg.volume24hNative,
       txns24h: agg.txns24h,
       priceChange24h: agg.priceChange24h,
-      liquidityUsd: agg.liquidityUsd > 0 ? agg.liquidityUsd : null,
+      liquidityUsd: listed ? agg.liquidityNative * ethUsd : null,
+      liquidityNative: listed ? agg.liquidityNative : null,
       pairCount: agg.pairCount,
       lastTs: agg.lastTs,
       updatedAt: now,
@@ -143,8 +157,11 @@ export async function legacyListingRows(input: LegacyListingInput): Promise<Toke
   return rows;
 }
 
-/** WETH TVL = 2 × WETH reserve — no graph walk. */
-function wethLiquidityUsd(
+/**
+ * WETH TVL in native units = 2 × WETH reserve — no graph walk. 0 without a
+ * rate, like the SQL CASE (and like the USD it is multiplied into).
+ */
+function wethLiquidityNative(
   pair: Pair,
   tokens: Map<string, { decimals: number }>,
   ethUsd: number | null,
@@ -154,14 +171,14 @@ function wethLiquidityUsd(
     // Non-WETH listed quotes: fall back to 0 here (rare); listing filter prefers WETH.
     return 0;
   }
+  if (ethUsd === null) return 0;
   const weth = tokens.get(wnative);
   const decimals = weth?.decimals ?? 18;
   const wethReserve =
     pair.token0 === wnative
       ? rawToNumber(pair.reserve0, decimals)
       : rawToNumber(pair.reserve1, decimals);
-  const native = wethReserve * 2;
-  return ethUsd !== null ? native * ethUsd : 0;
+  return wethReserve * 2;
 }
 
 async function isListable(

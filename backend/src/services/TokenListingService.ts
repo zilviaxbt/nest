@@ -146,6 +146,8 @@ export class TokenListingService {
       rows: r.rows,
       changed: r.changed,
       deleted: r.deleted,
+      // The rate the statement recorded with the rows — readers convert native liquidity at it.
+      ethUsd,
       durationMs: Date.now() - startedAt,
     });
     return { outcome: "ok", rows: r.rows };
@@ -197,7 +199,8 @@ export class TokenListingService {
       );
       return -1;
     }
-    await this.repos.tokenListings.replaceAll(rows);
+    // The rate travels with the rows, as the SQL path's statement records it.
+    await this.repos.tokenListings.replaceAll(rows, ethUsd);
     return rows.length;
   }
 

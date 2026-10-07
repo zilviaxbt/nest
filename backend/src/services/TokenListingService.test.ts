@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   lengthPrefilterDigits,
+  LISTINGS_ETH_USD_KEY,
   sanitizeWethDecimals,
 } from "../database/repositories/listingRebuildSql";
 import type { IMetaRepository, IRepositories } from "../interfaces";
@@ -76,7 +77,7 @@ async function seed(repos: IRepositories): Promise<void> {
   // A last-good listing that MUST survive a degraded refresh.
   await repos.tokenListings.replaceAll([{
     address: TKA, primaryPool: POOL, volume24hUsd: 5, volume24hNative: 1, txns24h: 2,
-    priceChange24h: null, liquidityUsd: 4_000, pairCount: 1, lastTs: 10, updatedAt: 10,
+    priceChange24h: null, liquidityUsd: 4_000, liquidityNative: null, pairCount: 1, lastTs: 10, updatedAt: 10,
   }]);
 }
 
@@ -107,6 +108,8 @@ describe.each(["sql", "in-process"] as const)("TokenListingService degraded-pric
 
     const kept = await repos.tokenListings.getMany([TKA]);
     expect(kept.get(TKA)?.liquidityUsd).toBe(4_000); // untouched
+    // No rate, no rebuild — and no rate recorded for readers to convert at.
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBeUndefined();
   });
 
   it("refuses to write zero rows out of a nonempty market", async () => {
@@ -129,6 +132,8 @@ describe.each(["sql", "in-process"] as const)("TokenListingService degraded-pric
     const kept = await repos.tokenListings.getMany([TKA]);
     expect(kept.size).toBe(1);
     expect(kept.get(TKA)?.liquidityUsd).toBe(4_000);
+    // A refused rebuild keeps the last-good rows AND the rate they were valued at.
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBeUndefined();
   });
 
   it("still rebuilds normally when pricing works", async () => {
@@ -145,6 +150,11 @@ describe.each(["sql", "in-process"] as const)("TokenListingService degraded-pric
     const row = (await repos.tokenListings.getMany([TKA])).get(TKA);
     expect(row?.primaryPool).toBe(POOL);
     expect(row?.liquidityUsd).toBeCloseTo(4_000, 5);
+    // Both modes store native liquidity and record the rate they valued it at;
+    // the read is native × that rate.
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toMatch(/^2000@\d+$/);
+    expect(row?.liquidityNative).toBeCloseTo(2, 12);
+    expect(row?.liquidityUsd).toBe((row?.liquidityNative ?? NaN) * 2_000);
     // No pair_hourly rows ⇒ no window stats: volumes 0, txns 0, change NULL.
     expect(row?.volume24hUsd).toBe(0);
     expect(row?.volume24hNative).toBe(0);

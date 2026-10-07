@@ -580,7 +580,21 @@ export interface TokenListingRow {
   volume24hNative: number;
   txns24h: number;
   priceChange24h: number | null;
+  /**
+   * USD liquidity. As READ: liquidityNative × the ETH/USD rate the last
+   * rebuild recorded, for a row no writer has touched since that rate was
+   * stamped (the stored column for a row with no native value, a row written
+   * after the stamp, or while no usable rate is recorded). As WRITTEN: the
+   * stored column — the rebuild stores liquidityNative × its own rate there,
+   * for readers that predate the native column and as that fallback.
+   */
   liquidityUsd: number | null;
+  /**
+   * Σ 2 × WETH reserve over the listed pairs (native units). NULL when the
+   * rebuild found no liquidity (liquidityUsd NULL too) — or on a row written
+   * before the column existed, which reads back its stored liquidityUsd.
+   */
+  liquidityNative: number | null;
   pairCount: number;
   lastTs: number;
   updatedAt: number;
@@ -626,7 +640,15 @@ export interface TokenListingRebuildResult {
 
 /** Persistence for pre-aggregated token screener rows. */
 export interface ITokenListingRepository {
-  replaceAll(rows: TokenListingRow[]): Promise<void>;
+  /**
+   * In-place refresh (upsert + key-set sweep) in one transaction. `ethUsd` is
+   * the rate the rows' liquidity was valued at, recorded in that same
+   * transaction and stamped with the newest updatedAt the rows carry (readers
+   * convert liquidityNative at it for rows not written since); omit it only
+   * for rows that carry no native value (test seeds), which read back their
+   * stored USD.
+   */
+  replaceAll(rows: TokenListingRow[], ethUsd?: number | null): Promise<void>;
   /**
    * SELECT-only twin of {@link rebuild}: the rows the rebuild WOULD write,
    * sorted by address. For parity tooling and tests; touches nothing.
@@ -635,12 +657,14 @@ export interface ITokenListingRepository {
   /**
    * Server-side rebuild of token_listings in ONE transaction: candidates →
    * listability filters → per-pair liquidity/stats → per-base aggregation →
-   * upsert (data-column change guard) → key-set sweep. Never wipes a nonempty
-   * market: zero fresh rows from a market that has candidate pairs leaves the
-   * table untouched (guard #2, enforced inside the statement and mirrored by
-   * the service).
+   * upsert (data-column change guard) → key-set sweep → the ETH/USD rate the
+   * rows were valued at. Never wipes a nonempty market: zero fresh rows from a
+   * market that has candidate pairs leaves the table (and the recorded rate)
+   * untouched (guard #2, enforced inside the statement and mirrored by the
+   * service).
    */
   rebuild(params: TokenListingRebuildParams): Promise<TokenListingRebuildResult>;
+  /** "liquidity" orders by liquidityNative — the liquidityUsd order under the one recorded rate. */
   list(limit: number, sort?: "volume" | "liquidity" | "recent"): Promise<TokenListingRow[]>;
   /** Batch point-get — one query, keyed by (lowercased) token address. */
   getMany(addresses: string[]): Promise<Map<string, TokenListingRow>>;
