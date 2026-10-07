@@ -30,9 +30,15 @@ const DEFAULT_MESSAGE_PRIVACY: MessagePrivacy = "everyone";
 const REDIS_KEY = "social:store";
 /** How long a synchronous read may serve the snapshot before refreshing it. */
 const CACHE_TTL_MS = 5_000;
+/** Unanswered friend requests expire after this; answered ones are dropped on write. */
 const REQUEST_TTL_SECONDS = 30 * 86_400;
+/** Per sender (refused past it) and per recipient (oldest evicted past it). */
 export const MAX_PENDING_FRIEND_REQUESTS = 100;
+/** Circuit breaker for the whole store, which is one blob re-read on every refresh. */
 const MAX_GLOBAL_FRIEND_REQUESTS = 10_000;
+/** The breaker logs at most once a minute per process, so a flood cannot flood the log too. */
+const GLOBAL_CAP_LOG_INTERVAL_MS = 60_000;
+let globalCapLoggedAt = 0;
 
 function pendingRequests(rows: FriendRequest[]): FriendRequest[] {
   const cutoff = Math.floor(Date.now() / 1000) - REQUEST_TTL_SECONDS;
@@ -315,10 +321,30 @@ export async function sendFriendRequest(fromAddress: string, toAddress: string):
         r.toAddress.toLowerCase() === to.toLowerCase(),
     );
     if (existing) throw new Error("Friend request already pending");
-    if (data.friendRequests.length >= MAX_GLOBAL_FRIEND_REQUESTS ||
-      data.friendRequests.filter((r) => r.fromAddress.toLowerCase() === from.toLowerCase()).length >= MAX_PENDING_FRIEND_REQUESTS ||
-      data.friendRequests.filter((r) => r.toAddress.toLowerCase() === to.toLowerCase()).length >= MAX_PENDING_FRIEND_REQUESTS) {
+    if (data.friendRequests.length >= MAX_GLOBAL_FRIEND_REQUESTS) {
+      if (Date.now() - globalCapLoggedAt >= GLOBAL_CAP_LOG_INTERVAL_MS) {
+        globalCapLoggedAt = Date.now();
+        console.error(
+          `[social] ${data.friendRequests.length} pending friend requests reached the ` +
+            `${MAX_GLOBAL_FRIEND_REQUESTS} store cap; new requests are refused until some are answered or expire`,
+        );
+      }
       throw new Error("Too many pending friend requests");
+    }
+    const sentPending = data.friendRequests.filter(
+      (r) => r.status === "pending" && r.fromAddress.toLowerCase() === from.toLowerCase(),
+    ).length;
+    if (sentPending >= MAX_PENDING_FRIEND_REQUESTS) throw new Error("Too many pending friend requests");
+    // Per-recipient flood bound, as in lib/chat/dm-request-store.ts: wallets are
+    // free to mint, so refusing past the cap would let a sybil swarm lock a
+    // victim's inbox. Past the cap the OLDEST pending request to this recipient
+    // is evicted instead, which its sender sees exactly like a decline.
+    const pendingForRecipient = data.friendRequests
+      .filter((r) => r.status === "pending" && r.toAddress.toLowerCase() === to.toLowerCase())
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (pendingForRecipient.length >= MAX_PENDING_FRIEND_REQUESTS) {
+      const oldest = pendingForRecipient[0]!;
+      data.friendRequests = data.friendRequests.filter((r) => r.id !== oldest.id);
     }
 
     const request: FriendRequest = {

@@ -24,20 +24,37 @@ beforeEach(() => {
 });
 
 describe("bounded friend request storage", () => {
-  it("enforces a shared cap even when requests use distinct wallets", async () => {
+  it("enforces a shared cap even when requests use distinct wallets, and says so in the log", async () => {
     const { sendFriendRequest } = await import("./store");
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
     seed(Array.from({ length: 10_000 }, (_, i) => row(i, { fromAddress: address(i + 2), toAddress: address(i + 20_000) })));
     await expect(sendFriendRequest(address(50_000), address(50_001))).rejects.toThrow(/too many pending/i);
+    await expect(sendFriendRequest(address(50_002), address(50_003))).rejects.toThrow(/too many pending/i);
     expect(storage.set).not.toHaveBeenCalled();
+    // Once per minute, not once per refused request.
+    expect(logged).toHaveBeenCalledTimes(1);
+    expect(logged.mock.calls[0]?.[0]).toMatch(/10000 store cap/);
+    logged.mockRestore();
   });
 
-  it("caps pending requests for the sender and recipient", async () => {
+  it("refuses a sender who already has the maximum pending", async () => {
     const { sendFriendRequest } = await import("./store");
     seed(Array.from({ length: 100 }, (_, i) => row(i)));
     await expect(sendFriendRequest(address(1), address(999))).rejects.toThrow(/too many pending/i);
-    seed(Array.from({ length: 100 }, (_, i) => row(i, { fromAddress: address(i + 2), toAddress: address(1) })));
-    await expect(sendFriendRequest(address(999), address(1))).rejects.toThrow(/too many pending/i);
     expect(storage.set).not.toHaveBeenCalled();
+  });
+
+  it("makes room in a full inbox by evicting its oldest pending request", async () => {
+    const { sendFriendRequest } = await import("./store");
+    // 100 distinct senders, newest first, so the oldest is not simply the first row.
+    seed(Array.from({ length: 100 }, (_, i) =>
+      row(i, { fromAddress: address(i + 2), toAddress: address(1), createdAt: now() - i })));
+    const sent = await sendFriendRequest(address(999), address(1));
+    const inbox = read().friendRequests.filter((r) => r.toAddress.toLowerCase() === address(1));
+    expect(inbox).toHaveLength(100);
+    expect(inbox.map((r) => r.id)).not.toContain("99");
+    expect(inbox.map((r) => r.id)).toContain("98");
+    expect(inbox.map((r) => r.id)).toContain(sent.id);
   });
 
   it("removes expired and terminal requests before admitting new work", async () => {
