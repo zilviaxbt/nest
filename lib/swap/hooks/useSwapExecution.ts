@@ -131,6 +131,10 @@ const INITIAL: ExecutionState = {
   error: null,
 };
 
+/** Shown when the connected wallet changes while a swap is executing. */
+export const WALLET_CHANGED_MESSAGE =
+  "Your wallet changed during the swap, so nothing more was sent. Start again with the connected wallet.";
+
 /**
  * Generic action runner. Executes exactly the action returned by the backend,
  * requesting explicit wallet confirmation for every signature/transaction, and
@@ -143,6 +147,12 @@ export function useSwapExecution(
   const [state, setState] = useState<ExecutionState>(INITIAL);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelled = useRef(false);
+  // The wallet (lower case) the running execution belongs to. Its quote, fee
+  // tier, permit and recipient were all built for that wallet, so after an
+  // account switch the newly connected wallet must never be asked to sign or
+  // send any of it: an ETH-in swap sent from it would spend its ETH and pay
+  // the output to the wallet that started the swap.
+  const execWallet = useRef<string | null>(null);
 
   const stopPolling = useCallback(() => {
     if (pollTimer.current) clearTimeout(pollTimer.current);
@@ -164,6 +174,16 @@ export function useSwapExecution(
       if (cancelled.current || !provider || !walletAddress) return;
       setState((s) => ({ ...s, currentAction: action, planId, error: null }));
 
+      // Checked right before every wallet request: stops the execution, with
+      // nothing sent, when the connected wallet is not the one that started it.
+      const walletChanged = (): boolean => {
+        if (execWallet.current === walletAddress.toLowerCase()) return false;
+        cancelled.current = true;
+        stopPolling();
+        fail(WALLET_CHANGED_MESSAGE);
+        return true;
+      };
+
       try {
         switch (action.kind) {
           case "COMPLETE":
@@ -171,6 +191,7 @@ export function useSwapExecution(
             return;
 
           case "SIGN_TYPED_DATA": {
+            if (walletChanged()) return;
             setState((s) => ({ ...s, phase: "awaiting-wallet", status: action.chainId ? s.status : s.status }));
             if (action.chainId) await switchChain(provider, action.chainId);
             const signature = await signTypedData(provider, walletAddress, action.typedData);
@@ -194,6 +215,7 @@ export function useSwapExecution(
           }
 
           case "SEND_TRANSACTION": {
+            if (walletChanged()) return;
             setState((s) => ({ ...s, phase: "awaiting-wallet" }));
             await switchChain(provider, action.chainId);
             const hash = await sendTransaction(provider, walletAddress, action.transaction);
@@ -322,6 +344,7 @@ export function useSwapExecution(
         return;
       }
       cancelled.current = false;
+      execWallet.current = walletAddress.toLowerCase();
       setState({ ...INITIAL, phase: "running" });
       try {
         const res = await requestExecution({
