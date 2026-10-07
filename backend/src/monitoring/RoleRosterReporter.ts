@@ -8,6 +8,20 @@ export const ROLE_ROSTER_KEY_PREFIX = "monitor:roster:";
 /** A role's report is treated as stale (process likely down) once older than this. */
 export const ROLE_ROSTER_STALE_MS = 90_000;
 
+/**
+ * This build reads and writes the explorer's history tables on both table
+ * shapes and applies retention floors (Explorer Plan A PR-1 and PR-2): every
+ * write path is valid on a range-partitioned table, every count reads the
+ * catalog only, and every user-facing read stops at the floor. The cutover
+ * refuses to partition a table until each role's fresh roster record carries
+ * it, because an older build on any role would scan or misread a
+ * partitioned table (design §2.3, amendment A4).
+ */
+export const EXPLORER_STORAGE_CAPABILITY = "explorer-storage/2";
+
+/** What every process running this build advertises in its roster record. */
+export const ROLE_CAPABILITIES: readonly string[] = [EXPLORER_STORAGE_CAPABILITY];
+
 /** JSON payload stored under each per-role roster key. */
 export interface RoleRosterRecord {
   readonly role: string;
@@ -21,6 +35,12 @@ export interface RoleRosterRecord {
   readonly startedAt: number;
   /** Constructor names of every lifecycle component this process started. */
   readonly jobs: string[];
+  /**
+   * Contracts this build honors that other components check before acting
+   * (e.g. {@link EXPLORER_STORAGE_CAPABILITY}). Absent from records written
+   * by older builds, which therefore honor none of them.
+   */
+  readonly capabilities: string[];
   /** When this record was written (unix ms). */
   readonly updatedAt: number;
 }
@@ -86,6 +106,7 @@ export class RoleRosterReporter implements ILifecycle {
       nodeVersion: process.version,
       startedAt: this.startedAt,
       jobs: [...new Set(this.jobs().map((j) => j.constructor.name))].slice(0, MAX_JOBS),
+      capabilities: [...ROLE_CAPABILITIES],
       updatedAt: Date.now(),
     };
     try {

@@ -2229,6 +2229,10 @@ export class MetricsService {
         nodeVersion: rec.nodeVersion,
         startedAt: rec.startedAt,
         jobs: rec.jobs.filter((j): j is string => typeof j === "string"),
+        // Absent in records from builds older than the field: none advertised.
+        capabilities: Array.isArray(rec.capabilities)
+          ? rec.capabilities.filter((c): c is string => typeof c === "string")
+          : [],
         updatedAt: rec.updatedAt,
         stale: now - rec.updatedAt > ROLE_ROSTER_STALE_MS,
       });
