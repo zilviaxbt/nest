@@ -1487,6 +1487,11 @@ describe("PriceService.valueSwap on a gap replay of an old range leaves the rate
       amountUsd: 1_000,
     });
     expect(await service().valueSwap(wethPair(), ...WETH_SWAP, { ethUsd: null }, REPLAYED)).toStrictEqual(plain);
+    // A missing or zero block time is judged at the wall clock and never waits
+    // for a trade's rate, even with the reference stored ahead of that clock.
+    const skewed = service(NOW + 2 * DAY);
+    expect(await skewed.valueSwap(wethPair(), ...WETH_SWAP, undefined, 0)).toStrictEqual(plain);
+    expect(await skewed.valueSwap(wethPair(), ...WETH_SWAP)).toStrictEqual(plain);
   });
 
   it("lets a replayed price carry USD only when it was checked against the pool as the trade met it", async () => {
