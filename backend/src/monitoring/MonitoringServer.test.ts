@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { IExplorerMeta } from "../database/repositories/explorer";
-import { NoopLogger } from "../test/kit";
+import { keepAliveLoad, NoopLogger, settlesWithin } from "../test/kit";
 import type { MonitorConfig, OpsNotifyConfig } from "../types";
 import type { MetricsHistory } from "./MetricsHistory";
 import type { MetricsService } from "./MetricsService";
@@ -808,5 +808,42 @@ describe("fitOpsNotifyView", () => {
     // A view that already fits is returned untouched.
     const small = { ...base, active: [], deliveries: base.deliveries.slice(0, 3) };
     expect(fitOpsNotifyView(small)).toBe(small);
+  });
+});
+
+describe("MonitoringServer shutdown", () => {
+  /**
+   * stop() waited on server.close(), which a client that keeps reusing a
+   * kept-alive socket (a dashboard tab polling, the web app posting traffic
+   * events) never lets call back: the drain spent its whole budget (review,
+   * 2026-10-07).
+   */
+  let h: Harness | undefined;
+  let load: ReturnType<typeof keepAliveLoad> | undefined;
+
+  afterEach(async () => {
+    load?.stop();
+    load = undefined;
+    // A stop() that never called back still holds the port: drop its sockets.
+    (h?.server as unknown as { server?: Server } | undefined)?.server?.closeAllConnections();
+    await h?.server.stop().catch(() => {});
+    h = undefined;
+  });
+
+  it("stops while a client keeps reusing its kept-alive sockets", async () => {
+    h = await boot("127.0.0.1", undefined, undefined, async (sql) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { columns: ["n"], rows: [{ n: 1 }], rowCount: 1, truncated: false, elapsedMs: 50, sql };
+    });
+    load = keepAliveLoad(`${h.base}/db/sql`, {
+      sockets: 4,
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source: "dex-pg", sql: "SELECT 1" }),
+    });
+    await load.served(8); // every socket has been reused at least once
+    expect(load.responses.every((r) => r.status === 200)).toBe(true);
+
+    expect(await settlesWithin(h.server.stop(), 2_000)).toBe("settled");
   });
 });

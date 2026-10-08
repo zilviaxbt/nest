@@ -1,5 +1,6 @@
 import type { Database } from "../database";
 import type { ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { MonitorConfig } from "../types";
 import { KNOWN_WINDOWS } from "./knownWindows";
 import type { MetricsService } from "./MetricsService";
@@ -74,6 +75,9 @@ export class MetricsHistory implements ILifecycle {
   private readonly queryStmt;
   private readonly pruneStmt;
   private timer: NodeJS.Timeout | undefined;
+  private kick: NodeJS.Timeout | undefined;
+  /** The sample in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private samplesSincePrune = 0;
   private recording = false;
   /** The chain-state columns this file's table actually has. */
@@ -135,20 +139,27 @@ export class MetricsHistory implements ILifecycle {
     if (!this.monitor.enabled) return;
     // Defer first snapshot — COUNT(*) on multi-million swap rows + RPC head
     // must not compete with Express binding.
-    this.timer = setInterval(() => void this.record(), SAMPLE_INTERVAL_MS);
+    this.background.reset();
+    this.timer = setInterval(() => this.background.run(() => this.record()), SAMPLE_INTERVAL_MS);
     this.timer.unref?.();
-    setTimeout(() => void this.record(), 15_000);
+    this.kick = setTimeout(() => this.background.run(() => this.record()), 15_000);
     this.logger.info("Metrics history recorder started", {
       intervalSec: SAMPLE_INTERVAL_MS / 1000,
       retentionDays: RETENTION_DAYS,
     });
   }
 
+  /** Resolves once the sample in flight is stored (its snapshot reads both stores). */
   public async stop(): Promise<void> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
     this.logger.info("Metrics history recorder stopped");
   }
 
@@ -220,7 +231,7 @@ export class MetricsHistory implements ILifecycle {
         }
       }
     } catch (err) {
-      this.logger.warn("Failed to record metrics history point", {
+      this.background.logFailure(this.logger, "warn", "Failed to record metrics history point", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

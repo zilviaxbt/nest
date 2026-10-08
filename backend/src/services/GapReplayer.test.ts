@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { BackfillUpdate, IBackfillTracker, IngestGap } from "../interfaces";
+import type { BackfillUpdate, IBackfillTracker, ILogger, IngestGap } from "../interfaces";
 import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../indexer/dexLivePriority";
 import type { ExplorerLagGateStatus } from "../indexer/explorerLagGate";
 import type { ReplayStatusMetrics } from "../monitoring/types";
 import { BeyondHeadError } from "../rpc/FailoverChainClient";
+import { RecordingLogger } from "../test/kit";
 import type { AppConfig } from "../types";
 import { GapReplayer, MAX_CHUNK_ATTEMPTS, newestGap } from "./GapReplayer";
 
@@ -134,6 +135,8 @@ function harness(opts: {
    * FailoverChainClient does for any block the endpoint in use has not reached.
    */
   beyondHead?: boolean;
+  /** Receives the replayer's log lines (silent when absent). */
+  logger?: ILogger;
 }) {
   const store = gapStore(opts.gaps);
   const head = opts.head ?? 1_000;
@@ -179,7 +182,7 @@ function harness(opts: {
     } as never,
     { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? head : undefined) } as never,
     { indexer: { logChunkSize: CHUNK * 8, gapReplayChunkSize: CHUNK, pollIntervalMs: 5 } } as AppConfig,
-    { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never,
+    opts.logger ?? ({ child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never),
     opts.tracker,
     opts.explorerAllows === undefined
       ? undefined
@@ -856,6 +859,52 @@ describe("GapReplayer — a poison chunk in the middle of a range parks alone", 
     expect(h.store.rows).toEqual([
       { fromBlock: 1_000, toBlock: 1_000 + CHUNK - 1, createdTs: 1_700_000_000, status: "parked" },
     ]);
+  });
+});
+
+describe("GapReplayer — shutdown", () => {
+  it("a chunk that stop() cuts off on its last allowed attempt is neither parked nor counted", async () => {
+    // A restart is no verdict on the range. The row stays pending, so the next
+    // boot replays the chunk; parking it would wait on an operator's un-park.
+    const logger = new RecordingLogger();
+    let attempts = 0;
+    const h = harness({
+      gaps: [gap(1_000, 1_099)],
+      failAlways: new Set([1_000]),
+      onIngest: () => {
+        attempts += 1;
+        // The signal lands during the attempt that would have parked the row.
+        if (attempts === MAX_CHUNK_ATTEMPTS) void h.replayer.stop();
+      },
+      logger,
+    });
+    await h.run();
+
+    expect(h.attemptsByFrom.get(1_000)).toBe(MAX_CHUNK_ATTEMPTS);
+    expect(h.store.parks).toEqual([]);
+    expect(h.store.rows).toEqual([{ fromBlock: 1_000, toBlock: 1_099, createdTs: 1_700_000_000, status: "pending" }]);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.meta?.stopping === true).map((l) => l.message)).toEqual([
+      "Gap replay chunk interrupted by shutdown",
+    ]);
+  });
+
+  it("a stop that lands during the lag gate's probe starts no new chunk", async () => {
+    // The probe is a dex_meta read plus a head read, over WireGuard on the
+    // node VM. A stop() landing in it met a passing lag, and the drain went on
+    // to replay one more chunk while the process was stopping.
+    const h = harness({
+      gaps: [gap(1_000, 1_299)],
+      onHead: (call) => {
+        // The head read of the gate in front of the second chunk.
+        if (call === 2) void h.replayer.stop();
+      },
+    });
+    await h.run();
+
+    expect(h.ranges).toEqual([[1_000, 1_099]]);
+    // The rest stays owed, from the row's advanced lower bound.
+    expect(h.store.rows).toEqual([{ fromBlock: 1_100, toBlock: 1_299, createdTs: 1_700_000_000, status: "pending" }]);
   });
 });
 

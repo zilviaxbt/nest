@@ -3,6 +3,7 @@ import type {
   ILogger,
   ITokenRepository,
 } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { DexscreenerLogoService } from "./DexscreenerLogoService";
 
 /**
@@ -52,6 +53,9 @@ const ON_DEMAND_MAX = 48;
 export class LogoEnrichmentService {
   private readonly logger: ILogger;
   private running = false;
+  /** The sweep loop, for stopBackgroundBackfill() to wait on. */
+  private readonly background = new BackgroundWork();
+  private kick: NodeJS.Timeout | undefined;
   /** Addresses an on-demand fetch is already in flight for. */
   private readonly inflightOnDemand = new Set<string>();
 
@@ -128,12 +132,24 @@ export class LogoEnrichmentService {
   public startBackgroundBackfill(): void {
     if (!this.dexscreener.enabled || this.running) return;
     this.running = true;
+    this.background.reset();
     // Defer so REST can bind; also avoids competing with boot-time SQL.
-    setTimeout(() => void this.runBackgroundBackfill(), 30_000);
+    this.kick = setTimeout(() => this.background.run(() => this.runBackgroundBackfill()), 30_000);
   }
 
+  /** Signal the sweep to end before its next DexScreener sub-batch. */
   public stop(): void {
     this.running = false;
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+  }
+
+  /** stop(), then wait for the sweep to write what it fetched (Application's shutdown). */
+  public async stopBackgroundBackfill(): Promise<void> {
+    this.stop();
+    await this.background.settle();
   }
 
   /**
@@ -167,9 +183,13 @@ export class LogoEnrichmentService {
         this.tracker?.start("logo-dexscreener", null, "Fetching DexScreener logos");
       }
 
+      // A batch is 25 paced sub-batches (~48 s), so a stop ends it at the
+      // sub-batch in flight; what was answered is still written below, and
+      // the rest stays eligible.
       const { found, definitiveMisses } = await this.dexscreener.fetchLogosDetailed(
         batch.map((t) => t.address),
         8,
+        { stopped: () => !this.running, sleep: (ms) => this.background.sleep(ms) },
       );
       scanned += batch.length;
 
@@ -183,7 +203,9 @@ export class LogoEnrichmentService {
           filled++;
         } else if (definitiveMisses.has(key)) {
           checked.push(key);
-        } else {
+        } else if (this.running) {
+          // Once stopping, an unanswered token was most likely never asked;
+          // the pass ends here either way, and the next boot asks it.
           transient.add(key);
         }
       }
@@ -229,13 +251,13 @@ export class LogoEnrichmentService {
         await this.backfillPass();
       } catch (err) {
         this.tracker?.fail("logo-dexscreener", err instanceof Error ? err.message : String(err));
-        this.logger.warn("DexScreener logo sweep failed; will retry", {
+        this.background.logFailure(this.logger, "warn", "DexScreener logo sweep failed; will retry", {
           error: err instanceof Error ? err.message : String(err),
         });
       }
       // Drained or crashed either way: rest, then look for newly listed tokens.
       for (let waited = 0; this.running && waited < IDLE_SLEEP_MS; waited += 1_000) {
-        await new Promise<void>((r) => setTimeout(r, 1_000));
+        await this.background.sleep(1_000);
       }
     }
   }

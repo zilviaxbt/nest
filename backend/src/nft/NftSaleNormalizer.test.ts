@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { makeEnv, topic } from "../test/kit";
+import type { IExplorerRepositories } from "../database/repositories/explorer";
+import { makeEnv, RecordingLogger, topic } from "../test/kit";
 import type { ILogger, LogMeta } from "../interfaces";
 import type { StoredLog, StoredNft1155Transfer, StoredNftTransfer, StoredTransaction } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
@@ -1189,5 +1190,101 @@ describe("allocateProRata", () => {
     expect(allocateProRata("10", 1)).toEqual(["10"]);
     expect(allocateProRata("0", 2)).toEqual(["0", "0"]);
     expect(allocateProRata("bogus", 2)).toEqual(["0", "0"]); // skip, never guess
+  });
+});
+
+describe("NftSaleNormalizer shutdown", () => {
+  /**
+   * 2026-10-07 22:30Z: the box explorer logged "Cannot use a pool after
+   * calling end on the pool" from [nft-sales] on every restart: the chunk in
+   * flight ran on into the closed pool. stop() now waits for it, and the
+   * watermark still moves only when the chunk landed.
+   */
+  const POOL_CLOSED = "Cannot use a pool after calling end on the pool";
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function gate(): { promise: Promise<void>; open: () => void } {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => (open = resolve));
+    return { promise, open };
+  }
+
+  async function setup() {
+    const env = makeEnv();
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 200);
+    await env.explorer.meta.setNumber(META_NFT_SALES_BLOCK, 100);
+    const pool = { closed: false };
+    const entered = gate();
+    const release = gate();
+    const closable = <T extends object>(repo: T, hold?: string): T =>
+      new Proxy(repo, {
+        get(target, prop, receiver) {
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value !== "function") return value;
+          return async (...args: unknown[]) => {
+            if (prop === hold) {
+              entered.open();
+              await release.promise;
+            }
+            if (pool.closed) throw new Error(POOL_CLOSED);
+            return (value as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        },
+      });
+    const explorer: IExplorerRepositories = {
+      ...env.explorer,
+      nftMarket: closable(env.explorer.nftMarket, "insertSales"),
+      meta: closable(env.explorer.meta),
+    };
+    const logger = new RecordingLogger();
+    const normalizer = new NftSaleNormalizer(
+      explorer,
+      NO_RATES,
+      env.repos.tokens,
+      { enabled: true, chunkBlocks: 1_000, pauseMs: 0, idleMs: 60_000, wrappedNative: WETH, stablecoins: [] },
+      logger,
+    );
+    return { env, normalizer, pool, entered, release, logger };
+  }
+
+  it("stop() waits for the chunk in flight: it lands with its watermark before stop resolves", async () => {
+    const { env, normalizer, entered, release, logger } = await setup();
+    await normalizer.start();
+    await vi.advanceTimersByTimeAsync(15_000); // the staggered first round
+    await entered.promise;
+
+    let stopped = false;
+    const stopping = normalizer.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+
+    release.open();
+    await stopping;
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_BLOCK)).toBe(200);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+  });
+
+  it("a chunk cut off by the closed pool keeps its watermark and is a quiet stop", async () => {
+    const { env, normalizer, pool, entered, release, logger } = await setup();
+    await normalizer.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await entered.promise;
+
+    const stopping = normalizer.stop();
+    pool.closed = true; // the drain budget ran out with the chunk still running
+    release.open();
+    await stopping;
+
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_BLOCK)).toBe(100);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.meta?.stopping === true).map((l) => l.message)).toEqual([
+      "NFT sale normalizer chunk failed",
+    ]);
   });
 });

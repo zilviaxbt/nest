@@ -1,5 +1,6 @@
 import { ALL_EVENTS } from "../interfaces";
 import type { IEventDispatcher, IEventHandler, ILogger } from "../interfaces";
+import { isShutdownError } from "../lifecycle/shutdown";
 import type { DecodedEvent } from "../types";
 
 /**
@@ -14,6 +15,10 @@ import type { DecodedEvent } from "../types";
  * Swallowing here used to turn a failed batch insert into silent, permanent
  * data loss: the watermark moved on, and GapReplayer even deleted its ledger
  * row believing the chunk had succeeded.
+ *
+ * A handler that fails because shutdown closed the store under it (work that
+ * outlived the drain budget) is logged at debug, not error: the batch still
+ * fails, so its window replays on the next boot.
  *
  * This is the extension point for the whole platform: future engines (pricing,
  * OHLC, alerts, ...) plug in here as handlers with zero pipeline changes.
@@ -57,12 +62,14 @@ export class EventDispatcher implements IEventDispatcher {
       try {
         await handler.handleEvent(event);
       } catch (err) {
-        this.logger.error("Handler threw while processing event", {
+        const meta = {
           handler: handler.name,
           event: event.event,
           txHash: event.txHash,
           error: err instanceof Error ? err.message : String(err),
-        });
+        };
+        if (isShutdownError(err)) this.logger.debug("Handler threw while processing event", meta);
+        else this.logger.error("Handler threw while processing event", meta);
         failed.push(handler.name);
         firstError ??= err;
       }
@@ -94,10 +101,9 @@ export class EventDispatcher implements IEventDispatcher {
       try {
         await handler.flush();
       } catch (err) {
-        this.logger.error("Handler flush failed", {
-          handler: handler.name,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        const meta = { handler: handler.name, error: err instanceof Error ? err.message : String(err) };
+        if (isShutdownError(err)) this.logger.debug("Handler flush failed", meta);
+        else this.logger.error("Handler flush failed", meta);
         failed.push(handler.name);
         firstError ??= err;
       }

@@ -8,6 +8,7 @@ import type {
   IMetaRepository,
 } from "../../interfaces";
 import { waitWhileDexLiveLagHigh } from "../../indexer/dexLivePriority";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import { SkippedBlocks, getLogsSplit, registerInitializes, sleep } from "./initializeScan";
 import type { V4PoolIndexer } from "./V4PoolIndexer";
 
@@ -71,6 +72,8 @@ export class V4InitializeBackfiller implements ILifecycle {
   private readonly eventPauseMs: number;
   private readonly gatePollMs: number;
   private running = false;
+  /** The walk, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly client: IChainClient,
@@ -102,11 +105,14 @@ export class V4InitializeBackfiller implements ILifecycle {
       return;
     }
     this.running = true;
-    void this.run();
+    this.background.reset();
+    void this.background.track(this.run());
   }
 
+  /** Resolves once the walk has stopped at its next log and saved its cursor. */
   public async stop(): Promise<void> {
     this.running = false;
+    await this.background.settle();
   }
 
   private backfillKey(): string {
@@ -147,6 +153,7 @@ export class V4InitializeBackfiller implements ILifecycle {
           this.logger,
           this.gatePollMs,
           "v4 Initialize walk",
+          (ms) => this.background.sleep(ms),
         );
         if (!proceed) break;
         const chunkEnd = Math.min(end, cursor + CHUNK - 1);
@@ -189,7 +196,7 @@ export class V4InitializeBackfiller implements ILifecycle {
       }
     } catch (err) {
       this.tracker?.fail("v4-pools", err instanceof Error ? err.message : String(err));
-      this.logger.error("v4 Initialize walk failed (resumes from checkpoint on restart)", {
+      this.background.logFailure(this.logger, "error", "v4 Initialize walk failed (resumes from checkpoint on restart)", {
         error: err instanceof Error ? err.message : String(err),
       });
     }

@@ -3,6 +3,8 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import type { Server } from "node:http";
 
 import type { IChainClient, ILifecycle, ILogger, IMetrics } from "../interfaces";
+import { HttpServerDrain } from "../lifecycle/httpServerDrain";
+import { isShutdownError } from "../lifecycle/shutdown";
 import type { LogoEnrichmentService } from "../services/LogoEnrichmentService";
 import type { AppConfig } from "../types";
 import type { AnalyticsService, LaunchDTO, ListedTokenDTO, PairDTO } from "./AnalyticsService";
@@ -49,6 +51,8 @@ import { SingleFlightTtlCache } from "../utils/singleFlightTtlCache";
 export class ApiServer implements ILifecycle {
   private readonly app: Express;
   private server: Server | undefined;
+  /** Closes the server without waiting on the web app's kept-alive sockets (stop()). */
+  private drain: HttpServerDrain | undefined;
   private readonly logger: ILogger;
   /**
    * Short-TTL cache for GET /stats. Uncached, that endpoint did a live RPC
@@ -740,7 +744,10 @@ export class ApiServer implements ILifecycle {
 
     // Central error handler.
     this.app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-      this.logger.error("Request failed", { error: err instanceof Error ? err.message : String(err) });
+      const error = err instanceof Error ? err.message : String(err);
+      // A request that outlived the shutdown drain and met the closed pools: a quiet stop.
+      if (this.drain?.draining && isShutdownError(err)) this.logger.info("Request failed", { error, stopping: true });
+      else this.logger.error("Request failed", { error });
       res.status(500).json({ error: "internal error" });
     });
   }
@@ -809,6 +816,7 @@ export class ApiServer implements ILifecycle {
     await new Promise<void>((resolve, reject) => {
       const server = this.app.listen(this.config.port);
       this.server = server;
+      this.drain = new HttpServerDrain(server);
 
       server.once("listening", () => {
         this.logger.info("REST API listening", {
@@ -845,11 +853,14 @@ export class ApiServer implements ILifecycle {
     });
   }
 
+  /**
+   * Resolves once every response in flight has gone out and its socket has
+   * closed. A client that keeps reusing a kept-alive socket no longer holds
+   * this open: see {@link HttpServerDrain}.
+   */
   public async stop(): Promise<void> {
-    if (!this.server) return;
-    await new Promise<void>((resolve, reject) => {
-      this.server?.close((err) => (err ? reject(err) : resolve()));
-    });
+    if (!this.server || !this.drain) return;
+    await this.drain.close();
     this.server = undefined;
     this.logger.info("REST API stopped");
   }

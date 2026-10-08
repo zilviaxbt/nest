@@ -12,6 +12,7 @@ import type { CoreIndexer } from "./CoreIndexer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { BLOCKED_RETRY_BASE_MS, CHUNK_MAX_ATTEMPTS, ExplorerGapHealer } from "./ExplorerGapHealer";
 import { LegacyRangeViolation, MissingPartitionError } from "../../database/repositories/explorer";
+import { RecordingLogger } from "../../test/kit";
 
 /**
  * The healer's contract (owner ruling 2026-08-26 — never have gaps): owed
@@ -648,5 +649,181 @@ describe("ExplorerGapHealer — partition gate errors are a closed gate (Explore
     await healer.healOnce();
     expect(repos.gaps.recordBlocked).not.toHaveBeenCalled();
     expect(blocked).toEqual([expect.objectContaining({ blockNumber: 42, attempts: 1, reason: "block body not found" })]);
+  });
+});
+
+describe("ExplorerGapHealer — shutdown", () => {
+  /**
+   * 2026-10-07 22:30Z: the box explorer logged "Cannot use a pool after
+   * calling end on the pool" from [explorer-gap-heal] on every restart:
+   * stop() only cleared a flag, and the heal in flight ran on into the closed
+   * pool. stop() now waits for it.
+   */
+  const POOL_CLOSED = "Cannot use a pool after calling end on the pool";
+  beforeEach(() => {
+    // Only the timers: the loop's first 15 s settle-in sleep is skipped by hand.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function gate(): { promise: Promise<void>; open: () => void } {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => (open = resolve));
+    return { promise, open };
+  }
+
+  function makeStoppableHealer() {
+    const { repos, book } = makeRepos([{ fromBlock: 1_000, toBlock: 1_100, createdTs: 1 }], 5_000);
+    const pool = { closed: false };
+    const entered = gate();
+    const release = gate();
+    const indexer = {
+      healRange: vi.fn(async () => {
+        entered.open();
+        await release.promise;
+        if (pool.closed) throw new Error(POOL_CLOSED);
+        return true;
+      }),
+    } as unknown as CoreIndexer;
+    const client = { getBlockNumber: async () => 5_010 } as unknown as IChainClient;
+    const logger = new RecordingLogger();
+    const healer = new ExplorerGapHealer(repos, indexer, client, logger);
+    return { healer, book, pool, entered, release, logger };
+  }
+
+  it("stop() waits for the chunk heal in flight; the range moves past it before stop resolves", async () => {
+    const { healer, book, entered, release, logger } = makeStoppableHealer();
+    await healer.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await entered.promise;
+
+    let stopped = false;
+    const stopping = healer.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+
+    release.open();
+    await stopping;
+    expect(book).toEqual([{ fromBlock: 1_064, toBlock: 1_100, createdTs: 1 }]); // one 64-block chunk healed
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+  });
+
+  it("a heal cut off by the closed pool leaves the range owed and logs no error", async () => {
+    const { healer, book, pool, entered, release, logger } = makeStoppableHealer();
+    await healer.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await entered.promise;
+
+    const stopping = healer.stop();
+    pool.closed = true; // the drain budget ran out with the heal still running
+    release.open();
+    await stopping;
+
+    expect(book).toEqual([{ fromBlock: 1_000, toBlock: 1_100, createdTs: 1 }]);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.meta?.stopping === true).map((l) => l.message)).toEqual([
+      "Gap chunk failed; will retry",
+    ]);
+  });
+
+  it("a healer idling between passes stops at once", async () => {
+    const { healer } = makeStoppableHealer();
+    await healer.start(); // parked in its 15 s settle-in sleep
+    let stopped = false;
+    const stopping = healer.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(true);
+    await stopping;
+  });
+
+  /**
+   * runShutdown stops the healer and CoreIndexer in the same tick, and from
+   * then on CoreIndexer.healRange refuses every window (prepareWindow returns
+   * null once it is not running). The pools stay open for the drain, so a
+   * refusal booked as a node failure used to land in explorer_blocked_blocks
+   * (review, 2026-10-07).
+   */
+  function refusingOnceStopped(serves: (from: number, to: number, via?: IChainClient) => boolean) {
+    const state = { running: true };
+    const healRange = vi.fn(async (from: number, to: number, via?: IChainClient) =>
+      state.running ? serves(from, to, via) : false,
+    );
+    return { indexer: { healRange } as unknown as CoreIndexer, healRange, state };
+  }
+
+  /** A head read the test holds open, the way the gate's getBlockNumber is in flight when the signal lands. */
+  function heldHead() {
+    const asked = gate();
+    let held: ReturnType<typeof gate> | undefined;
+    return {
+      client: {
+        getBlockNumber: async () => {
+          if (held) {
+            asked.open();
+            await held.promise;
+          }
+          return 5_010;
+        },
+      } as unknown as IChainClient,
+      hold: () => (held = gate()),
+      asked: asked.promise,
+      release: () => held?.open(),
+    };
+  }
+
+  it("a blocked-block retry that stop() overtakes leaves the row, its attempts and its reason as they were", async () => {
+    const { repos, blocked } = makeRepos([], 5_000);
+    await repos.gaps.recordBlocked(42, "block body not found", Date.now() - 10 * 60 * 60_000); // due
+    const { indexer, healRange, state } = refusingOnceStopped(() => true); // the node serves it now
+    const head = heldHead();
+    const healer = new ExplorerGapHealer(repos, indexer, head.client, new RecordingLogger());
+    await healer.start();
+    head.hold();
+    await vi.advanceTimersByTimeAsync(15_000); // nothing owed: drainBlocked's gate waits on the head
+    await head.asked;
+
+    const stopping = healer.stop();
+    state.running = false; // CoreIndexer.stop(), same tick
+    head.release();
+    await stopping;
+
+    expect(healRange).toHaveBeenCalledWith(42, 42, undefined); // the refused retry
+    expect(blocked).toEqual([
+      expect.objectContaining({ blockNumber: 42, attempts: 1, reason: "block body not found" }),
+    ]);
+    expect(repos.gaps.recordBlocked).toHaveBeenCalledTimes(1); // the seeding call above
+  });
+
+  it("a block-by-block walk that stop() overtakes sets nothing aside and leaves the chunk owed", async () => {
+    const { repos, book, blocked } = makeRepos([{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }], 5_000);
+    const head = heldHead();
+    const { indexer, healRange, state } = refusingOnceStopped((from, to) => {
+      if (from === 1_000 && to === 1_063) throw new Error("block body not found");
+      if (from === 1_000 && to === 1_000) head.hold(); // the gate check for block 1_001 is in flight at the signal
+      return true;
+    });
+    const fallback = { getBlockNumber: async () => 5_010 } as unknown as IChainClient;
+    const healer = new ExplorerGapHealer(repos, indexer, head.client, new RecordingLogger(), fallback);
+    for (let attempt = 1; attempt < CHUNK_MAX_ATTEMPTS; attempt++) await healer.healOnce();
+    const pass = healer.healOnce(); // the last allowed failure starts the walk
+    await head.asked;
+
+    const stopping = healer.stop();
+    state.running = false; // CoreIndexer.stop(), same tick
+    head.release();
+    await pass;
+    await stopping;
+
+    expect(healRange.mock.calls.filter(([f, t]) => f === t)).toEqual([
+      [1_000, 1_000],
+      [1_001, 1_001], // refused: the fallback is not tried for it
+    ]);
+    expect(blocked).toEqual([]);
+    expect(repos.gaps.recordBlocked).not.toHaveBeenCalled();
+    expect(book).toEqual([{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }]);
   });
 });

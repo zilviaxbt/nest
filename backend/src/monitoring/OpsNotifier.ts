@@ -2,6 +2,7 @@ import os from "node:os";
 
 import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import { clampUtf16 } from "../notify/common";
 import type { OpsNotifyConfig, OpsNotifyFormat } from "../types";
 import { INGEST_STALL_MS } from "./ingestOutcome";
@@ -291,6 +292,8 @@ export class OpsNotifier implements ILifecycle {
   private timer: NodeJS.Timeout | undefined;
   private stopped = false;
   private running = false;
+  /** The pass in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     config: OpsNotifyConfig,
@@ -326,6 +329,7 @@ export class OpsNotifier implements ILifecycle {
    */
   public async start(): Promise<void> {
     this.stopped = false;
+    this.background.reset();
     await this.enqueue(async () => {
       await this.swapPendingConfig();
       this.started = true;
@@ -344,9 +348,9 @@ export class OpsNotifier implements ILifecycle {
     }
     this.firstTimer = setTimeout(() => {
       this.firstTimer = undefined;
-      void this.pass();
+      this.background.run(() => this.pass());
       if (this.stopped) return;
-      this.timer = setInterval(() => void this.pass(), this.pollMs);
+      this.timer = setInterval(() => this.background.run(() => this.pass()), this.pollMs);
       this.timer.unref?.();
     }, this.startDelayMs);
     this.firstTimer.unref?.();
@@ -363,7 +367,9 @@ export class OpsNotifier implements ILifecycle {
       this.timer = undefined;
     }
     // No goodbye write and no "notifier stopping" page: a stopped process is
-    // exactly what the external heartbeat check exists to notice.
+    // exactly what the external heartbeat check exists to notice. A pass in
+    // flight finishes (its record writes need the pool).
+    await this.background.settle();
   }
 
   /** Snapshot for GET /controls.json. Carries the destination host, never its URL. */
@@ -503,7 +509,7 @@ export class OpsNotifier implements ILifecycle {
     try {
       await this.runOnce();
     } catch (err) {
-      this.logger.warn("Ops notifier pass failed", {
+      this.background.logFailure(this.logger, "warn", "Ops notifier pass failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

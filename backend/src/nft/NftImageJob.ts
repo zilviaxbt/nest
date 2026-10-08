@@ -3,6 +3,7 @@ import { Interface } from "ethers";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
 import type { StoredNftToken } from "../types";
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import { resolveNftUris } from "../services/ExplorerService";
 import {
   decodeDataJsonUri,
@@ -53,7 +54,10 @@ const EXHAUSTED_RECHECK_SEC = 6 * 3_600;
 export class NftImageJob implements ILifecycle {
   private readonly logger: ILogger;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private kick: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  /** The ticks, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /** contract → recheck-not-before (sec): top collections with nothing pending. */
   private readonly exhausted = new Map<string, number>();
 
@@ -67,16 +71,21 @@ export class NftImageJob implements ILifecycle {
   }
 
   public async start(): Promise<void> {
-    const kick = setTimeout(() => void this.tick(), KICK_MS);
-    kick.unref?.();
-    this.timer = setInterval(() => void this.tick(), TICK_MS);
+    this.background.reset();
+    this.kick = setTimeout(() => this.background.run(() => this.tick()), KICK_MS);
+    this.kick.unref?.();
+    this.timer = setInterval(() => this.background.run(() => this.tick()), TICK_MS);
     this.timer.unref?.();
     this.logger.info("started", { batch: BATCH, tickMs: TICK_MS });
   }
 
+  /** Resolves once the tick in flight has stored the token it is on; the batch ends there. */
   public async stop(): Promise<void> {
+    if (this.kick) clearTimeout(this.kick);
+    this.kick = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await this.background.settle();
   }
 
   private async tick(): Promise<void> {
@@ -89,6 +98,7 @@ export class NftImageJob implements ILifecycle {
       // Phase A: tokens that already have a URI but no image → JSON fetch.
       const pending = await this.explorer.nft.listImagePending(nowSec, NFT_IMAGE_RETRY_SEC, BATCH);
       for (const token of pending) {
+        if (this.background.stopping) break;
         const image = await this.withFallback(
           await this.resolveImage(token.tokenUri),
           token.contract,
@@ -108,9 +118,10 @@ export class NftImageJob implements ILifecycle {
       // resolves URIs proactively (one bounded eth_call each, recently-active
       // tokens first) and chases the image in the same pass.
       const uriBudget = BATCH - pending.length;
-      if (uriBudget > 0) {
+      if (uriBudget > 0 && !this.background.stopping) {
         const unresolved = await this.pickUriPending(nowSec, uriBudget);
         for (const token of unresolved) {
+          if (this.background.stopping) break;
           let tokenUri: string | null = null;
           let directImage: string | null = null;
           try {
@@ -144,7 +155,7 @@ export class NftImageJob implements ILifecycle {
 
       if (stored > 0) this.logger.debug("NFT images stored", { stored });
     } catch (err) {
-      this.logger.warn("NFT image tick failed; next tick retries", {
+      this.background.logFailure(this.logger, "warn", "NFT image tick failed; next tick retries", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

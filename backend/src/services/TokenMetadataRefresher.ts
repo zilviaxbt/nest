@@ -6,6 +6,7 @@ import type {
   ITokenRepository,
 } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import { isFallbackTokenMetadata, type TokenMetadataService } from "./TokenMetadataService";
 
 /** Re-resolutions per lag check (mirrors the other metadata backfill loops). */
@@ -58,6 +59,8 @@ export class TokenMetadataRefresher implements ILifecycle {
   private inFlight = false;
   private timer: NodeJS.Timeout | undefined;
   private firstPass: NodeJS.Timeout | undefined;
+  /** The pass, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /** Addresses that re-resolved to the same fallback (deterministic revert). */
   private readonly permanentFallback = new Set<string>();
 
@@ -73,12 +76,14 @@ export class TokenMetadataRefresher implements ILifecycle {
 
   public async start(): Promise<void> {
     this.running = true;
-    this.timer = setInterval(() => void this.run(), PASS_INTERVAL_MS);
+    this.background.reset();
+    this.timer = setInterval(() => this.background.run(() => this.run()), PASS_INTERVAL_MS);
     this.timer.unref?.();
-    this.firstPass = setTimeout(() => void this.run(), FIRST_PASS_DELAY_MS);
+    this.firstPass = setTimeout(() => this.background.run(() => this.run()), FIRST_PASS_DELAY_MS);
     this.firstPass.unref?.();
   }
 
+  /** Resolves once the pass has stopped at its next batch. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
@@ -89,6 +94,7 @@ export class TokenMetadataRefresher implements ILifecycle {
       clearTimeout(this.firstPass);
       this.firstPass = undefined;
     }
+    await this.background.settle();
   }
 
   /** One re-resolution pass. Public so it can be driven directly under test. */
@@ -118,6 +124,7 @@ export class TokenMetadataRefresher implements ILifecycle {
           this.logger,
           5_000,
           "Token metadata re-resolve",
+          (ms) => this.background.sleep(ms),
         );
         if (!ok) break;
 

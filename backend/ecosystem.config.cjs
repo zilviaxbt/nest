@@ -17,7 +17,16 @@
  * MONITOR_INGEST_TOKEN: required when MONITOR_HOST is not loopback (web app
  * on a different host). Mirror the same value as NEST_OPS_INGEST_TOKEN in
  * the Next.js env.
+ *
+ * kill_timeout: how long pm2 waits after SIGINT before it sends SIGKILL. On
+ * SIGINT a role stops its jobs, waits up to 12 s for the work they already
+ * started, then closes its pools (backend/src/lifecycle/shutdown.ts), so it
+ * needs more than pm2's 1.6 s default. pm2 reads this when an app is started
+ * from this file (`pm2 start ecosystem.config.cjs --only <app>`); a plain
+ * `pm2 restart <app>` keeps the value the app was started with.
  */
+const KILL_TIMEOUT_MS = 20_000;
+
 module.exports = {
   apps: [
     {
@@ -32,6 +41,7 @@ module.exports = {
         MONITOR_HOST: "0.0.0.0",
       },
       max_memory_restart: "4000M",
+      kill_timeout: KILL_TIMEOUT_MS,
       time: true,
     },
     {
@@ -46,6 +56,7 @@ module.exports = {
       },
       // Explorer holds the heaviest RPC + DB write load during history backfill.
       max_memory_restart: "2500M",
+      kill_timeout: KILL_TIMEOUT_MS,
       time: true,
     },
     {
@@ -59,6 +70,7 @@ module.exports = {
         NEST_ROLE: "api",
       },
       max_memory_restart: "1000M",
+      kill_timeout: KILL_TIMEOUT_MS,
       time: true,
     },
   ],

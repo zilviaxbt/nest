@@ -6,6 +6,7 @@ import type {
   IMetaRepository,
   IPairRepository,
 } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import { checkDexLiveTail, dexHeadLeadBlocks } from "../indexer/dexLivePriority";
 import type { Pair } from "../types";
 
@@ -46,6 +47,9 @@ export class V3StateRefresher implements ILifecycle {
   private timer: NodeJS.Timeout | undefined;
   /** Passes that got past the lag checks, for the deep-pass cadence. */
   private passes = 0;
+  private kick: NodeJS.Timeout | undefined;
+  /** The refresh in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly pairs: IPairRepository,
@@ -64,17 +68,24 @@ export class V3StateRefresher implements ILifecycle {
   public async start(): Promise<void> {
     this.running = true;
     this.logger.info("started", { intervalMs: this.intervalMs, maxPools: this.maxPools });
-    this.timer = setInterval(() => void this.refresh(), this.intervalMs);
+    this.background.reset();
+    this.timer = setInterval(() => this.background.run(() => this.refresh()), this.intervalMs);
     // Defer first pass so boot stays responsive for the REST API.
-    setTimeout(() => void this.refresh(), 10_000);
+    this.kick = setTimeout(() => this.background.run(() => this.refresh()), 10_000);
   }
 
+  /** Resolves once the refresh in flight has stopped at its next pool. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
   }
 
   private async refresh(): Promise<void> {

@@ -368,7 +368,10 @@ export class TokenListingRefresher implements ILifecycle {
       } catch (err) {
         outcome = "error";
         error = err instanceof Error ? err.message : String(err);
-        this.logger.error("Token listing refresh failed", { error });
+        // stop() waits for this refresh; one that outlives the shutdown budget
+        // meets the closed pool, which is a quiet stop, not a failed rebuild.
+        if (this.stopped) this.logger.info("Token listing refresh failed", { error, stopping: true });
+        else this.logger.error("Token listing refresh failed", { error });
       }
       const now = Date.now();
       const rec = nextListingsRecord(this.state, outcome, rows, now);

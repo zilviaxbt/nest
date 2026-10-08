@@ -6,6 +6,7 @@ import type {
 } from "../database/repositories/PgAlertsRepositories";
 import { isDexLiveTailBehind } from "../indexer/dexLivePriority";
 import type { IChainClient, ILifecycle, ILogger, IMetaRepository } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import { REDACTED, redactUrlSecret } from "../notify/common";
 import {
   DISCORD_FLAG_SUPPRESS_EMBEDS,
@@ -216,6 +217,8 @@ export class AlertOutboxWorker implements ILifecycle {
   private running = false;
   private ticking = false;
   private timer: NodeJS.Timeout | undefined;
+  /** The drain in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private yielding = false;
   private lastGateErrorLogAt = 0;
 
@@ -244,6 +247,7 @@ export class AlertOutboxWorker implements ILifecycle {
 
   public async start(): Promise<void> {
     this.running = true;
+    this.background.reset();
     this.logger.info("started", {
       channels: [...this.served],
       dryRun: this.deps.config.externalDryRun,
@@ -252,12 +256,14 @@ export class AlertOutboxWorker implements ILifecycle {
     this.schedule();
   }
 
+  /** Resolves once the drain in flight has settled the rows it claimed (sent, deferred or dropped). */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    await this.background.settle();
   }
 
   public stats(): AlertOutboxStats {
@@ -267,7 +273,7 @@ export class AlertOutboxWorker implements ILifecycle {
   private schedule(): void {
     if (!this.running) return;
     this.timer = setTimeout(() => {
-      void this.tick().finally(() => this.schedule());
+      this.background.run(() => this.tick().finally(() => this.schedule()));
     }, OUTBOX_TICK_MS);
     this.timer.unref?.();
   }
@@ -284,7 +290,9 @@ export class AlertOutboxWorker implements ILifecycle {
       if (rows.length) await this.drain(rows, now);
     } catch (err) {
       // Claimed rows not yet settled stay leased and come due again.
-      this.logger.warn("Outbox tick failed", { error: err instanceof Error ? err.message : String(err) });
+      this.background.logFailure(this.logger, "warn", "Outbox tick failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       this.ticking = false;
     }

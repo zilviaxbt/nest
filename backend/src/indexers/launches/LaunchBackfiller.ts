@@ -7,6 +7,7 @@ import type {
   ILogger,
   IMetaRepository,
 } from "../../interfaces";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import type { LaunchConfig, Log } from "../../types";
 import type { LaunchIndexer } from "./LaunchIndexer";
 
@@ -39,6 +40,8 @@ export class LaunchBackfiller implements ILifecycle {
   private readonly factories: string[];
   private readonly topic0: string | undefined;
   private running = false;
+  /** The scan, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly client: IChainClient,
@@ -72,7 +75,8 @@ export class LaunchBackfiller implements ILifecycle {
       return;
     }
     this.running = true;
-    void this.run();
+    this.background.reset();
+    void this.background.track(this.run());
   }
 
   /** Stable identity of the current factory set, so config changes trigger a re-scan. */
@@ -80,8 +84,10 @@ export class LaunchBackfiller implements ILifecycle {
     return [...this.factories].sort().join(",");
   }
 
+  /** Resolves once the scan has stopped at its next chunk or launch (it is not marked done). */
   public async stop(): Promise<void> {
     this.running = false;
+    await this.background.settle();
   }
 
   private async run(): Promise<void> {
@@ -141,7 +147,7 @@ export class LaunchBackfiller implements ILifecycle {
       this.tracker?.complete("launches", `${selected.length} launches indexed`);
     } catch (err) {
       this.tracker?.fail("launches", err instanceof Error ? err.message : String(err));
-      this.logger.error("Launch backfill failed (will retry on next restart)", {
+      this.background.logFailure(this.logger, "error", "Launch backfill failed (will retry on next restart)", {
         error: err instanceof Error ? err.message : String(err),
       });
     }

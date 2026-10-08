@@ -7,6 +7,7 @@ import type {
   IMetaRepository,
 } from "../../interfaces";
 import { POOLS_TRADE_TOKEN_LAUNCHED_TOPIC } from "../../indexer/abis/poolsTradeLaunchpad";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import { SkippedBlocks, getLogsSplit, sleep } from "./initializeScan";
 import type { PoolsTradeLaunchIndexer } from "./PoolsTradeLaunchIndexer";
 
@@ -38,6 +39,8 @@ export class PoolsTradeLaunchBackfiller implements ILifecycle {
   private readonly chunkPauseMs: number;
   private readonly eventPauseMs: number;
   private running = false;
+  /** The walk, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly client: IChainClient,
@@ -61,11 +64,14 @@ export class PoolsTradeLaunchBackfiller implements ILifecycle {
       return;
     }
     this.running = true;
-    void this.run();
+    this.background.reset();
+    void this.background.track(this.run());
   }
 
+  /** Resolves once the walk has stopped at its next log and saved its cursor. */
   public async stop(): Promise<void> {
     this.running = false;
+    await this.background.settle();
   }
 
   private backfillKey(): string {
@@ -148,7 +154,7 @@ export class PoolsTradeLaunchBackfiller implements ILifecycle {
         "poolstrade-launches",
         err instanceof Error ? err.message : String(err),
       );
-      this.logger.error("pools.trade launch walk failed (resumes from checkpoint)", {
+      this.background.logFailure(this.logger, "error", "pools.trade launch walk failed (resumes from checkpoint)", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
