@@ -791,6 +791,8 @@ describe("SwapIndexer historical valuation (V4SwapReconciler refills)", () => {
     reserve0: "1",
     reserve1: "1",
     sqrtPriceX96: (Q96 * 1000n).toString(),
+    lastBlock: 9_000,
+    lastTs: 1_800_000_000,
   };
 
   function v4Swap(liquidity: bigint): DecodedEvent {
@@ -844,12 +846,15 @@ describe("SwapIndexer historical valuation (V4SwapReconciler refills)", () => {
     await indexer.handleEvent(v4Swap(10n ** 21n), { ethUsd: 1234 });
     expect(valued).toHaveLength(1);
     expect(valued[0].at).toEqual({ ethUsd: 1234 });
-    // L = 1e21 at sqrtP = 1.0: both virtual reserves equal L.
+    // L = 1e21 at sqrtP = 1.0: both virtual reserves equal L. The state is the
+    // trade's own, so it carries the trade's block and time, not the row's.
     expect(valued[0].pair).toMatchObject({
       address: today.address,
       reserve0: (10n ** 21n).toString(),
       reserve1: (10n ** 21n).toString(),
       sqrtPriceX96: Q96.toString(),
+      lastBlock: 100,
+      lastTs: 1_700_000_000,
     });
   });
 
@@ -865,6 +870,8 @@ describe("SwapIndexer historical valuation (V4SwapReconciler refills)", () => {
       reserve0: (10n ** 21n).toString(),
       reserve1: (10n ** 21n).toString(),
       sqrtPriceX96: Q96.toString(),
+      lastBlock: 100,
+      lastTs: 1_700_000_000,
     });
   });
 

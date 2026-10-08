@@ -371,6 +371,71 @@ describe("SwapIndexer flush over a v4 pool quoted in USDG: the 50x check uses th
       { block: 101, price_usd: 250 },
     ]);
   });
+
+  it("checks a gap replay's swap against the state it reports, though the stored row is today's", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    // Stored a minute ago, after X rose 100x to 250 USDG.
+    const today: Pair = {
+      ...pool(XU4, X, USDG, 1_000n * E18, 250_000n * E6),
+      factory: "0x0000000000000000000000000000000000000000",
+      version: "v4",
+      sqrtPriceX96: (SQRT_2_5 * 10n).toString(),
+      poolId: POOL_ID,
+      lastBlock: 1_000_000,
+      lastTs: now - 60,
+    };
+    const { indexer, q } = await setup([{ ...POOLS[0], lastTs: now - 60 }, today], [MANAGER]);
+    // Ten days ago, on the pool's 2.5 then: 100 X for 250 USDG.
+    await indexer.handleEvent({ ...v4Swap(100, 100n * E18, -250n * E6, SQRT_2_5), ts: now - 10 * 86_400 });
+    await indexer.flush();
+    expect(q("SELECT price_usd, amount_usd FROM swaps")).toEqual([{ price_usd: 2.5, amount_usd: 250 }]);
+    expect(q(`SELECT close FROM candles WHERE pair = '${XU4}' AND interval_sec = 60`)).toEqual([{ close: 2.5 }]);
+  });
+});
+
+describe("SwapIndexer flush of a gap replay over a v2 pool quoted in USDG", () => {
+  const now = Math.floor(Date.now() / 1000);
+  /** Ten days ago, when X traded at 2.5 USDG. A gap replay drains that range today. */
+  const tradeTs = now - 10 * 86_400;
+  /** X/USDG as stored at `lastTs`. */
+  const xuStored = (x: bigint, usdg: bigint, lastBlock: number, lastTs: number): Pair => ({
+    ...pool(XU, X, USDG, x * E18, usdg * E6),
+    lastBlock,
+    lastTs,
+  });
+  const at = (e: DecodedEvent): DecodedEvent => ({ ...e, ts: tradeTs + (e.block - 100) });
+  const REPLAYED = [
+    // A buys 100 X for 250 USDG, on the pool's 2.5.
+    at(v2Swap(XU, 100, TRADER_A, { amount0In: 0n, amount1In: 250n * E6, amount0Out: 100n * E18, amount1Out: 0n })),
+    // A dust print: 1 raw USDG for 4e-9 X is 250 USDG per X, 100x the pool's price then.
+    at(v2Swap(XU, 101, TRADER_B, { amount0In: 0n, amount1In: 1n, amount0Out: 4_000_000_000n, amount1Out: 0n })),
+  ];
+
+  /** The range replayed over a store whose X/USDG row is `xu`, the reference trading a minute ago. */
+  async function replay(xu: Pair) {
+    const s = await setup([{ ...POOLS[0], lastBlock: 1_000_000, lastTs: now - 60 }, xu]);
+    for (const e of REPLAYED) await s.indexer.handleEvent(e);
+    await s.indexer.flush();
+    return s;
+  }
+
+  it("prices a replayed trade only against the pool as the trade met it, whatever the pool did since", async () => {
+    // Today's row, after X rose 100x, and after it did not move at all. Judged
+    // against it, the first kept the dust print and the second the honest one.
+    for (const today of [xuStored(1_000n, 250_000n, 1_000_000, now - 60), xuStored(10_000n, 25_000n, 1_000_000, now - 60)]) {
+      const { q, pnl } = await replay(today);
+      expect(q("SELECT price_usd, amount_usd FROM swaps ORDER BY block")).toEqual([
+        { price_usd: null, amount_usd: 250 },
+        { price_usd: null, amount_usd: 0.000001 },
+      ]);
+      expect(q("SELECT COUNT(*) AS n FROM candles")).toEqual([{ n: 0 }]);
+      expect(new Map(pnl()).get(`${TRADER_A}|${X}`)).toMatchObject({ trade_count: 1, priced_trade_count: 0 });
+    }
+    // A row stored at the trade (the replay itself carried the pool there)
+    // still checks it: the honest price is kept and the dust print dropped.
+    const { q } = await replay(xuStored(10_000n, 25_000n, 99, tradeTs - 5));
+    expect(q("SELECT price_usd FROM swaps ORDER BY block")).toEqual([{ price_usd: 2.5 }, { price_usd: null }]);
+  });
 });
 
 describe("SwapIndexer flush in the windows after a skip-ahead past a day", () => {

@@ -156,6 +156,8 @@ const MAX_REFERENCE_AGE_SEC = 86_400;
  * pool after its latest stored trade; a state that far in a trade's future
  * (a gap replay of an old range) is not the rate that trade executed at, so
  * the trade is left unpriced in USD. HistoricalNativeUsd allows the same 900 s.
+ * The same bound decides whether a stable-quoted swap's pool row is still the
+ * pool the trade met (valueStableQuoted).
  */
 const MAX_REFERENCE_LEAD_SEC = 900;
 
@@ -730,6 +732,14 @@ export class PriceService {
   /**
    * Spot price of `token` in native using ONLY this pool (no graph walk).
    * Used by the screener so `/listed-tokens` stays a few DB reads, not O(tokens×pairs).
+   *
+   * A stablecoin known by address facing a token other than WETH is worth
+   * 1 / native-USD, as in the walk. Read as this pool's ratio times the other
+   * token's walked price, it took that token's deepest route, which can be
+   * junk: in review, a pool of 25,000 USDG against 10,000 X had $2.5B of
+   * liquidity once X had a fake-deep route, and a pool where USDG is token0,
+   * whose base is USDG, priced it at $100,000. Facing WETH it keeps this
+   * pool's own ratio, which no walk enters.
    */
   public async spotPriceNativeFromPair(pair: Pair, token: string): Promise<number | null> {
     const t = token.toLowerCase();
@@ -749,6 +759,14 @@ export class PriceService {
     if (other === this.wnative) {
       if (otherReserve < this.minLiquidityNative) return null;
       return tokenInOther;
+    }
+
+    if (this.referenceStables.has(t)) {
+      // The floor reads the stable's own reserve at that price, which is what
+      // the other side's floor reads too, so both sides pass it or neither does.
+      const stableNative = await this.stablePriceNative();
+      if (stableNative === null || tokenReserve * stableNative < this.minLiquidityNative) return null;
+      return stableNative;
     }
 
     const otherNative = await this.tokenPriceNative(other);
@@ -806,7 +824,9 @@ export class PriceService {
    * previous batch flush — fine here: FACTOR=50 is a 50x band, and no real pool
    * moves anywhere near that in 5 seconds. The check targets 100x+ artifacts.
    * A v4 swap brings the pool as that swap left it instead (SwapIndexer), since
-   * the cached v4 row never expires.
+   * the cached v4 row never expires. A gap replay is handed today's row; the
+   * stable-quoted branch then stores no price rather than check one against
+   * it (valueStableQuoted).
    */
   private async priceNearReserveRatio(pair: Pair, quoteToken: string, price: number): Promise<boolean> {
     const FACTOR = 50;
@@ -827,12 +847,14 @@ export class PriceService {
    * Without `at` it is valued at the pool the caller passes (as stored, or
    * for a v4 swap as that swap left it), at the rate whose reference is fresh
    * at `tradeTs`, the trade's block time (see getNativeUsd; omitted, the wall
-   * clock). With `at` (a refill of an old
-   * swap) nothing current may leak in: the rate is `at.ethUsd`, the dust check
-   * runs against the trade-time reserves the caller put on `pair`, and a
-   * non-native pair gets no routed native/USD amount, because routing it
-   * would walk today's pool graph. A stablecoin leg needs no routing, so a
-   * stable-quoted pair is valued from it on both paths (valueStableQuoted).
+   * clock). A stable-quoted price is checked only against a pool state from
+   * no more than 900 s after `tradeTs` (valueStableQuoted). With `at` (a
+   * refill of an old swap) nothing current may leak in: the rate is
+   * `at.ethUsd`, the dust check runs against the trade-time reserves the
+   * caller put on `pair`, and a non-native pair gets no routed native/USD
+   * amount, because routing it would walk today's pool graph. A stablecoin
+   * leg needs no routing, so a stable-quoted pair is valued from it on both
+   * paths (valueStableQuoted).
    */
   public async valueSwap(
     pair: Pair,
@@ -875,7 +897,7 @@ export class PriceService {
 
     // Non-native pair quoted in a stablecoin known by address: valued from its leg.
     if (this.referenceStables.has(pair.token1) || this.referenceStables.has(pair.token0)) {
-      return this.valueStableQuoted(pair, amount0In, amount1In, amount0Out, amount1Out, ethUsd);
+      return this.valueStableQuoted(pair, amount0In, amount1In, amount0Out, amount1Out, ethUsd, tradeTs);
     }
 
     // Any other non-native pair: value via the other side's native price when available.
@@ -937,6 +959,14 @@ export class PriceService {
    *    sides, token1 quotes. A zero leg on either side prices nothing. The
    *    price must pass the 50x reserve-ratio band the WETH branch applies,
    *    and nothing more: no depth or fee floor, as for a WETH pool.
+   *  - The band is judged only against the pool as the trade met it. A pool
+   *    row stored more than MAX_REFERENCE_LEAD_SEC after `tradeTs` is not
+   *    that pool (a gap replay is handed today's row), so the swap gets no
+   *    priceUsd, as a refill without trade-time reserves gets none. Judged
+   *    against today's row, a replayed print was kept or dropped by how far
+   *    the token had moved since: an honest one dropped after a move of more
+   *    than 50x, a dust print far off its own pool kept when today's matched.
+   *    A v4 swap brings its own post-swap state, stamped with its time.
    *  - price is the token1-per-token0 ratio, of these same net legs.
    * A stable whose token row is not indexed yet has no decimals to read its
    * leg with (the 18 fallback would misstate 6-decimal USDG by 10^12), so the
@@ -949,6 +979,7 @@ export class PriceService {
     amount0Out: string,
     amount1Out: string,
     ethUsd: number | null,
+    tradeTs?: number,
   ): Promise<SwapValuation> {
     const t0Adj = rawToNumber(net(amount0In, amount0Out), await this.decimals(pair.token0));
     const t1Adj = rawToNumber(net(amount1In, amount1Out), await this.decimals(pair.token1));
@@ -960,6 +991,8 @@ export class PriceService {
     const stableAdj = quoteIsToken1 ? t1Adj : t0Adj;
     const baseAdj = quoteIsToken1 ? t0Adj : t1Adj;
     let priceUsd = quoteIsToken1 && baseAdj > 0 && stableAdj > 0 ? stableAdj / baseAdj : null;
+    const rowTooNew = isTradeTime(tradeTs) && pair.lastTs - tradeTs > MAX_REFERENCE_LEAD_SEC;
+    if (priceUsd !== null && rowTooNew) priceUsd = null;
     if (priceUsd !== null && !(await this.priceNearReserveRatio(pair, stable, priceUsd))) priceUsd = null;
     return {
       price,

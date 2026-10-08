@@ -221,6 +221,11 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
           reserve0: reserves.reserve0.toString(),
           reserve1: reserves.reserve1.toString(),
           sqrtPriceX96,
+          // The state is this trade's own, however new the stored row is: a
+          // gap replay's v4 swap is checked against it, not left unpriced as a
+          // stable-quoted v2/v3 replay is (PriceService.valueStableQuoted).
+          lastBlock: event.block,
+          lastTs: event.ts,
         };
       }
       if (reserves) {
@@ -267,7 +272,8 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     );
     // A refill with no trade-time reserves to dust-check the execution price
     // against (only today's): an unchecked price could set a candle's
-    // high/low forever. A live swap without them is checked against the row.
+    // high/low forever. A live swap without them is checked against the row,
+    // which a stable-quoted swap accepts only from within 900 s after it.
     if (at && !tradeTimePair) valuation = { ...valuation, price: null, priceUsd: null };
 
     const baseIsToken0 = this.baseIsToken0(pair.token0, pair.token1);
