@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Pair, Token } from "../types";
 import { KNOWN_NATIVE_USD_V4_POOLS, KNOWN_STABLECOIN_ADDRESSES, PriceService } from "./PriceService";
@@ -764,5 +764,648 @@ describe("PriceService.nativeUsdReferencePool", () => {
       { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
     );
     expect(await fresh.nativeUsdReferencePool()).toBeNull();
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * The native/USD reference judged at the trade's block time (b1), and pools
+ * quoted in a stablecoin known by address (a1, a1'). Design:
+ * batch5/pricing-design.md sections 4, 5 and 7.
+ * ------------------------------------------------------------------------- */
+
+const KNOWN_USDG = KNOWN_STABLECOIN_ADDRESSES[0]; // 0x5fc5…: sorts below this file's WETH, above XTOK
+const XTOK = "0x1234000000000000000000000000000000000000"; // X/USDG: USDG is token1
+const YTOK = "0x7abc000000000000000000000000000000000000"; // USDG/Y: USDG is token0
+const S18 = "0x9999000000000000000000000000000000000000"; // an operator-configured 18-decimal stable
+const FAKE_USDG = "0x8888000000000000000000000000000000000000"; // only calls itself USDG
+const JUNK = "0x2222000000000000000000000000000000000000";
+const E18 = 10n ** 18n;
+const E6 = 10n ** 6n;
+
+const STABLE_SUITE_TOKENS: Token[] = [
+  token(WETH, "WETH", 18),
+  token(TOK, "TOK", 6),
+  token(KNOWN_USDG, "USDG", 6),
+  token(XTOK, "XXX", 18),
+  token(YTOK, "YYY", 18),
+  token(S18, "XUSD", 18),
+  token(FAKE_USDG, "USDG", 6),
+  token(JUNK, "JUNK", 18),
+];
+const suiteToken = async (address: string) => STABLE_SUITE_TOKENS.find((t) => t.address === address);
+
+/** A v2 pool of the fixture factory (trusted wherever a reference is wanted). */
+function poolOf(
+  address: string,
+  token0: string,
+  token1: string,
+  reserve0: bigint,
+  reserve1: bigint,
+  over: Partial<Pair> = {},
+): Pair {
+  return {
+    address,
+    token0,
+    token1,
+    factory: FACTORY,
+    createdBlock: 1,
+    reserve0: reserve0.toString(),
+    reserve1: reserve1.toString(),
+    version: "v2",
+    sqrtPriceX96: null,
+    feeTier: 3000,
+    lastBlock: 1,
+    lastTs: Math.floor(Date.now() / 1000) - 60,
+    ...over,
+  };
+}
+
+/** The native/USD reference: 25,000 USDG against 10 WETH, 2,500 USD per WETH. */
+const refPool = (over: Partial<Pair> = {}) =>
+  poolOf("0xref0000000000000000000000000000000000000", KNOWN_USDG, WETH, 25_000n * E6, 10n * E18, over);
+
+describe("PriceService native/USD judged at the trade's block time (b1)", () => {
+  const WALL_MS = Date.UTC(2026, 9, 7, 12, 0, 0);
+  const NOW = WALL_MS / 1000;
+  const DAY = 86_400;
+  /** 0.5 WETH in, 1 TOK out against wethPair()'s 1 WETH : 2 TOK: on the reserve ratio. */
+  const WETH_SWAP = [(5n * 10n ** 17n).toString(), "0", "0", "1000000"] as const;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /**
+   * A service whose reference last traded at `lastTs`, with the wall clock
+   * pinned at WALL_MS. Counts candidate queries (`discover`) and re-reads of
+   * the found pools by address (`reread`): one of the two per reading.
+   */
+  function clockHarness(lastTs: number) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WALL_MS);
+    let ref = refPool({ lastTs });
+    let failNext = false;
+    const calls = { discover: 0, reread: 0 };
+    const service = new PriceService(
+      {
+        listStableCounterparties: async () => {
+          calls.discover += 1;
+          if (failNext) {
+            failNext = false;
+            throw new Error("pairs store unavailable");
+          }
+          return [ref];
+        },
+        getMany: async (addresses: string[]) => {
+          calls.reread += 1;
+          const out = new Map<string, Pair>();
+          if (addresses.includes(ref.address)) out.set(ref.address, ref);
+          return out;
+        },
+        listByToken: async () => {
+          throw new Error("native/USD and a stable-quoted swap never walk the pool graph");
+        },
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    return {
+      service,
+      calls,
+      readings: () => calls.discover + calls.reread,
+      /** The reference trades again: `usdgPerTenWeth` USDG against 10 WETH, at `at`. */
+      trade: (usdgPerTenWeth: bigint, at: number) => {
+        ref = refPool({ lastTs: at, reserve0: (usdgPerTenWeth * E6).toString() });
+      },
+      failNextDiscovery: () => {
+        failNext = true;
+      },
+    };
+  }
+
+  it("values a catch-up three days behind at the reference its own flushes keep current", async () => {
+    const trade = NOW - 3 * DAY;
+    const h = clockHarness(trade - 10); // the reference's last stored trade, 10 s earlier
+    expect(await h.service.getNativeUsd(trade)).toBe(2500);
+    // The wall clock (the API's) finds that reference three days old: no rate.
+    expect(await h.service.getNativeUsd()).toBeNull();
+  });
+
+  it("leaves a replayed trade unpriced when the reference's state lies two days in its future", async () => {
+    const h = clockHarness(NOW - 60);
+    expect(await h.service.getNativeUsd(NOW - 60 - 2 * DAY)).toBeNull();
+    expect(await h.service.getNativeUsd()).toBe(2500); // the live path is untouched
+  });
+
+  it("draws the bounds at one day behind the trade and 900 s ahead of it", async () => {
+    const L = NOW - 3 * DAY;
+    // A service per probe: probes a second apart would share one reading.
+    expect(await clockHarness(L).service.getNativeUsd(L + DAY)).toBe(2500);
+    expect(await clockHarness(L).service.getNativeUsd(L + DAY + 1)).toBeNull();
+    expect(await clockHarness(L).service.getNativeUsd(L - 900)).toBe(2500);
+    expect(await clockHarness(L).service.getNativeUsd(L - 901)).toBeNull();
+  });
+
+  it("keeps the live path as it was: the wall clock, one reading per 15 s", async () => {
+    const h = clockHarness(NOW - 60);
+    expect(await h.service.getNativeUsd()).toBe(2500);
+    expect(await h.service.getNativeUsd(NOW - 5)).toBe(2500); // the live tail, seconds behind
+    expect(await h.service.nativeUsdReferencePool()).toBe("0xref0000000000000000000000000000000000000");
+    expect(h.readings()).toBe(1);
+    vi.setSystemTime(WALL_MS + 14_999);
+    await h.service.getNativeUsd();
+    expect(h.readings()).toBe(1);
+    vi.setSystemTime(WALL_MS + 15_000);
+    await h.service.getNativeUsd();
+    expect(h.calls).toEqual({ discover: 2, reread: 0 }); // the candidate query keeps its cadence
+  });
+
+  it("keys a reading by chain time too, and a new one reads the reference as stored now", async () => {
+    const t = NOW - 3 * DAY;
+    const h = clockHarness(t - 10);
+    expect(await h.service.getNativeUsd(t)).toBe(2500);
+    expect(await h.service.getNativeUsd(t + 60)).toBe(2500); // within 60 s: the same reading
+    expect(h.readings()).toBe(1);
+    // The catch-up flushes on, and the reference's stored state moves with it.
+    h.trade(26_000n, t + 50);
+    expect(await h.service.getNativeUsd(t + 61)).toBe(2600);
+    expect(await h.service.getNativeUsd(t + 30)).toBe(2600); // the newest valid reading serves
+    expect(h.calls).toEqual({ discover: 1, reread: 1 });
+  });
+
+  it("keeps the live tail's and a gap replay's readings apart instead of recomputing at every switch", async () => {
+    const h = clockHarness(NOW - 60);
+    for (let i = 0; i < 20; i++) {
+      expect(await h.service.getNativeUsd(NOW - 30 + i)).toBe(2500); // live
+      expect(await h.service.getNativeUsd(NOW - 5 * DAY + i)).toBeNull(); // replayed
+    }
+    expect(h.readings()).toBe(2);
+  });
+
+  it("keeps a null reading whose reference lies ahead, so a replayed range pays one reading rather than one per swap", async () => {
+    const h = clockHarness(NOW - 60);
+    for (let i = 0; i < 60; i++) expect(await h.service.getNativeUsd(NOW - 2 * DAY + i)).toBeNull();
+    expect(h.readings()).toBe(1);
+  });
+
+  it("prices the window after a skip-ahead past a day as soon as the reference's first new trade is stored", async () => {
+    // The reference last traded six days ago, before the range the live tail skipped.
+    const h = clockHarness(NOW - 6 * DAY);
+    // Window 1 of the warmup, 40 s behind the wall clock: no rate, rightly, at either clock.
+    expect(await h.service.getNativeUsd(NOW - 40)).toBeNull();
+    expect(await h.service.getNativeUsd()).toBeNull();
+    // Window 1's flush stores the reference's first trade after the gap.
+    h.trade(25_000n, NOW - 39);
+    // The same block time again (the next window can start inside the same second).
+    expect(await h.service.getNativeUsd(NOW - 40)).toBe(2500);
+    // Window 2, ten chain seconds and one wall second later, and the wall clock with it.
+    vi.setSystemTime(WALL_MS + 1_000);
+    expect(await h.service.getNativeUsd(NOW - 30)).toBe(2500);
+    expect(await h.service.getNativeUsd()).toBe(2500);
+    expect(await h.service.nativeUsdReferencePool()).toBe("0xref0000000000000000000000000000000000000");
+  });
+
+  it("keeps a wall-clock null whose reference is a day old for its own second, and reads again the next", async () => {
+    // A catch-up three days behind: the wall clock finds no reference for its whole length.
+    const h = clockHarness(NOW - 3 * DAY - 10);
+    for (let i = 0; i < 50; i++) expect(await h.service.getNativeUsd()).toBeNull();
+    expect(h.readings()).toBe(1);
+    // The catch-up reaches the tip: the reference's latest stored trade is current again.
+    h.trade(25_000n, NOW - 5);
+    expect(await h.service.getNativeUsd()).toBeNull(); // still the same second
+    vi.setSystemTime(WALL_MS + 1_000);
+    expect(await h.service.getNativeUsd()).toBe(2500);
+    expect(await h.service.nativeUsdReferencePool()).toBe("0xref0000000000000000000000000000000000000");
+  });
+
+  it("never serves a trade-time caller a null whose reference only aged out", async () => {
+    const h = clockHarness(NOW - 3 * DAY - 10);
+    expect(await h.service.getNativeUsd()).toBeNull();
+    h.trade(25_000n, NOW - 20);
+    // The live tail, 15 s behind the wall clock, inside that null's clock slack.
+    expect(await h.service.getNativeUsd(NOW - 15)).toBe(2500);
+  });
+
+  it("names the reference fresh at the newest trade time asked for when the wall clock finds none", async () => {
+    const trade = NOW - 3 * DAY;
+    const h = clockHarness(trade - 10); // a catch-up three days behind
+    expect(await h.service.nativeUsdReferencePool()).toBeNull();
+    expect(await h.service.nativeUsdReferencePool(trade)).toBe("0xref0000000000000000000000000000000000000");
+    // Nothing fresh at that time either: still none.
+    expect(await clockHarness(trade - 2 * DAY).service.nativeUsdReferencePool(trade)).toBeNull();
+  });
+
+  it("keeps the wall clock's reference for a refill of an old trade, whose own time lies more than 900 s behind it", async () => {
+    const h = clockHarness(NOW - 60);
+    expect(await h.service.nativeUsdReferencePool(NOW - 5 * DAY)).toBe("0xref0000000000000000000000000000000000000");
+  });
+
+  it("does not keep a failed reading: the next caller retries", async () => {
+    const h = clockHarness(NOW - 60);
+    h.failNextDiscovery();
+    await expect(h.service.getNativeUsd()).rejects.toThrow("pairs store unavailable");
+    expect(await h.service.getNativeUsd()).toBe(2500);
+  });
+
+  it("judges a missing or non-positive trade time at the wall clock", async () => {
+    const h = clockHarness(NOW - 3 * DAY); // stale against the wall clock
+    expect(await h.service.getNativeUsd(0)).toBeNull();
+    expect(await h.service.getNativeUsd(Number.NaN)).toBeNull();
+    expect(await h.service.getNativeUsd(NOW - 3 * DAY + 5)).toBe(2500);
+  });
+
+  it("values a swap at its block time: a catch-up keeps its USD, a replay of an old range gets none", async () => {
+    const trade = NOW - 3 * DAY;
+    const h = clockHarness(trade - 10);
+    expect(await h.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, trade)).toEqual({
+      price: 0.5,
+      priceUsd: 1250,
+      amountNative: 0.5,
+      amountUsd: 1250,
+    });
+    // Without the block time the same swap is judged at the wall clock: the
+    // 09-15..09-19 hole, every USD figure NULL.
+    expect(await h.service.valueSwap(wethPair(), ...WETH_SWAP)).toEqual({
+      price: 0.5,
+      priceUsd: null,
+      amountNative: 0.5,
+      amountUsd: null,
+    });
+
+    const live = clockHarness(NOW - 60);
+    expect(await live.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, NOW - 2 * DAY)).toEqual({
+      price: 0.5,
+      priceUsd: null,
+      amountNative: 0.5,
+      amountUsd: null,
+    });
+  });
+});
+
+/** 10,000 X against 25,000 USDG: 2.5 USDG per X. */
+const xUsdg = () => poolOf("0xpxu0000000000000000000000000000000000000", XTOK, KNOWN_USDG, 10_000n * E18, 25_000n * E6);
+/** 25,000 USDG against 5,000 Y: 0.2 Y per USDG. */
+const usdgY = () => poolOf("0xpuy0000000000000000000000000000000000000", KNOWN_USDG, YTOK, 25_000n * E6, 5_000n * E18);
+/** X/USDG: 250 USDG in, 100 X out, on the pool's 2.5. */
+const BUY_X = ["0", (250n * E6).toString(), (100n * E18).toString(), "0"] as const;
+
+/**
+ * A PriceService over `graph` (what listByToken walks) and `reference` (what the
+ * stable-anchored query finds; null = no native/USD rate). Counts walks per token.
+ */
+function stableHarness(
+  opts: { graph?: Pair[]; reference?: Pair[] | null; stablecoins?: string[]; minLiquidityNative?: number } = {},
+) {
+  const graph = opts.graph ?? [];
+  const reference = opts.reference === undefined ? [refPool()] : (opts.reference ?? []);
+  const walked = new Map<string, number>();
+  const service = new PriceService(
+    {
+      listByToken: async (address: string) => {
+        walked.set(address, (walked.get(address) ?? 0) + 1);
+        return graph.filter((p) => p.token0 === address || p.token1 === address);
+      },
+      listStableCounterparties: async () => reference,
+      getMany: async (addresses: string[]) =>
+        new Map(reference.filter((p) => addresses.includes(p.address)).map((p) => [p.address, p])),
+    } as never,
+    { get: suiteToken } as never,
+    {
+      wrappedNative: WETH,
+      stablecoins: opts.stablecoins ?? [],
+      trustedFactories: [FACTORY],
+      minLiquidityNative: opts.minLiquidityNative ?? 0,
+    } as never,
+  );
+  return { service, walked };
+}
+
+/** USDG's junk: a pool claiming one USDG costs 1e8 JUNK, with JUNK at 0.001 WETH. */
+const junkGraph = () => [
+  poolOf("0xpjw0000000000000000000000000000000000000", JUNK, WETH, 1_000_000n * E18, 1_000n * E18),
+  poolOf("0xpju0000000000000000000000000000000000000", JUNK, KNOWN_USDG, 10n ** 12n * E18, 10_000n * E6),
+  refPool(),
+];
+
+describe("PriceService.valueSwap on a pool quoted in a stablecoin known by address (a1)", () => {
+  it("values X/USDG from the USDG leg: USD is the leg, priceUsd is USDG per X, native is the leg over the rate", async () => {
+    const { service, walked } = stableHarness({ graph: [xUsdg()] });
+    expect(await service.valueSwap(xUsdg(), ...BUY_X)).toEqual({
+      price: 2.5,
+      priceUsd: 2.5,
+      amountNative: 0.1,
+      amountUsd: 250,
+    });
+    expect(walked.size).toBe(0); // neither side is routed through the pool graph
+  });
+
+  it("gives USDG/Y (USDG = token0) the leg's USD but no priceUsd: the base there is USDG itself", async () => {
+    const { service } = stableHarness();
+    // 20 Y in, 100 USDG out.
+    const v = await service.valueSwap(usdgY(), "0", (20n * E18).toString(), (100n * E6).toString(), "0");
+    expect(v).toEqual({ price: 0.2, priceUsd: null, amountNative: 0.04, amountUsd: 100 });
+  });
+
+  it("gives a token that only calls itself USDG nothing new: it is walked like any other token", async () => {
+    const xFake = poolOf("0xpxf0000000000000000000000000000000000000", XTOK, FAKE_USDG, 10_000n * E18, 25_000n * E6);
+    const { service, walked } = stableHarness({ graph: [xFake] });
+    // No route to WETH from either side, so no USD figure is invented.
+    expect(await service.valueSwap(xFake, ...BUY_X)).toEqual({
+      price: 2.5,
+      priceUsd: null,
+      amountNative: null,
+      amountUsd: null,
+    });
+    expect(walked.get(FAKE_USDG)).toBeGreaterThan(0);
+  });
+
+  it("reads a configured 18-decimal stable's leg at its own decimals", async () => {
+    const xS18 = poolOf("0xpxs0000000000000000000000000000000000000", XTOK, S18, 10_000n * E18, 25_000n * E18);
+    const { service } = stableHarness({ stablecoins: [S18] });
+    const v = await service.valueSwap(xS18, "0", (250n * E18).toString(), (100n * E18).toString(), "0");
+    expect(v).toEqual({ price: 2.5, priceUsd: 2.5, amountNative: 0.1, amountUsd: 250 });
+  });
+
+  it("quotes in token1 when both sides are stables known by address", async () => {
+    const usdgS18 = poolOf(
+      "0xpus0000000000000000000000000000000000000",
+      KNOWN_USDG,
+      S18,
+      1_000_000n * E6,
+      1_000_000n * E18,
+    );
+    const { service } = stableHarness({ stablecoins: [S18] });
+    // 1,000 USDG in, 999 S18 out.
+    const v = await service.valueSwap(usdgS18, (1_000n * E6).toString(), "0", "0", (999n * E18).toString());
+    expect(v).toEqual({ price: 0.999, priceUsd: 0.999, amountNative: 999 / 2500, amountUsd: 999 });
+  });
+
+  it("keeps the leg's USD and price without a native/USD rate; only amountNative needs one", async () => {
+    const { service } = stableHarness({ reference: null });
+    expect(await service.valueSwap(xUsdg(), ...BUY_X)).toEqual({
+      price: 2.5,
+      priceUsd: 2.5,
+      amountNative: null,
+      amountUsd: 250,
+    });
+  });
+
+  it("values a replay of an old range from the leg, and prices it only against the pool as the trade met it", async () => {
+    // The reference traded a minute ago, two days after this swap (b1): no rate for it.
+    const { service } = stableHarness();
+    const replayed = Math.floor(Date.now() / 1000) - 2 * 86_400;
+    // A gap replay is handed today's pool row, stored two days after the trade:
+    // the 50x check has nothing from the trade's time to judge the price by.
+    expect(await service.valueSwap(xUsdg(), ...BUY_X, undefined, replayed)).toEqual({
+      price: 2.5,
+      priceUsd: null,
+      amountNative: null,
+      amountUsd: 250,
+    });
+    // A row stored no more than 900 s after the trade is still the pool it met.
+    const storedAt = (lastTs: number) => ({ ...xUsdg(), lastTs });
+    expect((await service.valueSwap(storedAt(replayed + 900), ...BUY_X, undefined, replayed)).priceUsd).toBe(2.5);
+    expect((await service.valueSwap(storedAt(replayed + 901), ...BUY_X, undefined, replayed)).priceUsd).toBeNull();
+  });
+
+  it("values a refill from the leg and the trade's own rate, never the live state", async () => {
+    const frozen = new PriceService(
+      {
+        listStableCounterparties: async () => {
+          throw new Error("a refill must not read the live rate");
+        },
+        listByToken: async () => {
+          throw new Error("a refill must not walk today's pool graph");
+        },
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
+    );
+    expect(await frozen.valueSwap(xUsdg(), ...BUY_X, { ethUsd: 2000 })).toEqual({
+      price: 2.5,
+      priceUsd: 2.5,
+      amountNative: 0.125,
+      amountUsd: 250,
+    });
+    expect(await frozen.valueSwap(xUsdg(), ...BUY_X, { ethUsd: null })).toEqual({
+      price: 2.5,
+      priceUsd: 2.5,
+      amountNative: null,
+      amountUsd: 250,
+    });
+    // The band runs against the reserves the caller supplies (the pool at the trade).
+    const atTrade = { ...xUsdg(), reserve1: (25n * E6).toString() }; // 0.0025 USDG per X then
+    expect(await frozen.valueSwap(atTrade, ...BUY_X, { ethUsd: 2000 })).toMatchObject({
+      priceUsd: null,
+      amountUsd: 250,
+    });
+  });
+
+  it("prices nothing from a zero leg, but still reports the USD that moved", async () => {
+    const { service } = stableHarness();
+    // Only USDG moved: there is no base amount to price against.
+    expect(await service.valueSwap(xUsdg(), "0", (250n * E6).toString(), "0", "0")).toEqual({
+      price: null,
+      priceUsd: null,
+      amountNative: 0.1,
+      amountUsd: 250,
+    });
+    // Only X moved: a $0 print would read as a crash to zero downstream.
+    expect(await service.valueSwap(xUsdg(), (100n * E18).toString(), "0", "0", "0")).toEqual({
+      price: 0,
+      priceUsd: null,
+      amountNative: 0,
+      amountUsd: 0,
+    });
+  });
+
+  it("drops a priceUsd 100x off the pool's reserve ratio and keeps the leg's USD", async () => {
+    const { service } = stableHarness();
+    // 25,000 USDG for 100 X: 250 USDG per X against a pool at 2.5.
+    const v = await service.valueSwap(xUsdg(), "0", (25_000n * E6).toString(), (100n * E18).toString(), "0");
+    expect(v).toEqual({ price: 250, priceUsd: null, amountNative: 10, amountUsd: 25_000 });
+  });
+
+  it("values a v2 swap that sends the stable both in and out at the net leg, not the round trip", async () => {
+    // 1,000,000 X against 2,500,000 USDG: 2.5 USDG per X.
+    const deep = poolOf("0xpxd0000000000000000000000000000000000000", XTOK, KNOWN_USDG, 1_000_000n * E18, 2_500_000n * E6);
+    const { service } = stableHarness();
+    // A sell of 4,000 X that borrows 255,000 USDG from the pair and pays 245,000
+    // back in its callback: the trader took 10,000 USDG. Summed, the legs read
+    // as a $500,000 sale at 125 USDG per X, inside the 50x band.
+    const sell = await service.valueSwap(
+      deep,
+      (4_000n * E18).toString(),
+      (245_000n * E6).toString(),
+      "0",
+      (255_000n * E6).toString(),
+    );
+    expect(sell).toEqual({ price: 2.5, priceUsd: 2.5, amountNative: 4, amountUsd: 10_000 });
+    // A bare flash loan of 1,000,000 USDG, repaid with its fee: no X moved, so
+    // no price, and the only USD that changed hands is the fee.
+    const loan = await service.valueSwap(deep, "0", (1_003_000n * E6).toString(), "0", (1_000_000n * E6).toString());
+    expect(loan).toEqual({ price: null, priceUsd: null, amountNative: 1.2, amountUsd: 3_000 });
+  });
+
+  it("leaves a stable whose token row is not indexed yet unpriced rather than read it at 18 decimals", async () => {
+    const service = new PriceService(
+      { listStableCounterparties: async () => [refPool()], listByToken: async () => [] } as never,
+      { get: async (address: string) => (address === KNOWN_USDG ? undefined : suiteToken(address)) } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    expect(await service.valueSwap(xUsdg(), ...BUY_X)).toMatchObject({
+      priceUsd: null,
+      amountNative: null,
+      amountUsd: null,
+    });
+  });
+
+  it("never walks USDG: the junk deep route that wins the walk for a counterfeit no longer prices the leg", async () => {
+    // The same junk shape around a token that only calls itself USDG.
+    const junkFake = poolOf("0xpjf0000000000000000000000000000000000000", JUNK, FAKE_USDG, 10n ** 12n * E18, 10_000n * E6);
+    const fakeWeth = poolOf("0xpfw0000000000000000000000000000000000000", FAKE_USDG, WETH, 25_000n * E6, 10n * E18);
+    const xFake = poolOf("0xpxf0000000000000000000000000000000000000", XTOK, FAKE_USDG, 10_000n * E18, 25_000n * E6);
+    const { service, walked } = stableHarness({ graph: [...junkGraph(), junkFake, fakeWeth, xUsdg(), xFake] });
+
+    // The deepest-route rule elects the junk: 1e5 WETH for a "dollar", which is
+    // how USDG's own leg used to be priced (one 13.68-USDG buy stored at $16.9B).
+    expect(await service.tokenPriceNative(FAKE_USDG)).toBeCloseTo(1e5, 6);
+    const fakeValued = await service.valueSwap(xFake, ...BUY_X);
+    expect(fakeValued.amountUsd! / (250 * 1e5 * 2500)).toBeCloseTo(1, 9);
+
+    expect(await service.valueSwap(xUsdg(), ...BUY_X)).toEqual({
+      price: 2.5,
+      priceUsd: 2.5,
+      amountNative: 0.1,
+      amountUsd: 250,
+    });
+    expect(walked.has(KNOWN_USDG)).toBe(false);
+  });
+});
+
+describe("PriceService route walk: a stablecoin known by address ends a route the way WETH does (a1')", () => {
+  it("prices USDG at exactly 1 / native-USD without listing its pools, and null without a rate", async () => {
+    const { service, walked } = stableHarness({ graph: junkGraph() });
+    expect(await service.tokenPriceNative(KNOWN_USDG)).toBe(1 / 2500);
+    // Any casing of the documented address.
+    expect(await service.tokenPriceUsd("0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168")).toBeCloseTo(1, 12);
+    expect(walked.has(KNOWN_USDG)).toBe(false);
+
+    const { service: noRate } = stableHarness({ graph: junkGraph(), reference: null });
+    expect(await noRate.tokenPriceNative(KNOWN_USDG)).toBeNull();
+  });
+
+  it("prices a token through its USDG pool at that pool's honest depth, junk on USDG notwithstanding", async () => {
+    const { service, walked } = stableHarness({ graph: [...junkGraph(), xUsdg()] });
+    // 2.5 USDG per X at 1/2,500 WETH per USDG. Walking USDG instead elected the
+    // junk route and priced X at 2.5e5 WETH.
+    expect(await service.tokenPriceNative(XTOK)).toBeCloseTo(0.001, 12);
+    expect(walked.has(KNOWN_USDG)).toBe(false);
+  });
+
+  it("ends a route at USDG with no hops left, as it would at WETH", async () => {
+    // A → B → C → USDG: the third pool is reached with no hops to spend.
+    const A = "0xa100000000000000000000000000000000000000";
+    const B = "0xb100000000000000000000000000000000000000";
+    const C = "0xc100000000000000000000000000000000000000";
+    const graph = [
+      poolOf("0xpab0000000000000000000000000000000000000", A, B, 1_000n * E18, 1_000n * E18),
+      poolOf("0xpbc0000000000000000000000000000000000000", B, C, 1_000n * E18, 1_000n * E18),
+      poolOf("0xpuc0000000000000000000000000000000000000", KNOWN_USDG, C, 1_000n * E6, 1_000n * E18),
+    ];
+    const { service, walked } = stableHarness({ graph });
+    expect(await service.tokenPriceNative(A)).toBeCloseTo(1 / 2500, 15);
+    expect(walked.has(KNOWN_USDG)).toBe(false);
+  });
+
+  it("values a USDG pool's liquidity from its reserves at the reference rate", async () => {
+    const { service } = stableHarness({ graph: [...junkGraph(), xUsdg()] });
+    // 10,000 X at 0.001 WETH plus 25,000 USDG at 0.0004 WETH: 20 WETH, $50,000.
+    const liq = await service.pairLiquidity(xUsdg());
+    expect(liq.native).toBeCloseTo(20, 9);
+    expect(liq.usd).toBeCloseTo(50_000, 6);
+  });
+
+  it("prices a USDG pool's USDG side at exactly 1 / native-USD, whatever route the other token's walk elects", async () => {
+    // X's and Y's deepest routes are junk: 1e9 JUNK at 0.001 WETH against
+    // 10,000 X (or 5,000 Y) "prices" X at 100 WETH and Y at 200, 1e6 WETH deep.
+    // Read as this pool's ratio times that price, USDG was worth 40 WETH
+    // ($100,000) on either pool, and each pool held $2.5B.
+    const xJunk = poolOf("0xpxj0000000000000000000000000000000000000", XTOK, JUNK, 10_000n * E18, 1_000_000_000n * E18);
+    const yJunk = poolOf("0xpyj0000000000000000000000000000000000000", JUNK, YTOK, 1_000_000_000n * E18, 5_000n * E18);
+    const { service } = stableHarness({ graph: [...junkGraph(), xJunk, yJunk, xUsdg(), usdgY()] });
+    expect(await service.tokenPriceNative(XTOK)).toBeCloseTo(100, 9);
+    expect(await service.tokenPriceNative(YTOK)).toBeCloseTo(200, 9);
+    for (const pool of [xUsdg(), usdgY()]) {
+      expect(await service.spotPriceNativeFromPair(pool, KNOWN_USDG)).toBe(1 / 2500);
+      // 25,000 USDG at 0.0004 WETH, and the other side at this pool's ratio: 20 WETH, $50,000.
+      const liq = await service.pairLiquidity(pool);
+      expect(liq.native).toBeCloseTo(20, 9);
+      expect(liq.usd).toBeCloseTo(50_000, 6);
+    }
+    // USDG is USDG/Y's base, so that pair's own price is USDG's.
+    expect(await service.spotPriceUsdFromPair(usdgY(), KNOWN_USDG)).toBeCloseTo(1, 12);
+  });
+
+  it("keeps a WETH/USDG pool's own ratio for its USDG side, and holds the USDG side to the depth floor", async () => {
+    // A WETH/USDG pool at 2,000 USD per WETH beside the 2,500 reference: its own price, as before.
+    const offRef = poolOf("0xpwu0000000000000000000000000000000000000", KNOWN_USDG, WETH, 2_000n * E6, 1n * E18);
+    expect(await stableHarness().service.spotPriceNativeFromPair(offRef, KNOWN_USDG)).toBe(1 / 2000);
+    // 0.4 X against 1 USDG is 0.0004 WETH deep, under a 0.001 floor: neither side is priced.
+    const tiny = poolOf("0xpxt0000000000000000000000000000000000000", XTOK, KNOWN_USDG, 4n * 10n ** 17n, 1n * E6);
+    const { service } = stableHarness({ graph: [tiny], minLiquidityNative: 0.001 });
+    expect(await service.spotPriceNativeFromPair(tiny, KNOWN_USDG)).toBeNull();
+    expect(await service.spotPriceNativeFromPair(tiny, XTOK)).toBeNull();
+    expect(await service.pairLiquidity(tiny)).toEqual({ native: null, usd: null });
+  });
+});
+
+describe("PriceService.valueSwap on a pool with neither WETH nor a stable, in a catch-up more than a day behind", () => {
+  const ZTOK = "0x3333000000000000000000000000000000000000";
+  const DAY = 86_400;
+  /**
+   * Z's deepest route is its USDG pool (1 USDG per Z, 40 WETH deep); its next
+   * one is junk (a JUNK pool claiming 20 WETH per Z, 20 WETH deep). The swap is
+   * on X/Z, so its native amount comes from the walk's price of Z.
+   */
+  function catchUp(refLastTs: number) {
+    const graph = [
+      poolOf("0xpzu0000000000000000000000000000000000000", ZTOK, KNOWN_USDG, 100_000n * E18, 100_000n * E6),
+      poolOf("0xpjw0000000000000000000000000000000000000", JUNK, WETH, 1_000_000n * E18, 1_000n * E18),
+      poolOf("0xpjz0000000000000000000000000000000000000", JUNK, ZTOK, 20_000n * E18, 1n * E18),
+    ];
+    const tokens = [...STABLE_SUITE_TOKENS, token(ZTOK, "ZZZ", 18)];
+    const reference = [refPool({ lastTs: refLastTs })];
+    return new PriceService(
+      {
+        listByToken: async (address: string) => graph.filter((p) => p.token0 === address || p.token1 === address),
+        listStableCounterparties: async () => reference,
+        getMany: async () => new Map(reference.map((p) => [p.address, p])),
+      } as never,
+      { get: async (address: string) => tokens.find((t) => t.address === address) } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+  }
+  const xZ = poolOf("0xpxz0000000000000000000000000000000000000", XTOK, ZTOK, 1_000_000n * E18, 1_000_000n * E18);
+  /** 100 Z in, 100 X out: a $100 trade at Z's honest $1. */
+  const SWAP = ["0", (100n * E18).toString(), (100n * E18).toString(), "0"] as const;
+
+  it("values the swap through Z's USDG route when both clocks find the reference", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const v = await catchUp(now - 60).valueSwap(xZ, ...SWAP, undefined, now - 5);
+    expect(v.amountNative).toBeCloseTo(0.04, 12);
+    expect(v.amountUsd).toBeCloseTo(100, 9);
+  });
+
+  it("stores no native or USD amount when only the trade's clock finds the reference", async () => {
+    // The walk prices USDG at the wall-clock rate, which a catch-up three days
+    // behind does not have, so it fell to the junk route: 2,000 WETH, $5,000,000.
+    const trade = Math.floor(Date.now() / 1000) - 3 * DAY;
+    expect(await catchUp(trade - 10).valueSwap(xZ, ...SWAP, undefined, trade)).toEqual({
+      price: 1,
+      priceUsd: null,
+      amountNative: null,
+      amountUsd: null,
+    });
   });
 });

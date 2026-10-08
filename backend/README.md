@@ -115,7 +115,7 @@ Key settings (see `.env.example` for the full annotated list):
 | `PORT`                    | API port (default 4000)                            |
 | `WRAPPED_NATIVE_ADDRESS`  | WETH address (pricing base)                        |
 | `DEX_FACTORY_ADDRESSES`   | Uniswap-V2 factories (comma-separated)             |
-| `STABLECOIN_ADDRESSES`    | Optional; else stablecoins auto-detected by symbol |
+| `STABLECOIN_ADDRESSES`    | Extra $1 stables by address; pricing-critical      |
 | `BACKFILL_BLOCKS`         | How far back to scan on first run                  |
 | `RPC_MAX_CONCURRENCY`     | Max simultaneous RPC calls (avoid rate limits)     |
 | `DATABASE_PATH`           | SQLite file location                               |

@@ -26,8 +26,13 @@ const MAX_ETH_USD = 50_000;
 const TRAIL_LIMIT = 50_000;
 
 export interface HistoricalNativeUsdDeps {
-  /** The pool PriceService derives the live rate from (PriceService.nativeUsdReferencePool). */
-  readonly referencePool: () => Promise<string | null>;
+  /**
+   * The pool PriceService derives the live rate from
+   * (PriceService.nativeUsdReferencePool). `atTs`, the newest moment asked
+   * for, names the pool when the wall clock finds none (a catch-up more than
+   * a day behind).
+   */
+  readonly referencePool: (atTs?: number) => Promise<string | null>;
   readonly swaps: Pick<ISwapRepository, "priceTrail">;
 }
 
@@ -48,11 +53,11 @@ export class HistoricalNativeUsd implements IHistoricalNativeUsd {
     const wanted = [...new Set(ts)].sort((a, b) => a - b);
     const out = new Map<number, number | null>(wanted.map((t) => [t, null]));
     if (wanted.length === 0) return out;
-    const pool = await this.deps.referencePool();
-    if (!pool) return out;
-
     const fromTs = wanted[0];
     const toTs = wanted[wanted.length - 1];
+    const pool = await this.deps.referencePool(toTs);
+    if (!pool) return out;
+
     const trail = await this.deps.swaps.priceTrail(
       pool,
       { lookbackFromTs: fromTs - HISTORICAL_RATE_MAX_AGE_SEC, fromTs, toTs },

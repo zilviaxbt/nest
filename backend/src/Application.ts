@@ -629,7 +629,7 @@ export class Application {
             sink: swapIndexer,
             archive: this.repositories.swapArchive,
             rates: new HistoricalNativeUsd({
-              referencePool: () => priceService.nativeUsdReferencePool(),
+              referencePool: (atTs) => priceService.nativeUsdReferencePool(atTs),
               swaps: this.repositories.swaps,
             }),
             pairs: pairService,
@@ -1284,7 +1284,7 @@ export class Application {
           // trades: the rate source V4SwapReconciler refills swaps with. The
           // normalizer gets no token pricer, so the route walk is unreachable.
           new HistoricalNativeUsd({
-            referencePool: () => priceService.nativeUsdReferencePool(),
+            referencePool: (atTs) => priceService.nativeUsdReferencePool(atTs),
             swaps: this.repositories.swaps,
           }),
           this.repositories.tokens,
