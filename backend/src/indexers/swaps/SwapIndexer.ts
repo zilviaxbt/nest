@@ -511,7 +511,12 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
    * range first (GapReplayer's newestGap), so a swap in the first 900 s of a
    * range whose sample would reach into the range below it, or into a chunk
    * parked there, is valued from the reference trades stored so far: a
-   * median of fewer than five, or none and no USD.
+   * median of fewer than five, or none and no USD. The history backfill
+   * (LogPoller.backfillLoop, which runs on a fresh store or once
+   * BACKFILL_BLOCKS reaches past the stored floor) walks down from the boot
+   * head a chunk at a time, so it flushes every chunk before the chunk below
+   * it: each chunk's swaps are valued from that chunk's own reference trades
+   * alone, and those before its first one find none and keep no USD.
    */
   private async valueAtTradeRate(pending: PendingSwap[]): Promise<void> {
     const source = this.historicalRates;

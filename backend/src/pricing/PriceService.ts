@@ -156,9 +156,11 @@ const MAX_REFERENCE_AGE_SEC = 86_400;
  * pool after its latest stored trade; a state that far in a trade's future
  * (a gap replay of an old range) is not the rate that trade executed at, so
  * valueSwap leaves the figures that need a rate to its caller, who completes
- * them at the trade's own rate (DeferredRate). HistoricalNativeUsd allows the
- * same 900 s. The same bound decides whether a pool row is still the pool the
- * trade met (valueStableQuoted, stateMetTrade).
+ * them at the trade's own rate (DeferredRate). The bound is the deepest
+ * qualifying candidate's: a shallower pool fresh at the trade does not stand
+ * in for it (computeNativeUsd). HistoricalNativeUsd allows the same 900 s.
+ * The same bound decides whether a pool row is still the pool the trade met
+ * (valueStableQuoted, stateMetTrade).
  */
 const MAX_REFERENCE_LEAD_SEC = 900;
 
@@ -185,9 +187,11 @@ interface NativeUsdReading {
   /**
    * A trusted candidate's stored state lay more than MAX_REFERENCE_LEAD_SEC
    * past the clock. Stored state only moves forward, so a null reading with
-   * this set (a gap replay of an old range) stays null at that clock and is
-   * kept like a value. A null without it (every candidate too old) ends with
-   * the reference's next stored trade; see nativeUsdAt.
+   * this set (a gap replay of an old range: no candidate was fresh, or the
+   * deepest lay ahead of a shallower fresh one; see computeNativeUsd) stays
+   * null at that clock and is kept like a value. A null without it (every
+   * candidate too old) ends with the reference's next stored trade; see
+   * nativeUsdAt.
    */
   readonly ahead: boolean;
 }
@@ -618,8 +622,9 @@ export class PriceService {
    * clock: a catch-up running days behind still finds the reference its own
    * flushes keep current (on 09-15..09-19 the wall-clock rule found none and
    * 14.5M swaps were stored without USD), and a gap replay of an old range
-   * finds none instead of today's rate. Omitted, as the API omits it, the clock
-   * is the wall clock and nothing changes.
+   * finds none instead of today's rate, nor a shallower pool's last price when
+   * the deepest lies ahead (computeNativeUsd). Omitted, as the API omits it,
+   * the clock is the wall clock and nothing changes.
    */
   public async getNativeUsd(atTs?: number): Promise<number | null> {
     return (await this.nativeUsdAt(clockOf(atTs), !isTradeTime(atTs))).ethUsd;
@@ -662,7 +667,20 @@ export class PriceService {
     return entry.reading;
   }
 
-  /** The reading at `clock`, over `candidates` when the caller has read them (else referencePools()). */
+  /**
+   * The reading at `clock`, over `candidates` when the caller has read them
+   * (else referencePools()). The reference is the deepest trusted candidate
+   * that meets the depth floor and the plausibility band and last traded no
+   * more than a day before the clock. When that one's stored state lies more
+   * than MAX_REFERENCE_LEAD_SEC past the clock (a gap replay of an old range),
+   * the reading is null, though a shallower candidate is fresh there: that
+   * pool's state is the one its last trade left, which can be hours old or pushed
+   * anywhere in the band and left (in the week to 2026-10-08 the box's three
+   * thinnest trusted WETH/USDG pools each went more than an hour without a
+   * trade 40 to 51 times), and the rate the trade met is the reference's at
+   * its time (DeferredRate). A candidate lying ahead that the depth or band
+   * rule rejects counts for nothing here, as at the wall clock.
+   */
   private async computeNativeUsd(clock: number, candidates?: readonly Pair[]): Promise<NativeUsdReading> {
     // Reject scam "USDC" pools that invent absurd ETH/USD (we've seen ~$635M/ETH).
     const MIN_ETH_USD = 50;
@@ -671,13 +689,13 @@ export class PriceService {
 
     let best: { ethUsd: number; depth: number; pool: string } | null = null;
     let ahead = false;
+    /** WETH depth of the deepest qualifying candidate lying ahead of the clock (0: none). */
+    let aheadDepth = 0;
     for (const pair of candidates ?? (await this.referencePools())) {
       // Freshness, both ways, against the clock (see the two constants).
       if (clock - pair.lastTs > MAX_REFERENCE_AGE_SEC) continue;
-      if (pair.lastTs - clock > MAX_REFERENCE_LEAD_SEC) {
-        ahead = true;
-        continue;
-      }
+      const liesAhead = pair.lastTs - clock > MAX_REFERENCE_LEAD_SEC;
+      if (liesAhead) ahead = true;
       if (!this.isReferenceCandidate(pair)) continue;
       const stable = this.otherSide(pair, this.wnative);
 
@@ -695,8 +713,11 @@ export class PriceService {
       if (ethUsd === null || !Number.isFinite(ethUsd) || ethUsd < MIN_ETH_USD || ethUsd > MAX_ETH_USD) {
         continue;
       }
-      if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve, pool: pair.address };
+      if (liesAhead) aheadDepth = Math.max(aheadDepth, wethReserve);
+      else if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve, pool: pair.address };
     }
+    // The reference lies ahead: no shallower pool's state is the trade's rate.
+    if (best && aheadDepth > best.depth) best = null;
     return { ethUsd: best?.ethUsd ?? null, pool: best?.pool.toLowerCase() ?? null, ahead };
   }
 

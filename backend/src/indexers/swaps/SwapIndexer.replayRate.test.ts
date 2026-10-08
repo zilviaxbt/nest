@@ -388,6 +388,39 @@ describe("SwapIndexer flush of a gap replay: swaps valued at their own time's ET
     expect(await s.storedRate(T0 + 61)).toBeCloseTo(2_430, 6);
   });
 
+  it("values a replayed window at its own time's rate though a shallower trusted WETH/USDG pool, quiet since before it, is fresh there", async () => {
+    // A thin pool of a trusted factory that stored no trade from before the
+    // window until the replay holds the only state fresh at the window's time,
+    // while the reference's lies ahead. Its last price is not the rate the
+    // window traded at: an hour stale (3,000), pushed to 40,000 by one small
+    // swap and left, or a thin v3 pool's spot (the box's 0xfb56…e025, 2,538.51).
+    const THIN = "0xa000000000000000000000000000000000000006";
+    const sqrtAt = (usdPerWeth: number) => BigInt(Math.round(Math.sqrt((usdPerWeth * 1e6) / 1e18) * 2 ** 96)).toString();
+    const cases: Array<[start: number, thin: Pair]> = [
+      [T0, pool(THIN, WETH, USDG, E18 / 2n, 1_500n * E6, T0 - 3_600)],
+      [T0, pool(THIN, WETH, USDG, (6n * E18) / 100n, 2_400n * E6, T0 - 3_600)],
+      // A recent skip the replayer drains an hour late, the pool quiet since ten minutes before it.
+      [NOW - 3_600, { ...pool(THIN, WETH, USDG, 571n * 10n ** 15n, 11_150_000n, NOW - 4_200), version: "v3", sqrtPriceX96: sqrtAt(2_538.51) }],
+    ];
+    for (const [start, thin] of cases) {
+      const window = WINDOW.map((e) => ({ ...e, ts: e.ts - T0 + start }));
+      const pools = [REF_TODAY, TW_TODAY, { ...QUIET_BEFORE, lastTs: start - 100 }, XU_TODAY, thin];
+      const { q, pnl, storedRate } = await ingest(window, { pools });
+      expect(await storedRate(start + 12)).toBeCloseTo(WINDOW_RATE, 9);
+      expect(q(`SELECT price_usd, amount_usd FROM swaps WHERE pair = '${QUIET}'`)).toEqual([
+        { price_usd: 0.001 * WINDOW_RATE, amount_usd: 0.1 * WINDOW_RATE },
+      ]);
+      expect(q(`SELECT amount_native, amount_usd FROM swaps WHERE pair = '${XU}'`)).toEqual([
+        { amount_native: 250 / WINDOW_RATE, amount_usd: 250 },
+      ]);
+      // The reference trades themselves, each at its own moment's rate.
+      const ref = q(`SELECT amount_usd FROM swaps WHERE pair = '${REF}' ORDER BY block`).map((r) => r.amount_usd as number);
+      expect(ref[0]).toBeCloseTo(2_400, 6);
+      expect(ref[2]).toBeCloseTo(WINDOW_RATE, 6);
+      expect(pnl().get(`${TRADER_C}|${TOK}`)).toMatchObject({ bought_usd: 0.1 * WINDOW_RATE, priced_trade_count: 1 });
+    }
+  });
+
   it("gives a WETH pool that has traded since its USD at the rate but no USD price: its row is today's", async () => {
     const { q, pnl } = await ingest(WINDOW);
     expect(q(`SELECT price, price_usd, amount_usd FROM swaps WHERE pair = '${TW}'`)).toEqual([
