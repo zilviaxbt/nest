@@ -205,8 +205,10 @@ export interface HistoricalValuation {
  *  - Token prices are quoted in the wrapped-native token (WETH), routing through
  *    intermediary tokens (e.g. VIRTUAL) when there is no direct WETH pair. The
  *    route with the deepest liquidity wins.
- *  - The native/USD rate is derived from the deepest stablecoin's own WETH-routed
- *    price, so even USD figures are sourced entirely from the chain.
+ *  - The native/USD rate is derived from the deepest trusted WETH/stable pool,
+ *    so even USD figures are sourced entirely from the chain.
+ *  - A stablecoin known by ADDRESS is worth exactly 1/rate in native and is
+ *    never routed, and a swap against one is valued from its leg.
  */
 export class PriceService {
   private readonly wnative: string;
@@ -396,6 +398,7 @@ export class PriceService {
   public async tokenPriceNative(token: string): Promise<number | null> {
     const t = token.toLowerCase();
     if (t === this.wnative) return 1;
+    if (this.referenceStables.has(t)) return this.stablePriceNative();
 
     const cached = this.priceMemo.get(t);
     const now = Date.now();
@@ -407,9 +410,27 @@ export class PriceService {
   }
 
   /**
+   * The native price of a stablecoin known by ADDRESS: exactly 1 / native-USD
+   * (it is worth $1, and the USD reference is itself ETH/stable), or null
+   * without a rate. Its own pools are never walked. USDG alone has ~218k of
+   * them, and the deepest-route rule elected fake-deep junk among them: in one
+   * hour of 2026-10-06 the walked native price of USDG took 125 values from
+   * 0.000368 to 53.45 WETH against a true ~0.000389. A token that only CALLS
+   * itself a stablecoin gets none of this and is walked like any other.
+   * Judged at the wall clock: the walk's memos are shared by every caller, so
+   * one trade's block time must not decide another caller's answer.
+   */
+  private async stablePriceNative(): Promise<number | null> {
+    const ethUsd = await this.getNativeUsd();
+    return ethUsd !== null && ethUsd > 0 ? 1 / ethUsd : null;
+  }
+
+  /**
    * Recursive router: price `token` in native by trying each of its pairs. If the
    * other side is not WETH, recurse to price that side (fewer hops), multiplying
    * through. The route backed by the deepest native-equivalent liquidity wins.
+   * A stablecoin known by address ends a route the way WETH does, at any depth:
+   * it is priced by stablePriceNative, never recursed into.
    */
   private async priceNativeRec(
     token: string,
@@ -440,6 +461,11 @@ export class PriceService {
       let otherDeps: readonly string[];
       if (other === this.wnative) {
         otherPriceNative = 1;
+        otherDeps = [];
+      } else if (this.referenceStables.has(other)) {
+        // No route through the stable's own pools, so nothing for a cached
+        // hit to collide with: empty deps, as for a direct WETH pool.
+        otherPriceNative = await this.stablePriceNative();
         otherDeps = [];
       } else if (hopsLeft > 0) {
         const sub = await this.priceNativeRec(other, hopsLeft - 1, new Set(visited).add(other));
@@ -738,8 +764,9 @@ export class PriceService {
    * getNativeUsd; omitted, the wall clock). With `at` (a refill of an old
    * swap) nothing current may leak in: the rate is `at.ethUsd`, the dust check
    * runs against the trade-time reserves the caller put on `pair`, and a
-   * non-native pair gets no native/USD amount, because routing it would walk
-   * today's pool graph.
+   * non-native pair gets no routed native/USD amount, because routing it
+   * would walk today's pool graph. A stablecoin leg needs no routing, so a
+   * stable-quoted pair is valued from it on both paths (valueStableQuoted).
    */
   public async valueSwap(
     pair: Pair,
@@ -789,6 +816,9 @@ export class PriceService {
     // (t0Adj / t1Adj = token1 priced in token0), which flipped every non-WETH
     // pair's candles/price direction.
     const price = t0Adj > 0 ? t1Adj / t0Adj : null;
+    if (this.referenceStables.has(pair.token1) || this.referenceStables.has(pair.token0)) {
+      return this.valueStableQuoted(pair, t0Adj, t1Adj, price, ethUsd);
+    }
     if (at) return { price, priceUsd: null, amountNative: null, amountUsd: null };
 
     const price1Native = await this.tokenPriceNative(pair.token1);
@@ -805,6 +835,51 @@ export class PriceService {
     };
   }
 
+  /**
+   * A non-native swap with a stablecoin known by ADDRESS on either side
+   * (KNOWN_STABLECOIN_ADDRESSES or STABLECOIN_ADDRESSES, never a symbol) is
+   * valued from that leg. Routing the stable through the pool graph instead
+   * stored 91% of USDG-as-token1 swaps more than 10x high (one 13.68-USDG buy
+   * at $16.9B, 2026-10-06).
+   *  - amountUsd is the stable leg at $1 a unit. It needs no native/USD rate,
+   *    so these pools keep their USD through a catch-up that has none.
+   *  - amountNative is that leg over `ethUsd` (the live rate, or the trade's
+   *    own on a refill); null without one.
+   *  - priceUsd is stable per base, and only where the stable is token1:
+   *    every reader of price_usd takes a non-native pool's base to be token0
+   *    (SwapIndexer.baseIsToken0, the trader seed, the alerts). Where the
+   *    stable is token0 it IS that base, so the pool stays without priceUsd
+   *    until the orientation rule itself changes. With a stable on both
+   *    sides, token1 quotes. A zero leg on either side prices nothing. The
+   *    price must pass the 50x reserve-ratio band the WETH branch applies,
+   *    and nothing more: no depth or fee floor, as for a WETH pool.
+   *  - price, the token1-per-token0 ratio, is unchanged.
+   * A stable whose token row is not indexed yet has no decimals to read its
+   * leg with (the 18 fallback would misstate 6-decimal USDG by 10^12), so the
+   * swap stays unpriced, as NftSaleNormalizer leaves such a sale.
+   */
+  private async valueStableQuoted(
+    pair: Pair,
+    t0Adj: number,
+    t1Adj: number,
+    price: number | null,
+    ethUsd: number | null,
+  ): Promise<SwapValuation> {
+    const quoteIsToken1 = this.referenceStables.has(pair.token1);
+    const stable = quoteIsToken1 ? pair.token1 : pair.token0;
+    if (!(await this.tokenMeta(stable))) return { price, priceUsd: null, amountNative: null, amountUsd: null };
+
+    const stableAdj = quoteIsToken1 ? t1Adj : t0Adj;
+    const baseAdj = quoteIsToken1 ? t0Adj : t1Adj;
+    let priceUsd = quoteIsToken1 && baseAdj > 0 && stableAdj > 0 ? stableAdj / baseAdj : null;
+    if (priceUsd !== null && !(await this.priceNearReserveRatio(pair, stable, priceUsd))) priceUsd = null;
+    return {
+      price,
+      priceUsd,
+      amountNative: ethUsd !== null && ethUsd > 0 ? stableAdj / ethUsd : null,
+      amountUsd: stableAdj,
+    };
+  }
 }
 
 /** Sum two non-negative integer decimal strings, returning a decimal string. */

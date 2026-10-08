@@ -8,6 +8,7 @@ import type {
 import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core";
 import type { ILogger, TokenListingRow } from "../interfaces";
+import { KNOWN_STABLECOIN_ADDRESSES, PriceService } from "../pricing";
 import type {
   AlertNotification,
   AlertRule,
@@ -1781,5 +1782,97 @@ describe("launch alerts (§launch-alerts)", () => {
     expect(h.notifications).toHaveLength(1);
     expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(110);
     expect(h.meta.get(`${META_ALERTS_LAG_PREFIX}launches`)).toBe(0);
+  });
+});
+
+/**
+ * TOKEN_PRICE_CROSS reads price_usd of pools whose BASE is the target, and a
+ * non-native pool's base is token0. A pool quoted in a stablecoin known by
+ * address now carries price_usd where the stable is token1 (pricing design
+ * a1), so those pools feed the rule; where the stable is token0 it is the
+ * base itself and the pool carries none. Swaps here are valued by the real
+ * PriceService, so the test covers the valuation and the evaluator together.
+ */
+describe("TOKEN_PRICE_CROSS on pools quoted in a stablecoin known by address", () => {
+  const USDG = KNOWN_STABLECOIN_ADDRESSES[0];
+  const X = "0x1234000000000000000000000000000000000000"; // token0 of X/USDG: the base
+  const Y = "0x7abc000000000000000000000000000000000000"; // token1 of USDG/Y, whose base is USDG
+  const XU = "0xpxu0000000000000000000000000000000000000";
+  const UY = "0xpuy0000000000000000000000000000000000000";
+  const E18 = 10n ** 18n;
+  const E6 = 10n ** 6n;
+  const xu = pairRow({
+    address: XU,
+    token0: X,
+    token1: USDG,
+    reserve0: (10_000n * E18).toString(),
+    reserve1: (25_000n * E6).toString(),
+  });
+  const uy = pairRow({
+    address: UY,
+    token0: USDG,
+    token1: Y,
+    reserve0: (25_000n * E6).toString(),
+    reserve1: (5_000n * E18).toString(),
+  });
+  const tokens = new Map([
+    [X, tokenRow({ address: X, symbol: "XXX", decimals: 18 })],
+    [USDG, tokenRow({ address: USDG, symbol: "USDG", decimals: 6 })],
+    [Y, tokenRow({ address: Y, symbol: "YYY", decimals: 18 })],
+  ]);
+  /** No native/USD reference at all: a stable-quoted USD price does not need one. */
+  const prices = new PriceService(
+    { listStableCounterparties: async () => [], listByToken: async () => [] } as never,
+    { get: async (address: string) => tokens.get(address) } as never,
+    { wrappedNative: WNATIVE, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
+  );
+  async function valued(p: Pair, block: number, legs: [bigint, bigint, bigint, bigint]): Promise<Swap> {
+    const [amount0In, amount1In, amount0Out, amount1Out] = legs.map(String) as [string, string, string, string];
+    const v = await prices.valueSwap(p, amount0In, amount1In, amount0Out, amount1Out);
+    return swap({ block, pair: p.address, amount0In, amount1In, amount0Out, amount1Out, ...v });
+  }
+  const crossRule = (target: string, threshold: number) =>
+    rule({ targetType: "TOKEN", target, condition: CONDITION_TOKEN_PRICE_CROSS, params: { threshold } });
+
+  it("fires from a pool whose stable is token1: its price_usd is the base token's USD price", async () => {
+    const r = crossRule(X, 2);
+    const h = harness({
+      rules: [r],
+      pairs: [xu],
+      swaps: [
+        await valued(xu, 101, [0n, 250n * E6, 100n * E18, 0n]), // 2.5: arms above
+        await valued(xu, 102, [100n * E18, 0n, 0n, 150n * E6]), // 1.5: crosses below
+      ],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications.map((n) => n.payload.crossedTo)).toEqual(["below"]);
+    expect(h.notifications[0].payload).toMatchObject({ token: X, pair: XU, priceUsd: 1.5 });
+  });
+
+  it("is not fed by a pool whose stable is token0: its base is the stable and it carries no price_usd", async () => {
+    const forY = crossRule(Y, 0.1);
+    const forUsdg = crossRule(USDG, 0.5);
+    const h = harness({
+      rules: [forY, forUsdg],
+      pairs: [uy],
+      swaps: [
+        await valued(uy, 101, [0n, 20n * E18, 100n * E6, 0n]),
+        await valued(uy, 102, [100n * E6, 0n, 0n, 20n * E18]),
+      ],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.swaps.map((s) => [s.priceUsd, s.amountUsd])).toEqual([
+      [null, 100],
+      [null, 100],
+    ]);
+    expect(h.notifications).toEqual([]);
+    expect(h.states.get(forY.id)).toBeUndefined();
+    expect(h.states.get(forUsdg.id)).toBeUndefined();
   });
 });
