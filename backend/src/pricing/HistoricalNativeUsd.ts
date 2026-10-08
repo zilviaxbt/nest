@@ -49,8 +49,9 @@ export interface HistoricalNativeUsdDeps {
   /**
    * The pool PriceService derives the live rate from
    * (PriceService.nativeUsdReferencePool). `atTs`, the newest moment asked
-   * for, names the pool when the wall clock finds none (a catch-up more than
-   * a day behind).
+   * for, names the pool when the wall clock finds none: a catch-up more than
+   * a day behind, or an older moment while the whole store is that far
+   * behind (a replay or refill drained while the node is frozen or resyncing).
    */
   readonly referencePool: (atTs?: number) => Promise<string | null>;
   readonly swaps: Pick<ISwapRepository, "priceTrail">;

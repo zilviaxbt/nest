@@ -995,6 +995,71 @@ describe("PriceService native/USD judged at the trade's block time (b1)", () => 
     expect(await clockHarness(trade - 2 * DAY).service.nativeUsdReferencePool(trade)).toBeNull();
   });
 
+  it("names the reference at its own latest stored trade for an older time while the whole store is more than a day behind the wall clock", async () => {
+    // The node froze, or resyncs, two days back: the live tail sits at its
+    // head, and the reference's latest stored trade with it. A replay drains
+    // a range older than that head, as it did on 09-15..09-22: the wall clock
+    // finds the reference too old, and the replayed trade's own time finds it
+    // more than 900 s ahead, so the swap waits for its own time's rate.
+    const head = NOW - 2 * DAY;
+    const h = clockHarness(head);
+    expect(await h.service.nativeUsdReferencePool()).toBeNull();
+    expect(await h.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, head - DAY)).toMatchObject({
+      amountUsd: null,
+      rateDeferred: { kind: "native", priceUsd: true },
+    });
+    expect(await h.service.nativeUsdReferencePool(head - DAY)).toBe("0xref0000000000000000000000000000000000000");
+    expect(await clockHarness(head).service.nativeUsdReferencePool(head - 901)).toBe(
+      "0xref0000000000000000000000000000000000000",
+    );
+    // The live tail at that head still finds it at its own time.
+    expect(await clockHarness(head).service.getNativeUsd(head + 5)).toBe(2500);
+  });
+
+  it("judges the reference at the store's latest state by the wall clock's liveness rule: a deep pool dead a day before it is not named", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WALL_MS);
+    const head = NOW - 2 * DAY;
+    // 400 WETH deep at 2,500, but its last trade came more than a day before the head's.
+    const deep = poolOf("0xpdeep".padEnd(42, "0"), KNOWN_USDG, WETH, 1_000_000n * E6, 400n * E18, { lastTs: head - DAY - 1 });
+    const pools = [deep, refPool({ lastTs: head })];
+    const service = new PriceService(
+      {
+        listStableCounterparties: async () => pools,
+        getMany: async (addresses: string[]) =>
+          new Map(pools.filter((p) => addresses.includes(p.address)).map((p) => [p.address, p])),
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    // A replay from before both pools' latest trades: both lie ahead of it.
+    expect(await service.nativeUsdReferencePool(head - 3 * DAY)).toBe("0xref0000000000000000000000000000000000000");
+  });
+
+  it("judges the store's latest state over the read that found it, though the live tail stores a newer reference trade meanwhile", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WALL_MS);
+    // Each read finds the reference 1,000 s of chain time further on.
+    let lastTs = NOW - 2 * DAY;
+    const read = () => {
+      const p = refPool({ lastTs });
+      lastTs += 1_000;
+      return p;
+    };
+    const service = new PriceService(
+      {
+        listStableCounterparties: async () => [read()],
+        getMany: async () => {
+          const p = read();
+          return new Map([[p.address, p]]);
+        },
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    expect(await service.nativeUsdReferencePool(NOW - 3 * DAY)).toBe("0xref0000000000000000000000000000000000000");
+  });
+
   it("keeps the wall clock's reference for a refill of an old trade, whose own time lies more than 900 s behind it", async () => {
     const h = clockHarness(NOW - 60);
     expect(await h.service.nativeUsdReferencePool(NOW - 5 * DAY)).toBe("0xref0000000000000000000000000000000000000");

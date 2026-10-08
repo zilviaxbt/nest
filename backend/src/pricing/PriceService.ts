@@ -662,7 +662,8 @@ export class PriceService {
     return entry.reading;
   }
 
-  private async computeNativeUsd(clock: number): Promise<NativeUsdReading> {
+  /** The reading at `clock`, over `candidates` when the caller has read them (else referencePools()). */
+  private async computeNativeUsd(clock: number, candidates?: readonly Pair[]): Promise<NativeUsdReading> {
     // Reject scam "USDC" pools that invent absurd ETH/USD (we've seen ~$635M/ETH).
     const MIN_ETH_USD = 50;
     const MAX_ETH_USD = 50_000;
@@ -670,7 +671,7 @@ export class PriceService {
 
     let best: { ethUsd: number; depth: number; pool: string } | null = null;
     let ahead = false;
-    for (const pair of await this.referencePools()) {
+    for (const pair of candidates ?? (await this.referencePools())) {
       // Freshness, both ways, against the clock (see the two constants).
       if (clock - pair.lastTs > MAX_REFERENCE_AGE_SEC) continue;
       if (pair.lastTs - clock > MAX_REFERENCE_LEAD_SEC) {
@@ -764,11 +765,39 @@ export class PriceService {
    * time (its stored trades there are the catch-up's). It is never the first
    * judge, because a refill of a days-old swap lies more than 900 s behind the
    * reference's latest trade and would find no pool at all.
+   *
+   * When neither finds one and a trusted candidate's stored state lies more
+   * than 900 s after `atTs`, no reference has traded in the day before the
+   * wall clock, yet `atTs` is older than the store's latest reference trade:
+   * a gap replay or a refill drained while the whole store is more than a
+   * day behind the wall clock (a frozen or resyncing node, the live tail at
+   * its head), as the replays of 09-15..09-22 and 09-25..09-30 were. The
+   * reference is then the pool the wall clock would name were the store
+   * current, judged at the newest stored state among the candidates
+   * (referencePoolAtStoredHead).
    */
   public async nativeUsdReferencePool(atTs?: number): Promise<string | null> {
     const pool = (await this.nativeUsdAt(clockOf(), true)).pool;
     if (pool !== null || !isTradeTime(atTs)) return pool;
-    return (await this.nativeUsdAt(clockOf(atTs), false)).pool;
+    const atTrade = await this.nativeUsdAt(clockOf(atTs), false);
+    if (atTrade.pool !== null || !atTrade.ahead) return atTrade.pool;
+    return this.referencePoolAtStoredHead();
+  }
+
+  /**
+   * The reference judged at the newest last_ts among the trusted candidates,
+   * the time the store itself has reached, by the depth, band and one-day
+   * liveness rules the wall clock applies: a deep pool that stopped trading
+   * more than a day before the store's newest reference trade is not named.
+   * One read of the candidates serves both the clock and the judging, so a
+   * flush that stores a newer reference trade in between cannot leave the
+   * newest candidate more than 900 s ahead of the clock it set.
+   */
+  private async referencePoolAtStoredHead(): Promise<string | null> {
+    const candidates = (await this.referencePools()).filter((p) => this.isReferenceCandidate(p));
+    if (candidates.length === 0) return null;
+    const head = candidates.reduce((newest, p) => Math.max(newest, p.lastTs), candidates[0].lastTs);
+    return (await this.computeNativeUsd(head, candidates)).pool;
   }
 
   public async tokenPriceUsd(token: string): Promise<number | null> {

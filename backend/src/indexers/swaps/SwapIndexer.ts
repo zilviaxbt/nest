@@ -505,8 +505,13 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
    * chunk pays one read. A read that fails fails the flush, as a failed write
    * does, and the kept batch is valued again on the retry. A reference trade
    * a later flush stores counts only for that flush's swaps: one in the next
-   * replay chunk with the same second as this chunk's last swaps, or one still
-   * being dispatched when the live loop's flush took part of this chunk.
+   * replay chunk with the same second as this chunk's last swaps, one still
+   * being dispatched when the live loop's flush took part of this chunk, and
+   * every one in an older range still owed. The replayer drains the newest
+   * range first (GapReplayer's newestGap), so a swap in the first 900 s of a
+   * range whose sample would reach into the range below it, or into a chunk
+   * parked there, is valued from the reference trades stored so far: a
+   * median of fewer than five, or none and no USD.
    */
   private async valueAtTradeRate(pending: PendingSwap[]): Promise<void> {
     const source = this.historicalRates;

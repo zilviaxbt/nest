@@ -336,6 +336,58 @@ describe("SwapIndexer flush of a gap replay: swaps valued at their own time's ET
     expect(q(`SELECT amount_usd FROM swaps WHERE pair = '${REF}'`)).toEqual([{ amount_usd: 2_400 }]);
   });
 
+  it("values a replay drained while the whole store is more than a day behind the wall clock (a frozen or resyncing node) at its own time's rate", async () => {
+    // The live tail sits at the node's head and every row with it, while the
+    // lag gates stay open and the replayer drains on (09-15..09-22, 09-25..09-30).
+    for (const [headAgo, rangeBehindHead] of [
+      [2 * 86_400, 8 * 86_400], // frozen two days; the range ten days back
+      [3 * 86_400, 3_600], // resyncing three days behind; the range an hour behind the head
+    ]) {
+      const head = NOW - headAgo;
+      const start = head - rangeBehindHead;
+      const window = WINDOW.map((e) => ({ ...e, ts: e.ts - T0 + start }));
+      const pools = [
+        { ...REF_TODAY, lastTs: head },
+        { ...TW_TODAY, lastTs: head },
+        { ...QUIET_BEFORE, lastTs: start - 100 },
+        { ...XU_TODAY, lastTs: head },
+      ];
+      const { q, prices } = await ingest(window, { pools });
+      expect(await prices.nativeUsdReferencePool()).toBeNull(); // the wall clock finds no reference
+      expect(q(`SELECT price_usd, amount_usd FROM swaps WHERE pair = '${QUIET}'`)).toEqual([
+        { price_usd: 0.001 * WINDOW_RATE, amount_usd: 0.1 * WINDOW_RATE },
+      ]);
+      expect(q(`SELECT amount_native, amount_usd FROM swaps WHERE pair = '${XU}'`)).toEqual([
+        { amount_native: 250 / WINDOW_RATE, amount_usd: 250 },
+      ]);
+      // The reference trades themselves, each at its own moment's rate.
+      const ref = q(`SELECT amount_usd FROM swaps WHERE pair = '${REF}' ORDER BY block`).map((r) => r.amount_usd as number);
+      expect(ref).toHaveLength(3);
+      expect(ref[0]).toBeCloseTo(2_400, 6);
+      expect(ref[2]).toBeCloseTo(WINDOW_RATE, 6);
+    }
+  });
+
+  it("values the first swaps of a range drained before the older range below it from the reference trades stored so far", async () => {
+    // The replayer drains the newest range first. Range B starts 50 s after
+    // range A, which is still owed: B's swap before B's own first reference
+    // trade finds none and keeps no USD, and the next one a sample without
+    // A's trades. Once A drains, the rate over the final store counts them.
+    const s = await setup();
+    const rangeA = [0, 10, 20, 30, 40].map((d, i) => refTrade(100 + i, T0 + d, BigInt(2_400 + d)));
+    const rangeB = [buyTok(QUIET, 200, T0 + 51), refTrade(201, T0 + 60, 2_600n), buyTok(QUIET, 202, T0 + 61)];
+    for (const range of [rangeB, rangeA]) {
+      for (const e of range) await s.indexer.handleEvent(e);
+      await s.indexer.flush();
+    }
+    const stored = s.q(`SELECT block, amount_usd FROM swaps WHERE pair = '${QUIET}' ORDER BY block`);
+    expect(stored.map((r) => r.block)).toEqual([200, 202]);
+    expect(stored[0].amount_usd).toBeNull();
+    expect(stored[1].amount_usd).toBeCloseTo(0.1 * 2_600, 6);
+    expect(await s.storedRate(T0 + 51)).toBeCloseTo(2_420, 6);
+    expect(await s.storedRate(T0 + 61)).toBeCloseTo(2_430, 6);
+  });
+
   it("gives a WETH pool that has traded since its USD at the rate but no USD price: its row is today's", async () => {
     const { q, pnl } = await ingest(WINDOW);
     expect(q(`SELECT price, price_usd, amount_usd FROM swaps WHERE pair = '${TW}'`)).toEqual([
