@@ -853,11 +853,28 @@ describe("SwapIndexer historical valuation (V4SwapReconciler refills)", () => {
     });
   });
 
-  it("leaves the live path alone: today's pool row and no historical context", async () => {
+  it("dust-checks a live swap against its own post-trade state too, with no historical context", async () => {
+    // getKnown's row is cached with no expiry: a pool first seen at its
+    // Initialize keeps zero reserves there, and one read after a restart keeps
+    // that read's. The swap's own state is what the flush stores for the pool.
     const { indexer, valued } = harness();
     await indexer.handleEvent(v4Swap(10n ** 21n));
+    expect(valued[0].at).toBeUndefined();
+    expect(valued[0].pair).toMatchObject({
+      address: today.address,
+      reserve0: (10n ** 21n).toString(),
+      reserve1: (10n ** 21n).toString(),
+      sqrtPriceX96: Q96.toString(),
+    });
+  });
+
+  it("falls back to the stored pool row for a live swap that reports no active liquidity", async () => {
+    const { indexer, valued, inserted } = harness();
+    await indexer.handleEvent(v4Swap(0n));
+    await indexer.flush();
     expect(valued[0].pair).toBe(today);
     expect(valued[0].at).toBeUndefined();
+    expect(inserted[0]).toMatchObject({ price: 2, priceUsd: 2 });
   });
 
   it("writes a refill with no trade-time reserves (liquidity 0) unpriced rather than unchecked", async () => {

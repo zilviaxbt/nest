@@ -197,7 +197,14 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         ? this.v3Amounts(event)
         : this.v2Amounts(event);
 
-    // The pool as it stood at the trade, for a historical valuation only.
+    // The pool as this trade left it (v4 only), which the valuation's dust
+    // check runs against on the live path and on a refill alike. The live
+    // path cannot use the row getKnown serves instead: it is cached with no
+    // expiry, so a pool initialized while the indexer runs stays at its
+    // Initialize-time zero reserves there (every dust print passed; in review
+    // a 1-wei buy against 1 raw USDG was stored at $1e12), and one first read
+    // after a restart keeps that read's reserves (an honest price after a
+    // move of more than 50x was dropped).
     let tradeTimePair: Pair | null = null;
     if (isV4) {
       // Post-swap state rides on every v4 Swap: price always; virtual reserves
@@ -208,7 +215,7 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         this.toBigInt(event.args.liquidity),
         this.toBigInt(event.args.sqrtPriceX96),
       );
-      if (reserves && at) {
+      if (reserves) {
         tradeTimePair = {
           ...pair,
           reserve0: reserves.reserve0.toString(),
@@ -258,8 +265,9 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       at,
       event.ts,
     );
-    // No trade-time reserves to dust-check the execution price against (only
-    // today's): an unchecked price could set a candle's high/low forever.
+    // A refill with no trade-time reserves to dust-check the execution price
+    // against (only today's): an unchecked price could set a candle's
+    // high/low forever. A live swap without them is checked against the row.
     if (at && !tradeTimePair) valuation = { ...valuation, price: null, priceUsd: null };
 
     const baseIsToken0 = this.baseIsToken0(pair.token0, pair.token1);

@@ -159,6 +159,11 @@ const MAX_REFERENCE_AGE_SEC = 86_400;
  */
 const MAX_REFERENCE_LEAD_SEC = 900;
 
+/** Is `atTs` a usable trade time (finite and positive)? See clockOf. */
+function isTradeTime(atTs?: number): atTs is number {
+  return atTs !== undefined && Number.isFinite(atTs) && atTs > 0;
+}
+
 /**
  * The clock a native/USD reading is judged at, in unix seconds: the trade's
  * block time when one is given, else the wall clock. A missing or
@@ -166,8 +171,7 @@ const MAX_REFERENCE_LEAD_SEC = 900;
  * wall clock, which is the behaviour before trade-time judging existed.
  */
 function clockOf(atTs?: number): number {
-  if (atTs !== undefined && Number.isFinite(atTs) && atTs > 0) return Math.floor(atTs);
-  return Math.floor(Date.now() / 1000);
+  return isTradeTime(atTs) ? Math.floor(atTs) : Math.floor(Date.now() / 1000);
 }
 
 /** One native/USD computation, judged at one clock. */
@@ -175,6 +179,41 @@ interface NativeUsdReading {
   readonly ethUsd: number | null;
   /** The pool the rate came from, lowercased; null when no pool qualified. */
   readonly pool: string | null;
+  /**
+   * A trusted candidate's stored state lay more than MAX_REFERENCE_LEAD_SEC
+   * past the clock. Stored state only moves forward, so a null reading with
+   * this set (a gap replay of an old range) stays null at that clock and is
+   * kept like a value. A null without it (every candidate too old) ends with
+   * the reference's next stored trade; see nativeUsdAt.
+   */
+  readonly ahead: boolean;
+}
+
+/** A kept native/USD reading (see PriceService.nativeUsdReadings). */
+interface KeptNativeUsdReading {
+  readonly clock: number;
+  /** Judged at the wall clock: no trade time was given. */
+  readonly wall: boolean;
+  readonly at: number;
+  readonly reading: Promise<NativeUsdReading>;
+  /** The reading once it has settled; until then it is shared as pending. */
+  settled?: NativeUsdReading;
+}
+
+/**
+ * May the kept reading `k` answer a caller at `clock` (one within the TTL and
+ * the clock slack)? A pending reading, a rate and a null whose reference lies
+ * ahead all may. A null whose reference is merely too old serves only a
+ * wall-clock caller in the same second: the trade that ends it is the
+ * reference's next one, and the ingestion path valuing trades at that clock is
+ * the one that stores it, so its next window must read again. After a
+ * skip-ahead past a day, keeping it for the TTL left ~15 s of the tail (the
+ * whole 400-block warmup) without USD.
+ */
+function servesClock(k: KeptNativeUsdReading, clock: number, wall: boolean): boolean {
+  const r = k.settled;
+  if (!r || r.ethUsd !== null || r.ahead) return true;
+  return wall && k.wall && clock === k.clock;
 }
 
 export interface SwapValuation {
@@ -224,14 +263,12 @@ export class PriceService {
    * clockOf) and serves a caller while it is younger than NATIVE_USD_TTL_MS
    * and the caller's clock is within NATIVE_USD_CLOCK_SLACK_SEC of its own.
    * A pending reading is shared the same way, so concurrent callers at one
-   * clock run a single computation. A null reading is kept like any other:
-   * every replayed swap would otherwise pay its own computation.
+   * clock run a single computation. A null reading whose reference lies ahead
+   * of its clock is kept like any other: every replayed swap would otherwise
+   * pay its own computation. One whose reference is merely too old is not
+   * served to a later window of trades (servesClock).
    */
-  private readonly nativeUsdReadings: Array<{
-    readonly clock: number;
-    readonly at: number;
-    readonly reading: Promise<NativeUsdReading>;
-  }> = [];
+  private readonly nativeUsdReadings: KeptNativeUsdReading[] = [];
 
   /**
    * The trusted reference candidates the stable-anchored query last found,
@@ -534,30 +571,43 @@ export class PriceService {
    * is the wall clock and nothing changes.
    */
   public async getNativeUsd(atTs?: number): Promise<number | null> {
-    return (await this.nativeUsdAt(clockOf(atTs))).ethUsd;
+    return (await this.nativeUsdAt(clockOf(atTs), !isTradeTime(atTs))).ethUsd;
   }
 
   /**
-   * The reading for `clock`: a kept one that is still valid for it, else a new
-   * computation, kept for the callers after this one.
+   * The reading for `clock`: a kept one that may answer it, else a new
+   * computation, kept for the callers after this one. `wall` says the clock
+   * is the wall clock rather than a trade's block time (see servesClock).
    */
-  private nativeUsdAt(clock: number): Promise<NativeUsdReading> {
+  private nativeUsdAt(clock: number, wall: boolean): Promise<NativeUsdReading> {
     const now = Date.now();
     const kept = this.nativeUsdReadings;
     // Newest first, dropping the expired on the way.
     for (let i = kept.length - 1; i >= 0; i--) {
-      if (now - kept[i].at >= NATIVE_USD_TTL_MS) kept.splice(i, 1);
-      else if (Math.abs(clock - kept[i].clock) <= NATIVE_USD_CLOCK_SLACK_SEC) return kept[i].reading;
+      const k = kept[i];
+      if (now - k.at >= NATIVE_USD_TTL_MS) kept.splice(i, 1);
+      else if (Math.abs(clock - k.clock) <= NATIVE_USD_CLOCK_SLACK_SEC && servesClock(k, clock, wall)) {
+        return k.reading;
+      }
     }
-    const entry = { clock, at: now, reading: this.computeNativeUsd(clock) };
+    const entry: KeptNativeUsdReading = { clock, wall, at: now, reading: this.computeNativeUsd(clock) };
     kept.push(entry);
     if (kept.length > NATIVE_USD_READINGS_MAX) kept.shift();
-    // A failed computation is not kept: the next caller retries rather than
-    // being served the rejection for the rest of the TTL.
-    entry.reading.catch(() => {
+    const drop = () => {
       const i = kept.indexOf(entry);
       if (i >= 0) kept.splice(i, 1);
-    });
+    };
+    // Registered before any caller awaits the reading, so this runs first.
+    entry.reading.then(
+      (reading) => {
+        entry.settled = reading;
+        // A trade-time null that only aged out can serve nobody (servesClock).
+        if (!wall && reading.ethUsd === null && !reading.ahead) drop();
+      },
+      // A failed computation is not kept: the next caller retries rather than
+      // being served the rejection for the rest of the TTL.
+      drop,
+    );
     return entry.reading;
   }
 
@@ -568,10 +618,14 @@ export class PriceService {
     const MIN_DEPTH_NATIVE = Math.max(this.minLiquidityNative, 0.05);
 
     let best: { ethUsd: number; depth: number; pool: string } | null = null;
+    let ahead = false;
     for (const pair of await this.referencePools()) {
       // Freshness, both ways, against the clock (see the two constants).
       if (clock - pair.lastTs > MAX_REFERENCE_AGE_SEC) continue;
-      if (pair.lastTs - clock > MAX_REFERENCE_LEAD_SEC) continue;
+      if (pair.lastTs - clock > MAX_REFERENCE_LEAD_SEC) {
+        ahead = true;
+        continue;
+      }
       if (!this.isReferenceCandidate(pair)) continue;
       const stable = this.otherSide(pair, this.wnative);
 
@@ -591,7 +645,7 @@ export class PriceService {
       }
       if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve, pool: pair.address };
     }
-    return { ethUsd: best?.ethUsd ?? null, pool: best?.pool.toLowerCase() ?? null };
+    return { ethUsd: best?.ethUsd ?? null, pool: best?.pool.toLowerCase() ?? null, ahead };
   }
 
   /**
@@ -652,9 +706,18 @@ export class PriceService {
    * when none qualifies). Its stored swaps' native-ratio price is WETH per
    * stable, so 1/price is the native/USD rate at each of its trades — the
    * chain-derived history HistoricalNativeUsd reads.
+   *
+   * Judged at the wall clock. `atTs`, the newest trade time the caller wants
+   * rates for, is only a fallback for when the wall clock finds none: in a
+   * catch-up more than a day behind, the pool that is the reference at that
+   * time (its stored trades there are the catch-up's). It is never the first
+   * judge, because a refill of a days-old swap lies more than 900 s behind the
+   * reference's latest trade and would find no pool at all.
    */
-  public async nativeUsdReferencePool(): Promise<string | null> {
-    return (await this.nativeUsdAt(clockOf())).pool;
+  public async nativeUsdReferencePool(atTs?: number): Promise<string | null> {
+    const pool = (await this.nativeUsdAt(clockOf(), true)).pool;
+    if (pool !== null || !isTradeTime(atTs)) return pool;
+    return (await this.nativeUsdAt(clockOf(atTs), false)).pool;
   }
 
   public async tokenPriceUsd(token: string): Promise<number | null> {
@@ -742,6 +805,8 @@ export class PriceService {
    * The `pair` row may arrive via PairService's ~5s cache with reserves from a
    * previous batch flush — fine here: FACTOR=50 is a 50x band, and no real pool
    * moves anywhere near that in 5 seconds. The check targets 100x+ artifacts.
+   * A v4 swap brings the pool as that swap left it instead (SwapIndexer), since
+   * the cached v4 row never expires.
    */
   private async priceNearReserveRatio(pair: Pair, quoteToken: string, price: number): Promise<boolean> {
     const FACTOR = 50;
@@ -759,9 +824,10 @@ export class PriceService {
 
   /**
    * Value a swap: execution price of the non-native token and traded volume.
-   * Without `at` it is valued at the pool as currently stored, at the rate
-   * whose reference is fresh at `tradeTs`, the trade's block time (see
-   * getNativeUsd; omitted, the wall clock). With `at` (a refill of an old
+   * Without `at` it is valued at the pool the caller passes (as stored, or
+   * for a v4 swap as that swap left it), at the rate whose reference is fresh
+   * at `tradeTs`, the trade's block time (see getNativeUsd; omitted, the wall
+   * clock). With `at` (a refill of an old
    * swap) nothing current may leak in: the rate is `at.ethUsd`, the dust check
    * runs against the trade-time reserves the caller put on `pair`, and a
    * non-native pair gets no routed native/USD amount, because routing it
@@ -807,7 +873,12 @@ export class PriceService {
       };
     }
 
-    // Non-native pair: value via the other side's native price when available.
+    // Non-native pair quoted in a stablecoin known by address: valued from its leg.
+    if (this.referenceStables.has(pair.token1) || this.referenceStables.has(pair.token0)) {
+      return this.valueStableQuoted(pair, amount0In, amount1In, amount0Out, amount1Out, ethUsd);
+    }
+
+    // Any other non-native pair: value via the other side's native price when available.
     const t0Adj = rawToNumber(sum(amount0In, amount0Out), await this.decimals(pair.token0));
     const t1Adj = rawToNumber(sum(amount1In, amount1Out), await this.decimals(pair.token1));
     // "price" here is token0 priced in token1 (execution ratio): how much
@@ -816,10 +887,16 @@ export class PriceService {
     // (t0Adj / t1Adj = token1 priced in token0), which flipped every non-WETH
     // pair's candles/price direction.
     const price = t0Adj > 0 ? t1Adj / t0Adj : null;
-    if (this.referenceStables.has(pair.token1) || this.referenceStables.has(pair.token0)) {
-      return this.valueStableQuoted(pair, t0Adj, t1Adj, price, ethUsd);
-    }
     if (at) return { price, priceUsd: null, amountNative: null, amountUsd: null };
+    // The walk prices a stablecoin at the WALL-clock rate (stablePriceNative).
+    // In a catch-up more than a day behind that rate is missing while the
+    // trade's own is not: the walk then skips every route through a
+    // stablecoin, its next-deepest route can be junk, and the trade's rate
+    // would store that junk as USD (with no rate at all, none was stored).
+    // Such a swap gets no native or USD amount, as a refill of this pair does.
+    if (ethUsd !== null && (await this.getNativeUsd()) === null) {
+      return { price, priceUsd: null, amountNative: null, amountUsd: null };
+    }
 
     const price1Native = await this.tokenPriceNative(pair.token1);
     const price0Native = await this.tokenPriceNative(pair.token0);
@@ -841,6 +918,13 @@ export class PriceService {
    * valued from that leg. Routing the stable through the pool graph instead
    * stored 91% of USDG-as-token1 swaps more than 10x high (one 13.68-USDG buy
    * at $16.9B, 2026-10-06).
+   *  - A leg is a side's NET movement, what the trader moved. V3 and v4
+   *    amounts move each token one way only; a v2 swap can send a token in
+   *    and take it out in the same call (a flash round trip), and summing the
+   *    two counts the borrowed amount as traded: a sale of 4,000 X for
+   *    10,000 USDG that round-trips another 245,000 through the pair read as
+   *    $500,000 at 50x the price, inside the band, and Top Traders realized
+   *    $490,000 of PnL on it.
    *  - amountUsd is the stable leg at $1 a unit. It needs no native/USD rate,
    *    so these pools keep their USD through a catch-up that has none.
    *  - amountNative is that leg over `ethUsd` (the live rate, or the trade's
@@ -853,18 +937,22 @@ export class PriceService {
    *    sides, token1 quotes. A zero leg on either side prices nothing. The
    *    price must pass the 50x reserve-ratio band the WETH branch applies,
    *    and nothing more: no depth or fee floor, as for a WETH pool.
-   *  - price, the token1-per-token0 ratio, is unchanged.
+   *  - price is the token1-per-token0 ratio, of these same net legs.
    * A stable whose token row is not indexed yet has no decimals to read its
    * leg with (the 18 fallback would misstate 6-decimal USDG by 10^12), so the
    * swap stays unpriced, as NftSaleNormalizer leaves such a sale.
    */
   private async valueStableQuoted(
     pair: Pair,
-    t0Adj: number,
-    t1Adj: number,
-    price: number | null,
+    amount0In: string,
+    amount1In: string,
+    amount0Out: string,
+    amount1Out: string,
     ethUsd: number | null,
   ): Promise<SwapValuation> {
+    const t0Adj = rawToNumber(net(amount0In, amount0Out), await this.decimals(pair.token0));
+    const t1Adj = rawToNumber(net(amount1In, amount1Out), await this.decimals(pair.token1));
+    const price = t0Adj > 0 ? t1Adj / t0Adj : null;
     const quoteIsToken1 = this.referenceStables.has(pair.token1);
     const stable = quoteIsToken1 ? pair.token1 : pair.token0;
     if (!(await this.tokenMeta(stable))) return { price, priceUsd: null, amountNative: null, amountUsd: null };
@@ -886,6 +974,16 @@ export class PriceService {
 function sum(a: string, b: string): string {
   try {
     return (BigInt(a) + BigInt(b)).toString();
+  } catch {
+    return "0";
+  }
+}
+
+/** |in − out| of two non-negative integer decimal strings: a side's net movement. */
+function net(amountIn: string, amountOut: string): string {
+  try {
+    const d = BigInt(amountIn) - BigInt(amountOut);
+    return (d < 0n ? -d : d).toString();
   } catch {
     return "0";
   }

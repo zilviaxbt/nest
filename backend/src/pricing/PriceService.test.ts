@@ -942,10 +942,62 @@ describe("PriceService native/USD judged at the trade's block time (b1)", () => 
     expect(h.readings()).toBe(2);
   });
 
-  it("keeps a null reading too, so a replayed range pays one reading rather than one per swap", async () => {
+  it("keeps a null reading whose reference lies ahead, so a replayed range pays one reading rather than one per swap", async () => {
     const h = clockHarness(NOW - 60);
     for (let i = 0; i < 60; i++) expect(await h.service.getNativeUsd(NOW - 2 * DAY + i)).toBeNull();
     expect(h.readings()).toBe(1);
+  });
+
+  it("prices the window after a skip-ahead past a day as soon as the reference's first new trade is stored", async () => {
+    // The reference last traded six days ago, before the range the live tail skipped.
+    const h = clockHarness(NOW - 6 * DAY);
+    // Window 1 of the warmup, 40 s behind the wall clock: no rate, rightly, at either clock.
+    expect(await h.service.getNativeUsd(NOW - 40)).toBeNull();
+    expect(await h.service.getNativeUsd()).toBeNull();
+    // Window 1's flush stores the reference's first trade after the gap.
+    h.trade(25_000n, NOW - 39);
+    // The same block time again (the next window can start inside the same second).
+    expect(await h.service.getNativeUsd(NOW - 40)).toBe(2500);
+    // Window 2, ten chain seconds and one wall second later, and the wall clock with it.
+    vi.setSystemTime(WALL_MS + 1_000);
+    expect(await h.service.getNativeUsd(NOW - 30)).toBe(2500);
+    expect(await h.service.getNativeUsd()).toBe(2500);
+    expect(await h.service.nativeUsdReferencePool()).toBe("0xref0000000000000000000000000000000000000");
+  });
+
+  it("keeps a wall-clock null whose reference is a day old for its own second, and reads again the next", async () => {
+    // A catch-up three days behind: the wall clock finds no reference for its whole length.
+    const h = clockHarness(NOW - 3 * DAY - 10);
+    for (let i = 0; i < 50; i++) expect(await h.service.getNativeUsd()).toBeNull();
+    expect(h.readings()).toBe(1);
+    // The catch-up reaches the tip: the reference's latest stored trade is current again.
+    h.trade(25_000n, NOW - 5);
+    expect(await h.service.getNativeUsd()).toBeNull(); // still the same second
+    vi.setSystemTime(WALL_MS + 1_000);
+    expect(await h.service.getNativeUsd()).toBe(2500);
+    expect(await h.service.nativeUsdReferencePool()).toBe("0xref0000000000000000000000000000000000000");
+  });
+
+  it("never serves a trade-time caller a null whose reference only aged out", async () => {
+    const h = clockHarness(NOW - 3 * DAY - 10);
+    expect(await h.service.getNativeUsd()).toBeNull();
+    h.trade(25_000n, NOW - 20);
+    // The live tail, 15 s behind the wall clock, inside that null's clock slack.
+    expect(await h.service.getNativeUsd(NOW - 15)).toBe(2500);
+  });
+
+  it("names the reference fresh at the newest trade time asked for when the wall clock finds none", async () => {
+    const trade = NOW - 3 * DAY;
+    const h = clockHarness(trade - 10); // a catch-up three days behind
+    expect(await h.service.nativeUsdReferencePool()).toBeNull();
+    expect(await h.service.nativeUsdReferencePool(trade)).toBe("0xref0000000000000000000000000000000000000");
+    // Nothing fresh at that time either: still none.
+    expect(await clockHarness(trade - 2 * DAY).service.nativeUsdReferencePool(trade)).toBeNull();
+  });
+
+  it("keeps the wall clock's reference for a refill of an old trade, whose own time lies more than 900 s behind it", async () => {
+    const h = clockHarness(NOW - 60);
+    expect(await h.service.nativeUsdReferencePool(NOW - 5 * DAY)).toBe("0xref0000000000000000000000000000000000000");
   });
 
   it("does not keep a failed reading: the next caller retries", async () => {
@@ -1166,6 +1218,27 @@ describe("PriceService.valueSwap on a pool quoted in a stablecoin known by addre
     expect(v).toEqual({ price: 250, priceUsd: null, amountNative: 10, amountUsd: 25_000 });
   });
 
+  it("values a v2 swap that sends the stable both in and out at the net leg, not the round trip", async () => {
+    // 1,000,000 X against 2,500,000 USDG: 2.5 USDG per X.
+    const deep = poolOf("0xpxd0000000000000000000000000000000000000", XTOK, KNOWN_USDG, 1_000_000n * E18, 2_500_000n * E6);
+    const { service } = stableHarness();
+    // A sell of 4,000 X that borrows 255,000 USDG from the pair and pays 245,000
+    // back in its callback: the trader took 10,000 USDG. Summed, the legs read
+    // as a $500,000 sale at 125 USDG per X, inside the 50x band.
+    const sell = await service.valueSwap(
+      deep,
+      (4_000n * E18).toString(),
+      (245_000n * E6).toString(),
+      "0",
+      (255_000n * E6).toString(),
+    );
+    expect(sell).toEqual({ price: 2.5, priceUsd: 2.5, amountNative: 4, amountUsd: 10_000 });
+    // A bare flash loan of 1,000,000 USDG, repaid with its fee: no X moved, so
+    // no price, and the only USD that changed hands is the fee.
+    const loan = await service.valueSwap(deep, "0", (1_003_000n * E6).toString(), "0", (1_000_000n * E6).toString());
+    expect(loan).toEqual({ price: null, priceUsd: null, amountNative: 1.2, amountUsd: 3_000 });
+  });
+
   it("leaves a stable whose token row is not indexed yet unpriced rather than read it at 18 decimals", async () => {
     const service = new PriceService(
       { listStableCounterparties: async () => [refPool()], listByToken: async () => [] } as never,
@@ -1243,5 +1316,55 @@ describe("PriceService route walk: a stablecoin known by address ends a route th
     const liq = await service.pairLiquidity(xUsdg());
     expect(liq.native).toBeCloseTo(20, 9);
     expect(liq.usd).toBeCloseTo(50_000, 6);
+  });
+});
+
+describe("PriceService.valueSwap on a pool with neither WETH nor a stable, in a catch-up more than a day behind", () => {
+  const ZTOK = "0x3333000000000000000000000000000000000000";
+  const DAY = 86_400;
+  /**
+   * Z's deepest route is its USDG pool (1 USDG per Z, 40 WETH deep); its next
+   * one is junk (a JUNK pool claiming 20 WETH per Z, 20 WETH deep). The swap is
+   * on X/Z, so its native amount comes from the walk's price of Z.
+   */
+  function catchUp(refLastTs: number) {
+    const graph = [
+      poolOf("0xpzu0000000000000000000000000000000000000", ZTOK, KNOWN_USDG, 100_000n * E18, 100_000n * E6),
+      poolOf("0xpjw0000000000000000000000000000000000000", JUNK, WETH, 1_000_000n * E18, 1_000n * E18),
+      poolOf("0xpjz0000000000000000000000000000000000000", JUNK, ZTOK, 20_000n * E18, 1n * E18),
+    ];
+    const tokens = [...STABLE_SUITE_TOKENS, token(ZTOK, "ZZZ", 18)];
+    const reference = [refPool({ lastTs: refLastTs })];
+    return new PriceService(
+      {
+        listByToken: async (address: string) => graph.filter((p) => p.token0 === address || p.token1 === address),
+        listStableCounterparties: async () => reference,
+        getMany: async () => new Map(reference.map((p) => [p.address, p])),
+      } as never,
+      { get: async (address: string) => tokens.find((t) => t.address === address) } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+  }
+  const xZ = poolOf("0xpxz0000000000000000000000000000000000000", XTOK, ZTOK, 1_000_000n * E18, 1_000_000n * E18);
+  /** 100 Z in, 100 X out: a $100 trade at Z's honest $1. */
+  const SWAP = ["0", (100n * E18).toString(), (100n * E18).toString(), "0"] as const;
+
+  it("values the swap through Z's USDG route when both clocks find the reference", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const v = await catchUp(now - 60).valueSwap(xZ, ...SWAP, undefined, now - 5);
+    expect(v.amountNative).toBeCloseTo(0.04, 12);
+    expect(v.amountUsd).toBeCloseTo(100, 9);
+  });
+
+  it("stores no native or USD amount when only the trade's clock finds the reference", async () => {
+    // The walk prices USDG at the wall-clock rate, which a catch-up three days
+    // behind does not have, so it fell to the junk route: 2,000 WETH, $5,000,000.
+    const trade = Math.floor(Date.now() / 1000) - 3 * DAY;
+    expect(await catchUp(trade - 10).valueSwap(xZ, ...SWAP, undefined, trade)).toEqual({
+      price: 1,
+      priceUsd: null,
+      amountNative: null,
+      amountUsd: null,
+    });
   });
 });

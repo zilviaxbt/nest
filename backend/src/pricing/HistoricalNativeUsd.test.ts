@@ -93,4 +93,21 @@ describe("HistoricalNativeUsd", () => {
     const none = await history([refTrade(1_000, 2000)], null);
     expect([...(await none.ratesAt([1_000, 1_005])).values()]).toEqual([null, null]);
   });
+
+  it("asks for the reference pool at the newest moment it prices", async () => {
+    const env = makeEnv();
+    await env.repos.swaps.insertMany([refTrade(1_000, 2000)]);
+    const asked: Array<number | undefined> = [];
+    const h = new HistoricalNativeUsd({
+      // PriceService judges the pool at the wall clock and falls back to this
+      // time when the wall clock finds none (a catch-up more than a day behind).
+      referencePool: async (atTs?: number) => {
+        asked.push(atTs);
+        return REF;
+      },
+      swaps: env.repos.swaps,
+    });
+    expect((await h.ratesAt([1_010, 1_005])).get(1_010)).toBeCloseTo(2000, 6);
+    expect(asked).toEqual([1_010]);
+  });
 });
