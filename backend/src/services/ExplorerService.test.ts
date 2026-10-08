@@ -5,7 +5,7 @@ import { fakeClient, makeEnv, topic, uint } from "../test/kit";
 import { CoreIndexer, META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { RelationshipAggregator } from "../indexers/core/RelationshipAggregator";
 import { TRANSFER_TOPIC } from "../indexers/core/decode";
-import { ExplorerService } from "./ExplorerService";
+import { ExplorerService, parseTransactionCursor } from "./ExplorerService";
 import { LabelService } from "./LabelService";
 
 const WALLET_A = "0x1111111111111111111111111111111111111111";
@@ -89,7 +89,7 @@ async function setup(prices?: import("../pricing").PriceService) {
   });
   await env.repos.tokenListings.replaceAll([{
     address: TOKEN, primaryPool: POOL, volume24hUsd: 0, volume24hNative: 0, txns24h: 0,
-    priceChange24h: null, liquidityUsd: 1_000, pairCount: 1, lastTs: 0, updatedAt: 0,
+    priceChange24h: null, liquidityUsd: 1_000, liquidityNative: null, pairCount: 1, lastTs: 0, updatedAt: 0,
   }]);
 
   const labels = new LabelService(env.explorer, env.repos.tokens, env.repos.pairs, env.repos.launches, 4663);
@@ -409,6 +409,51 @@ describe("ExplorerService", () => {
     expect(token?.deploymentTx).toBe("0xcreate");
     expect(token?.creationBlock).toBe(49);
     expect(token?.creationTs).toBe(1_699_999_000);
+  });
+
+  it("emits and follows composite transaction cursors without dropping the rest of a block", async () => {
+    await ctx.env.explorer.transactions.upsertMany([
+      ...Array.from({ length: 4 }, (_, txIndex) => selfTx({ hash: `0xnew${txIndex}`, blockNumber: 60, txIndex,
+        to: txIndex === 1 ? WALLET_A : WALLET_B })), selfTx({ hash: "0xolder", blockNumber: 59 }),
+    ]);
+    for (const read of [
+      (cursor?: string) => ctx.service.listTransactions(2, cursor),
+      (cursor?: string) => ctx.service.addressTransactions(WALLET_A, "all", 2, cursor),
+    ]) {
+      const first = await read();
+      expect(first.cursor).toBe(60);
+      expect(first.nextCursor).toBe("60:2");
+      const hashes: string[] = [];
+      let cursor: string | undefined;
+      for (let i = 0; i < 10; i++) {
+        const page = await read(cursor);
+        hashes.push(...page.items.map(t => t.hash));
+        cursor = page.nextCursor;
+        if (!cursor) break;
+      }
+      expect(hashes).toEqual(["0xnew3", "0xnew2", "0xnew1", "0xnew0", "0xolder", "0xtxa"]);
+    }
+    expect((await ctx.service.listTransactions(2, 60)).items.map(t => t.hash)).toEqual(["0xolder", "0xtxa"]);
+    expect(parseTransactionCursor("60:0")).toEqual({ block: 60, txIndex: 0 });
+    expect(parseTransactionCursor(0.5)).toBeUndefined();
+  });
+
+  it("emits and follows composite address-transfer cursors", async () => {
+    await ctx.env.explorer.tokenTransfers.insertMany(Array.from({ length: 4 }, (_, logIndex) => ({
+      chainId: 4663, txHash: `0xnewtransfer${logIndex}`, logIndex, blockNumber: 60, ts: 1_700_000_000,
+      token: TOKEN, from: WALLET_A, to: logIndex === 1 ? WALLET_A : WALLET_B, amount: "1", decimals: 18,
+      symbol: "TKN", name: "Test Token", isMint: 0, isBurn: 0,
+    })));
+    const first = await ctx.service.addressTransfers(WALLET_A, 2);
+    expect(first.cursor).toBe(60);
+    expect(first.nextCursor).toBe("60:2");
+    const second = await ctx.service.addressTransfers(WALLET_A, 2, first.nextCursor);
+    expect(second.items.map(t => t.logIndex)).toEqual([1, 0]);
+    expect(second.nextCursor).toBe("60:0");
+    const third = await ctx.service.addressTransfers(WALLET_A, 2, second.nextCursor);
+    expect(third.items.map(t => t.txHash)).toEqual(["0xtxa"]);
+    expect(third.nextCursor).toBeUndefined();
+    expect((await ctx.service.addressTransfers(WALLET_A, 2, 60)).items.map(t => t.txHash)).toEqual(["0xtxa"]);
   });
 
   it("returns a self-transfer exactly once from addressTransactions('all')", async () => {

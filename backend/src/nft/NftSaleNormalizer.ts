@@ -1,8 +1,10 @@
 import type { ILifecycle, ILogger, ITokenRepository } from "../interfaces";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
-import type { NftStandard, StoredNftSale, StoredTransaction } from "../types";
+import type { NftStandard, StoredLog, StoredNftSale, StoredTransaction } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
+import type { IHistoricalNativeUsd } from "../pricing/HistoricalNativeUsd";
+import { stablecoinsByAddress } from "../pricing/PriceService";
 import {
   allFillTopics,
   isSettlementContract,
@@ -17,11 +19,13 @@ import type { DecodedNftFillLeg } from "./types";
  */
 export const META_NFT_SALES_BLOCK = "explorer:nft_sales_block";
 
-/** Minimal pricing seam (PriceService in production; a stub in tests). */
-export interface INativeTokenPricer {
-  /** Spot price of `token` in native units, or null when unpriceable. WETH = 1. */
-  tokenPriceNative(token: string): Promise<number | null>;
-}
+/**
+ * The normalizer's only pricing input: the native/USD rate in force at past
+ * moments (HistoricalNativeUsd in production, a stub in tests). It values
+ * stablecoin-priced sales at their block time. There is deliberately no
+ * token-price seam: see valueNative.
+ */
+export type INftSaleRates = Pick<IHistoricalNativeUsd, "ratesAt">;
 
 export interface NftSaleNormalizerConfig {
   /** Kill switch (EXPLORER_NFT_MARKET_ENABLED). */
@@ -34,7 +38,80 @@ export interface NftSaleNormalizerConfig {
   readonly idleMs: number;
   /** Wrapped-native address (WETH) — the 1:1 currency and the fallback payment probe. */
   readonly wrappedNative: string;
+  /**
+   * Operator-configured stablecoin addresses (STABLECOIN_ADDRESSES). Together
+   * with KNOWN_STABLECOIN_ADDRESSES they are the ERC-20s a sale is valued in.
+   */
+  readonly stablecoins: readonly string[];
 }
+
+/** Optional collaborators, injectable for tests. */
+export interface NftSaleNormalizerOptions {
+  /** Wall clock (ms) for the rate-limited provenance line. */
+  readonly clock?: () => number;
+  /**
+   * The DEX live watermark (dex_meta lastProcessedBlock). The DEX pipeline has
+   * stored every swap at or below it, apart from the ranges it skipped and
+   * left to GapReplayer. A stablecoin sale past it waits (stableRateHorizon).
+   * Absent, nothing waits.
+   */
+  readonly dexWatermark?: () => Promise<number | undefined>;
+}
+
+/**
+ * How far the DEX live watermark may trail the explorer's while a stablecoin
+ * sale still waits for it (stableRateHorizon). A healthy DEX tail runs 280-700
+ * blocks behind head, and LogPoller skips ahead, leaving the skipped range to
+ * GapReplayer, once its cursor is more than MAX_LIVE_CATCHUP_BLOCKS (1,500)
+ * behind head - CONFIRMATIONS (40 by default). A watermark further behind than
+ * this belongs to a tail that has stopped or is about to skip, so waiting would
+ * hold the sales tape without bringing those trades any sooner.
+ */
+export const STABLE_RATE_WAIT_MAX_LAG_BLOCKS = 2_000;
+
+/**
+ * Venue-pass provenance rejections. Counted in memory only: they surface on
+ * the chunk debug line and a rate-limited info line, never as rows.
+ */
+export interface NftProvenanceCounts {
+  /** Logs carrying a registered fill topic from an emitter the venue does not list. */
+  foreignEmitterLogs: number;
+  /**
+   * Decoded legs without same-tx NFT movement evidence: dropped, never
+   * relabeled. The two halves of a third-party match are joined into one sale
+   * instead (joinThirdPartyMatches) and are not counted.
+   */
+  rejectedLegs: number;
+  /**
+   * Of rejectedLegs: legs whose event names one address as buyer AND seller.
+   * That is the seller's mirror order when a bid is accepted through Seaport's
+   * matchAdvancedOrders (the match recipient is the seller, so the mirror
+   * listing decodes seller -> seller); the bidder's own order carries the sale.
+   * Expected traffic: 984 of 23,455 Seaport legs in the day to 2026-10-07 17:17Z.
+   */
+  selfTradeLegs: number;
+  /** Latest tx with a foreign-emitter fill log. */
+  sampleForeignEmitterTx: string | null;
+  /** Latest tx with a rejected leg that is not a self-trade. */
+  sampleRejectedLegTx: string | null;
+}
+
+/** One chunk's outcome: processChunk's result and the chunk debug line's fields. */
+export interface NftSaleChunkResult extends NftProvenanceCounts {
+  /** nft_sales rows inserted (a replay inserts none). */
+  inserted: number;
+}
+
+/** One block range normalized in memory: what processChunk inserts, nothing written yet. */
+interface PlannedChunk {
+  rows: StoredNftSale[];
+  provenance: NftProvenanceCounts;
+  /** Blocks of the range's stablecoin-priced sales, which are valued from the DEX's stored trades. */
+  stableBlocks: number[];
+}
+
+/** At most one provenance info line per this window; the process totals ride it. */
+export const PROVENANCE_LOG_EVERY_MS = 10 * 60_000;
 
 /** Unified per-transfer leg shape the fallback matcher works over. */
 interface TransferLeg {
@@ -51,6 +128,14 @@ interface TransferLeg {
   to: string;
 }
 
+/** A decoded venue leg with the fill log, venue slug and sale kind it came from. */
+interface VenueFill {
+  log: StoredLog;
+  venue: string;
+  kind: StoredNftSale["kind"];
+  leg: DecodedNftFillLeg;
+}
+
 const BURN = new Set([ZERO_ADDRESS, DEAD_ADDRESS]);
 
 /**
@@ -60,12 +145,29 @@ const BURN = new Set([ZERO_ADDRESS, DEAD_ADDRESS]);
  * 2026-08-21 lesson). Lifecycle shape follows NftBackfiller: staggered start,
  * cancellable sleeps, tests drive runOnce()/processChunk directly.
  *
- * Per chunk [from, to] (own watermark, clamped behind the explorer's):
- *  1. VENUE PASS — pull stored logs by the registry's fillTopics, decode each
- *     through its venue's decoder, join nft_transfers on tx_hash for item legs
- *     the event lacks (and to patch zero-address parties), value the payment
- *     (native/WETH 1:1, other ERC-20s via the pricer, else NULL and kept), and
- *     insert one nft_sales row per NFT leg.
+ * Per chunk [from, to] (own watermark, clamped behind the explorer's, and
+ * ending before a stablecoin sale the DEX has not stored the block of yet;
+ * see stableRateHorizon):
+ *  1. VENUE PASS — pull stored logs by the registry's fillTopics and keep only
+ *     those EMITTED BY the venue's registered settlementContracts: anyone can
+ *     emit a look-alike fill event from their own contract, only the venue's
+ *     code emits from its address. Decode each through its venue's decoder.
+ *     Every decoded leg must be backed by NFT movement in the SAME tx: a stored
+ *     nft_transfers / nft_1155_transfers row of the same token and standard,
+ *     carrying at least the leg's quantity, that leaves the event's seller and
+ *     reaches its buyer (one transfer, or two hops through a router).
+ *     Zero-address parties are patched from that evidence (provenLeg). A leg
+ *     without it is DROPPED, not relabeled, with one exception: the two halves
+ *     of a third-party match (seller -> match caller, caller -> bidder, while
+ *     the token moved seller -> bidder) are joined into one proven sale
+ *     (joinThirdPartyMatches). A tx with no proven or joined leg stays
+ *     unclaimed, and the fallback never turns a tx sent to a settlement
+ *     contract into a sale. Events that carry no items join the tx's transfers
+ *     that agree with their known parties. Rejections are counted in memory
+ *     (chunk debug line plus a rate-limited info line), never written. Value
+ *     the payment (native/WETH 1:1; a stablecoin known by address at the
+ *     native/USD rate in force at its block; any other currency NULL and
+ *     kept), and insert one nft_sales row per NFT leg.
  *  2. FALLBACK MATCHER — over the same chunk's nft transfers not claimed by a
  *     venue: mints (from = 0x0) become kind='mint' with the tx value as price;
  *     transfers between distinct EOAs mediated by an unknown contract, whose
@@ -79,15 +181,37 @@ export class NftSaleNormalizer implements ILifecycle {
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
   private sleeper?: ReturnType<typeof setTimeout>;
+  private readonly clock: () => number;
+  /** Process-lifetime provenance totals (in memory, never persisted). */
+  private readonly provenance: NftProvenanceCounts = emptyProvenance();
+  /** Rejection total as of the last provenance info line, and when it went out. */
+  private provenanceReported = 0;
+  private provenanceReportedAt = Number.NEGATIVE_INFINITY;
+  /** Lowercased wrapped-native address (empty when unconfigured). */
+  private readonly wrappedNative: string;
+  /** Stablecoins known by address: KNOWN_STABLECOIN_ADDRESSES ∪ config.stablecoins. */
+  private readonly stablecoins: ReadonlySet<string>;
+  /** Indexed decimals per stablecoin. A miss is not cached, so a token indexed later still resolves. */
+  private readonly stableDecimals = new Map<string, number>();
+  private readonly dexWatermark?: () => Promise<number | undefined>;
+  /** The block of the stablecoin sale the normalizer is waiting at, so a wait re-reads no logs. */
+  private waitingAt: number | null = null;
+  /** While the DEX tail is too far behind to wait for (logged once each way). */
+  private dexTailOutOfReach = false;
 
   constructor(
     private readonly repos: IExplorerRepositories,
-    private readonly pricer: INativeTokenPricer,
+    private readonly rates: INftSaleRates,
     private readonly tokens: ITokenRepository,
     private readonly config: NftSaleNormalizerConfig,
     logger: ILogger,
+    options: NftSaleNormalizerOptions = {},
   ) {
     this.logger = logger.child("nft-sales");
+    this.clock = options.clock ?? Date.now;
+    this.dexWatermark = options.dexWatermark;
+    this.wrappedNative = config.wrappedNative.toLowerCase();
+    this.stablecoins = stablecoinsByAddress(config.stablecoins);
   }
 
   public async start(): Promise<void> {
@@ -147,18 +271,117 @@ export class NftSaleNormalizer implements ILifecycle {
     if (wm >= last) return false; // clamped behind the explorer watermark
 
     const from = wm + 1;
-    const to = Math.min(last, wm + Math.max(1, this.config.chunkBlocks));
-    const inserted = await this.processChunk(from, to);
+    // Read at most once a round, and only when a stablecoin sale needs it.
+    let horizon: number | null | undefined;
+    const rateHorizon = async (): Promise<number | null> => {
+      if (horizon === undefined) horizon = await this.stableRateHorizon(last);
+      return horizon;
+    };
+    if (this.waitingAt === from) {
+      const h = await rateHorizon();
+      if (h !== null && h < from) return false; // the DEX has not stored that sale's block yet
+    }
+    let to = Math.min(last, wm + Math.max(1, this.config.chunkBlocks));
+    let chunk = await this.planChunk(from, to);
+    let wait: number | null = null;
+    if (chunk.stableBlocks.length > 0) {
+      const h = await rateHorizon();
+      if (h !== null) wait = firstBlockAbove(chunk.stableBlocks, h);
+    }
+    this.waitingAt = wait;
+    if (wait !== null) {
+      // Normalize up to the block before that sale and wait there, so the
+      // tape stays in block order (NftStatsJob picks up new sales by block).
+      if (wait === from) return false;
+      to = wait - 1;
+      chunk = await this.planChunk(from, to);
+    }
+    const inserted = await this.repos.nftMarket.insertSales(chunk.rows);
     // SUCCESS-ONLY watermark: reached only when every read/insert above landed.
     await this.repos.meta.setNumber(META_NFT_SALES_BLOCK, to);
-    if (inserted > 0) {
-      this.logger.debug("NFT sales chunk normalized", { from, to, inserted });
+    // Totals grow only past the watermark, so a failed chunk's replay never
+    // counts its rejections twice.
+    const counts = chunk.provenance;
+    addProvenance(this.provenance, counts);
+    if (inserted > 0 || counts.foreignEmitterLogs > 0 || counts.rejectedLegs > 0) {
+      this.logger.debug("NFT sales chunk normalized", {
+        from,
+        to,
+        inserted,
+        foreignEmitterLogs: counts.foreignEmitterLogs,
+        rejectedLegs: counts.rejectedLegs,
+        selfTradeLegs: counts.selfTradeLegs,
+      });
     }
+    this.maybeReportProvenance();
     return true;
   }
 
-  /** Normalize one block range. Public for tests; throws on failure (watermark held). */
-  public async processChunk(from: number, to: number): Promise<number> {
+  /**
+   * The highest block whose stablecoin sales may be valued now, or null when
+   * none needs to wait. A stablecoin sale is valued from the reference pool's
+   * trades the DEX has stored, and the DEX stores a block's trades when its
+   * live watermark passes it, which on the box trailed the explorer's by
+   * 420-450 blocks (about 45 s) on 2026-10-07. Valued earlier, the sale would
+   * miss its block's latest trades, or have none within 900 s and be stored
+   * unpriced, and the normalizer never revisits a row it inserted. So it waits
+   * for that watermark, unless there is none to read or the DEX tail is more
+   * than STABLE_RATE_WAIT_MAX_LAG_BLOCKS behind the explorer. Sales valued
+   * then, and sales in a range the DEX skipped, are valued from the trades it
+   * has (unpriced with none within 900 s); scripts/repair-nft-usdg-prices.mjs
+   * re-values them once GapReplayer has stored the range.
+   */
+  private async stableRateHorizon(explorerLast: number): Promise<number | null> {
+    if (!this.dexWatermark) return null;
+    const dexLast = await this.dexWatermark();
+    if (dexLast === undefined) return null;
+    const behind = explorerLast - dexLast;
+    if (behind > STABLE_RATE_WAIT_MAX_LAG_BLOCKS) {
+      if (!this.dexTailOutOfReach) {
+        this.dexTailOutOfReach = true;
+        this.logger.warn(
+          "DEX tail too far behind to wait for: stablecoin NFT sales past its watermark are valued from the " +
+            "trades it has stored, unpriced without one in the 900 s before them; " +
+            "scripts/repair-nft-usdg-prices.mjs re-values them once GapReplayer has stored the range",
+          { dexLastBlock: dexLast, explorerLastBlock: explorerLast, behind },
+        );
+      }
+      return null;
+    }
+    if (this.dexTailOutOfReach) {
+      this.dexTailOutOfReach = false;
+      this.logger.info("DEX tail back within reach: stablecoin NFT sales wait for its watermark again", {
+        dexLastBlock: dexLast,
+        behind,
+      });
+    }
+    return dexLast;
+  }
+
+  /**
+   * At most one info line per PROVENANCE_LOG_EVERY_MS, and only once a
+   * rejection has landed since the previous line: the process totals plus the
+   * latest offending tx of each kind, so dropped fills are never silent.
+   */
+  private maybeReportProvenance(): void {
+    const totals = this.provenance;
+    const rejections = totals.foreignEmitterLogs + totals.rejectedLegs;
+    if (rejections === this.provenanceReported) return;
+    const now = this.clock();
+    if (now - this.provenanceReportedAt < PROVENANCE_LOG_EVERY_MS) return;
+    this.provenanceReported = rejections;
+    this.provenanceReportedAt = now;
+    this.logger.info("NFT venue fills dropped by the provenance rules (process totals)", { ...totals });
+  }
+
+  /** Normalize one block range and insert its rows. Public for tests; throws on failure (watermark held). */
+  public async processChunk(from: number, to: number): Promise<NftSaleChunkResult> {
+    const chunk = await this.planChunk(from, to);
+    return { inserted: await this.repos.nftMarket.insertSales(chunk.rows), ...chunk.provenance };
+  }
+
+  /** Normalize one block range in memory: its rows, provenance counts and stablecoin sale blocks. */
+  private async planChunk(from: number, to: number): Promise<PlannedChunk> {
     const market = this.repos.nftMarket;
 
     // Shared transfer context: both passes need the chunk's NFT transfers.
@@ -201,12 +424,11 @@ export class NftSaleNormalizer implements ILifecycle {
       });
     }
 
-    const rows: StoredNftSale[] = [];
     const claimedTx = new Set<string>();
-    rows.push(...(await this.venuePass(from, to, legsByTx, claimedTx)));
-    rows.push(...(await this.fallbackPass(from, to, legsByTx, claimedTx)));
-
-    return market.insertSales(rows);
+    const provenance = emptyProvenance();
+    const venue = await this.venuePass(from, to, legsByTx, claimedTx, provenance);
+    const rows = [...venue.rows, ...(await this.fallbackPass(from, to, legsByTx, claimedTx))];
+    return { rows, provenance, stableBlocks: venue.stableBlocks };
   }
 
   /* ------------------------------ venue pass ------------------------------ */
@@ -216,15 +438,26 @@ export class NftSaleNormalizer implements ILifecycle {
     to: number,
     legsByTx: Map<string, TransferLeg[]>,
     claimedTx: Set<string>,
-  ): Promise<StoredNftSale[]> {
+    provenance: NftProvenanceCounts,
+  ): Promise<{ rows: StoredNftSale[]; stableBlocks: number[] }> {
     const topics = allFillTopics();
-    if (topics.length === 0) return [];
+    if (topics.length === 0) return { rows: [], stableBlocks: [] };
     const logs = await this.repos.nftMarket.logsByTopicsInRange(topics, from, to);
-    const rows: StoredNftSale[] = [];
+    const fills: VenueFill[] = [];
+    const unproven: VenueFill[] = [];
 
     for (const log of logs) {
       const venue = log.topic0 ? venueByFillTopic(log.topic0) : undefined;
-      if (!venue?.decoder) continue;
+      if (!venue?.decoder || !venue.settlementContracts.includes(log.address.toLowerCase())) {
+        // A registered fill topic from any other emitter is a look-alike (or
+        // an unregistered deployment): counted, never attributed. The tx's
+        // real transfers stay open to the fallback matcher.
+        if (venue?.decoder) {
+          provenance.foreignEmitterLogs += 1;
+          provenance.sampleForeignEmitterTx = log.txHash;
+        }
+        continue;
+      }
       const decoded = venue.decoder(log);
       if (decoded === null) {
         // Malformed venue event — skip, never guess (raw log stays stored).
@@ -240,7 +473,12 @@ export class NftSaleNormalizer implements ILifecycle {
 
       let fillLegs: DecodedNftFillLeg[];
       if (decoded.kind === "fills") {
-        fillLegs = decoded.legs.map((leg) => this.patchParties(leg, txLegs));
+        fillLegs = [];
+        for (const leg of decoded.legs) {
+          const proven = this.provenLeg(leg, txLegs);
+          if (proven) fillLegs.push(proven);
+          else unproven.push({ log, venue: venue.slug, kind, leg });
+        }
       } else {
         // The venue event lacks item legs — join the same-tx NFT transfers.
         fillLegs = this.joinItemLegs(decoded, txLegs);
@@ -248,39 +486,169 @@ export class NftSaleNormalizer implements ILifecycle {
       if (fillLegs.length === 0) continue;
 
       claimedTx.add(log.txHash);
-      for (const leg of fillLegs) {
-        rows.push({
-          txHash: log.txHash,
-          logIndex: log.logIndex,
-          fillIndex: leg.fillIndex,
-          blockNumber: log.blockNumber,
-          ts: log.ts,
-          contract: leg.contract,
-          tokenId: leg.tokenId,
-          standard: leg.standard,
-          amount: leg.amount,
-          buyer: leg.buyer,
-          seller: leg.seller,
-          venue: venue.slug,
-          kind,
-          currency: leg.priced ? leg.currency : null,
-          priceRaw: leg.priced ? leg.priceRaw : "0",
-          priceNative: leg.priced ? await this.valueNative(leg.currency, leg.priceRaw) : null,
-        });
-      }
+      for (const leg of fillLegs) fills.push({ log, venue: venue.slug, kind, leg });
     }
-    return rows;
+
+    const { joined, dropped } = this.joinThirdPartyMatches(unproven, legsByTx);
+    for (const fill of joined) {
+      claimedTx.add(fill.log.txHash);
+      fills.push(fill);
+    }
+    for (const { log, leg } of dropped) {
+      provenance.rejectedLegs += 1;
+      if (leg.buyer !== ZERO_ADDRESS && leg.buyer === leg.seller) provenance.selfTradeLegs += 1;
+      else provenance.sampleRejectedLegTx = log.txHash;
+    }
+
+    const stable = fills.filter((f) => this.isStablePriced(f.leg));
+    const rates = await this.stableRatesFor(stable);
+    const rows: StoredNftSale[] = [];
+    for (const fill of fills) rows.push(await this.venueRow(fill, rates));
+    return { rows, stableBlocks: stable.map((f) => f.log.blockNumber) };
   }
 
-  /** Fill zero-address parties from the same-tx transfer of the same token. */
-  private patchParties(leg: DecodedNftFillLeg, txLegs: TransferLeg[]): DecodedNftFillLeg {
-    if (leg.buyer !== ZERO_ADDRESS && leg.seller !== ZERO_ADDRESS) return leg;
-    const match = txLegs.find((t) => t.contract === leg.contract && t.tokenId === leg.tokenId);
-    if (!match) return leg; // no transfer to patch from — keep the honest zeroes
+  /** A leg paid in a stablecoin known by address: valued at its block's native/USD rate. */
+  private isStablePriced(leg: DecodedNftFillLeg): boolean {
+    return leg.priced && leg.currency !== null && this.stablecoins.has(leg.currency.toLowerCase());
+  }
+
+  private async venueRow(
+    { log, venue, kind, leg }: VenueFill,
+    rates: ReadonlyMap<number, number | null>,
+  ): Promise<StoredNftSale> {
+    return {
+      txHash: log.txHash,
+      logIndex: log.logIndex,
+      fillIndex: leg.fillIndex,
+      blockNumber: log.blockNumber,
+      ts: log.ts,
+      contract: leg.contract,
+      tokenId: leg.tokenId,
+      standard: leg.standard,
+      amount: leg.amount,
+      buyer: leg.buyer,
+      seller: leg.seller,
+      venue,
+      kind,
+      currency: leg.priced ? leg.currency : null,
+      priceRaw: leg.priced ? leg.priceRaw : "0",
+      priceNative: leg.priced
+        ? await this.valueNative(leg.currency, leg.priceRaw, rates.get(log.ts) ?? null)
+        : null,
+    };
+  }
+
+  /**
+   * The native/USD rate at the block time of every stablecoin-priced fill
+   * (`stable`), in one read. A chunk without such a fill reads nothing:
+   * native, WETH and unpriced legs need no rate.
+   */
+  private async stableRatesFor(stable: readonly VenueFill[]): Promise<ReadonlyMap<number, number | null>> {
+    if (stable.length === 0) return new Map();
+    return this.rates.ratesAt([...new Set(stable.map((f) => f.log.ts))]);
+  }
+
+  /**
+   * Joins the halves of a third-party match. Seaport 1.6 emits a match's
+   * recipient (its caller, unless it names another) as every matched order's
+   * event recipient, so when a third party matches a listing with a bid, the
+   * listing decodes seller -> caller and the bid caller -> bidder while the
+   * token moved seller -> bidder, and provenLeg proves neither. Two unproven
+   * legs of one token in one tx that meet at one party (the first's buyer is
+   * the second's seller) become ONE sale, the first's seller -> the second's
+   * buyer, when the movement proves that sale. The sale keeps the buyer's
+   * half: its key, quantity and price (what the buyer paid, the decoder's
+   * pricing rule); the caller's spread is not a sale. Only legs naming two
+   * distinct non-zero parties join, no leg plays both roles, a buyer's half
+   * joins once, a seller's half backs at most the units it offered (one
+   * ERC-1155 listing can meet several bids), and a join never makes a sale
+   * from an address to itself. Every leg that joined nothing is dropped, in
+   * fill order.
+   */
+  private joinThirdPartyMatches(
+    unproven: VenueFill[],
+    legsByTx: Map<string, TransferLeg[]>,
+  ): { joined: VenueFill[]; dropped: VenueFill[] } {
+    const named = (l: DecodedNftFillLeg): boolean =>
+      l.buyer !== ZERO_ADDRESS && l.seller !== ZERO_ADDRESS && l.buyer !== l.seller;
+    const byTx = new Map<string, VenueFill[]>();
+    for (const fill of unproven) {
+      if (!named(fill.leg)) continue;
+      const list = byTx.get(fill.log.txHash);
+      if (list) list.push(fill);
+      else byTx.set(fill.log.txHash, [fill]);
+    }
+    const toBuyers = new Set<VenueFill>();
+    /** Units of a seller's half not yet joined to a buyer's half. */
+    const unitsLeft = new Map<VenueFill, bigint>();
+    const unitsOf = (f: VenueFill): bigint => unitsLeft.get(f) ?? BigInt(safeBig(f.leg.amount));
+    const joined: VenueFill[] = [];
+    for (const [txHash, fills] of byTx) {
+      const txLegs = legsByTx.get(txHash) ?? [];
+      for (const toBuyer of fills) {
+        if (unitsLeft.has(toBuyer)) continue; // already joined as a seller's half
+        const { leg } = toBuyer;
+        const units = BigInt(safeBig(leg.amount));
+        // The other half: the token leaving the real seller for the party this
+        // half names as its seller (the match caller).
+        const fromSeller = fills.find(
+          (f) =>
+            f !== toBuyer &&
+            !toBuyers.has(f) &&
+            f.venue === toBuyer.venue &&
+            f.leg.contract === leg.contract &&
+            f.leg.tokenId === leg.tokenId &&
+            f.leg.standard === leg.standard &&
+            f.leg.buyer === leg.seller &&
+            f.leg.seller !== leg.buyer &&
+            unitsOf(f) >= units &&
+            this.provenLeg({ ...leg, seller: f.leg.seller }, txLegs) !== undefined,
+        );
+        if (!fromSeller) continue;
+        toBuyers.add(toBuyer);
+        unitsLeft.set(fromSeller, unitsOf(fromSeller) - units);
+        joined.push({ ...toBuyer, leg: { ...leg, seller: fromSeller.leg.seller } });
+      }
+    }
+    return { joined, dropped: unproven.filter((fill) => !toBuyers.has(fill) && !unitsLeft.has(fill)) };
+  }
+
+  /**
+   * Every canonical item must have consistent same-transaction transfer
+   * evidence: the leg with any zero-address party patched, or undefined when
+   * this tx's stored NFT transfers do not prove it (the leg is dropped).
+   *
+   * Candidates are the tx's transfers of the same token (contract, tokenId,
+   * standard) carrying at least the leg's quantity. An ERC-721 transfer is
+   * always 1. An ERC-1155 transfer may carry MORE than the leg, because
+   * Seaport aggregates same-token executions across the orders of one
+   * fulfillment into a single TransferSingle while each order's OrderFulfilled
+   * reports its own share. A known seller must be some candidate's `from` and
+   * a known buyer some candidate's `to`: one transfer, or two hops through a
+   * router (an accepted bid routed seller -> router -> bidder). A zero party
+   * comes from the candidate on the known party's side, or from the first
+   * candidate when both are zero.
+   */
+  private provenLeg(leg: DecodedNftFillLeg, txLegs: TransferLeg[]): DecodedNftFillLeg | undefined {
+    const quantity = BigInt(safeBig(leg.amount));
+    if (quantity <= 0n) return undefined;
+    const candidates = txLegs.filter(
+      (t) =>
+        t.contract === leg.contract &&
+        t.tokenId === leg.tokenId &&
+        t.standard === leg.standard &&
+        BigInt(safeBig(t.amount)) >= quantity,
+    );
+    if (candidates.length === 0) return undefined;
+    const sellerKnown = leg.seller !== ZERO_ADDRESS;
+    const buyerKnown = leg.buyer !== ZERO_ADDRESS;
+    const leavesSeller = sellerKnown ? candidates.find((t) => t.from === leg.seller) : candidates[0];
+    const reachesBuyer = buyerKnown ? candidates.find((t) => t.to === leg.buyer) : candidates[0];
+    if (!leavesSeller || !reachesBuyer) return undefined;
     return {
       ...leg,
-      buyer: leg.buyer === ZERO_ADDRESS ? match.to : leg.buyer,
-      seller: leg.seller === ZERO_ADDRESS ? match.from : leg.seller,
+      buyer: buyerKnown ? leg.buyer : leavesSeller.to,
+      seller: sellerKnown ? leg.seller : reachesBuyer.from,
     };
   }
 
@@ -295,6 +663,12 @@ export class NftSaleNormalizer implements ILifecycle {
     },
     txLegs: TransferLeg[],
   ): DecodedNftFillLeg[] {
+    // A zero-address party is unknown, exactly as in provenLeg: a known party
+    // must agree with the joined transfer, an unknown one comes from it.
+    const buyer = decoded.buyer && decoded.buyer !== ZERO_ADDRESS ? decoded.buyer : null;
+    const seller = decoded.seller && decoded.seller !== ZERO_ADDRESS ? decoded.seller : null;
+    txLegs = txLegs.filter((t) => (!buyer || buyer === t.to) &&
+      (!seller || seller === t.from));
     if (txLegs.length === 0) return [];
     const allocated = allocateProRata(decoded.priced ? decoded.priceRaw : "0", txLegs.length);
     return txLegs.map((t, i) => ({
@@ -303,8 +677,8 @@ export class NftSaleNormalizer implements ILifecycle {
       tokenId: t.tokenId,
       standard: t.standard,
       amount: t.amount,
-      buyer: decoded.buyer ?? t.to,
-      seller: decoded.seller ?? t.from,
+      buyer: buyer ?? t.to,
+      seller: seller ?? t.from,
       priced: decoded.priced,
       currency: decoded.currency,
       priceRaw: allocated[i],
@@ -480,20 +854,40 @@ export class NftSaleNormalizer implements ILifecycle {
   /* ------------------------------- pricing -------------------------------- */
 
   /**
-   * Value a raw payment in native units. Native and WETH (wrappedNative) are
-   * 1:1 at 18 decimals; other ERC-20s route through the pricer and their
-   * indexed decimals — an unpriceable currency yields null (row kept).
+   * Value a raw payment in native units, or null: the row is kept, honestly
+   * unpriced.
+   *  - Native and WETH (wrappedNative): 1:1 at 18 decimals.
+   *  - A stablecoin known by ADDRESS (KNOWN_STABLECOIN_ADDRESSES or
+   *    STABLECOIN_ADDRESSES): its dollar amount at its indexed decimals, over
+   *    `nativeUsd`, the native/USD rate in force at the sale's block. No rate,
+   *    or no indexed decimals, is null, never a rate from another moment.
+   *  - Any other ERC-20: null. Not PriceService.tokenPriceNative: that route
+   *    walk, which the Nestfolio rehaul banned for marks, valued 17 USDG at
+   *    6,463,786 native (2,820 USDG-priced Seaport rows summed to 988,198,711
+   *    native in the day to 2026-10-07 17:17Z). Not a current pool spot
+   *    either: a past sale is valued at its own block.
    */
-  private async valueNative(currency: string | null, priceRaw: string): Promise<number | null> {
-    if (currency === null || currency === this.config.wrappedNative.toLowerCase()) {
-      return rawNativeToNumber(priceRaw);
-    }
-    const price = await this.pricer.tokenPriceNative(currency);
-    if (price === null) return null;
-    const token = await this.tokens.get(currency);
-    const decimals = token?.decimals ?? 18;
-    const human = Number(priceRaw) / 10 ** decimals;
-    return Number.isFinite(human) ? human * price : null;
+  private async valueNative(
+    currency: string | null,
+    priceRaw: string,
+    nativeUsd: number | null,
+  ): Promise<number | null> {
+    if (currency === null) return rawNativeToNumber(priceRaw);
+    const token = currency.toLowerCase();
+    if (token === this.wrappedNative) return rawNativeToNumber(priceRaw);
+    if (!this.stablecoins.has(token) || nativeUsd === null) return null;
+    const decimals = await this.decimalsOf(token);
+    return decimals === null ? null : stableToNative(priceRaw, decimals, nativeUsd);
+  }
+
+  /** A stablecoin's decimals from the tokens table; null while it is not indexed. */
+  private async decimalsOf(token: string): Promise<number | null> {
+    const hit = this.stableDecimals.get(token);
+    if (hit !== undefined) return hit;
+    const decimals = (await this.tokens.get(token))?.decimals;
+    if (typeof decimals !== "number" || !Number.isInteger(decimals) || decimals < 0) return null;
+    this.stableDecimals.set(token, decimals);
+    return decimals;
   }
 
   private sleep(ms: number): Promise<void> {
@@ -502,6 +896,32 @@ export class NftSaleNormalizer implements ILifecycle {
       this.sleeper.unref?.();
     });
   }
+}
+
+function emptyProvenance(): NftProvenanceCounts {
+  return {
+    foreignEmitterLogs: 0,
+    rejectedLegs: 0,
+    selfTradeLegs: 0,
+    sampleForeignEmitterTx: null,
+    sampleRejectedLegTx: null,
+  };
+}
+
+/** Fold one chunk's rejections into the process totals (the latest samples win). */
+function addProvenance(totals: NftProvenanceCounts, chunk: NftProvenanceCounts): void {
+  totals.foreignEmitterLogs += chunk.foreignEmitterLogs;
+  totals.rejectedLegs += chunk.rejectedLegs;
+  totals.selfTradeLegs += chunk.selfTradeLegs;
+  totals.sampleForeignEmitterTx = chunk.sampleForeignEmitterTx ?? totals.sampleForeignEmitterTx;
+  totals.sampleRejectedLegTx = chunk.sampleRejectedLegTx ?? totals.sampleRejectedLegTx;
+}
+
+/** The lowest of `blocks` above `horizon`, or null when none is. */
+function firstBlockAbove(blocks: readonly number[], horizon: number): number | null {
+  let first: number | null = null;
+  for (const b of blocks) if (b > horizon && (first === null || b < first)) first = b;
+  return first;
 }
 
 /** "0" when unparseable (skip-never-guess for amounts that must sum). */
@@ -535,4 +955,16 @@ export function allocateProRata(total: string, n: number): string[] {
 function rawNativeToNumber(raw: string): number | null {
   const v = Number(raw) / 1e18;
   return Number.isFinite(v) ? v : null;
+}
+
+/**
+ * Raw stablecoin units → native: the dollar amount (one unit of a stablecoin
+ * is $1) over `nativeUsd`, in USD per native. Null on an unusable rate or
+ * amount. scripts/repair-nft-usdg-prices.mjs mirrors this expression exactly,
+ * operand order included, so a repaired row and a fresh row agree to the bit.
+ */
+export function stableToNative(priceRaw: string, decimals: number, nativeUsd: number): number | null {
+  if (!Number.isFinite(nativeUsd) || nativeUsd <= 0) return null;
+  const v = Number(priceRaw) / 10 ** decimals / nativeUsd;
+  return Number.isFinite(v) && v >= 0 ? v : null;
 }

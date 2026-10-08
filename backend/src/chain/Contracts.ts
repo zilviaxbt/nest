@@ -24,6 +24,7 @@ const V3_POOL = new Interface([
   "function token1() view returns (address)",
   "function factory() view returns (address)",
   "function fee() view returns (uint24)",
+  "function tickSpacing() view returns (int24)",
   "function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)",
 ]);
 
@@ -44,6 +45,40 @@ const PAIR = new Interface([
   "function factory() view returns (address)",
   "function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)",
 ]);
+
+const V2_FACTORY = new Interface([
+  "function getPair(address token0, address token1) view returns (address)",
+]);
+const V3_FACTORY = new Interface([
+  "function getPool(address token0, address token1, uint24 fee) view returns (address)",
+]);
+/**
+ * Slipstream-style concentrated-liquidity factories key their registry by tick
+ * spacing instead of fee. On this chain that is Openfair's pool factory
+ * (0x1ac9db4a…) and Ramses' (0xe0c4ceb9…); both revert on the fee-keyed getter
+ * (probed 2026-10-07).
+ */
+const TICK_SPACING_FACTORY = new Interface([
+  "function getPool(address token0, address token1, int24 tickSpacing) view returns (address)",
+]);
+
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+/**
+ * What a pool's claimed factory answers when asked for the pool by its tokens
+ * (see {@link Contracts.poolRegistration}).
+ *  - `registered`: the factory's registry names this pool.
+ *  - `unregistered`: it names the zero address, i.e. it does not know the pool,
+ *    or does not know it YET on an endpoint that lags the one that served the
+ *    pool's own reads.
+ *  - `other`: it names a different pool, so the pool's claim is false.
+ *  - `unsupported`: the factory has no registry getter we know how to ask.
+ */
+export type PoolRegistration =
+  | { readonly status: "registered" }
+  | { readonly status: "unregistered" }
+  | { readonly status: "other"; readonly registered: string }
+  | { readonly status: "unsupported" };
 
 export interface TokenMetadata {
   symbol: string;
@@ -81,7 +116,8 @@ export interface PoolState {
    *
    * Read from the pool for V3, where the tier varies per pool and two pools for
    * the same pair can differ. Fixed at 3000 for V2, which has one hardcoded
-   * 0.30% fee. Null only when a V3 pool would not answer `fee()`.
+   * 0.30% fee. Null only when a V3 pool deterministically has no `fee()`; a
+   * transport failure makes getPoolState throw instead.
    */
   feeTier: number | null;
 }
@@ -118,6 +154,72 @@ function isDeterministicCallFailure(err: unknown): boolean {
 
 export class Contracts {
   constructor(private readonly client: IChainClient) {}
+
+  /**
+   * Ask the factory a pool names as its own whether it registered that pool,
+   * instead of trusting the pool's factory() answer: a counterfeit can return
+   * any factory, but cannot make a real factory's registry name it.
+   *
+   * V2 asks getPair(token0, token1). V3 asks getPool(token0, token1, fee) and,
+   * when the factory has no such getter, getPool(token0, token1, tickSpacing)
+   * with the pool's own tickSpacing(): the tickSpacing-keyed registry still
+   * has to name this exact address, so reading the key from the pool trusts
+   * nothing. A pool with no factory() or no fee tier cannot be asked at all.
+   *
+   * A getter that reverts or answers undecodable bytes is `unsupported`; a
+   * transport failure is rethrown, because "unknown" must never be recorded
+   * as an answer about the contract.
+   */
+  public async poolRegistration(address: string, state: PoolState): Promise<PoolRegistration> {
+    const pool = address.toLowerCase();
+    if (!state.factory) return { status: "unsupported" };
+    if (state.version === "v2") {
+      const answer = await this.askRegistry(state.factory, V2_FACTORY, "getPair", [state.token0, state.token1]);
+      return answer === null ? { status: "unsupported" } : registrationOf(answer, pool);
+    }
+    if (state.feeTier == null) return { status: "unsupported" };
+    const byFee = await this.askRegistry(state.factory, V3_FACTORY, "getPool", [
+      state.token0,
+      state.token1,
+      state.feeTier,
+    ]);
+    if (byFee !== null) return registrationOf(byFee, pool);
+    const tickSpacing = await this.readTickSpacing(pool);
+    if (tickSpacing === null) return { status: "unsupported" };
+    const bySpacing = await this.askRegistry(state.factory, TICK_SPACING_FACTORY, "getPool", [
+      state.token0,
+      state.token1,
+      tickSpacing,
+    ]);
+    return bySpacing === null ? { status: "unsupported" } : registrationOf(bySpacing, pool);
+  }
+
+  /** One registry lookup; null when the factory deterministically cannot answer it. */
+  private async askRegistry(
+    factory: string,
+    registry: Interface,
+    method: "getPair" | "getPool",
+    args: unknown[],
+  ): Promise<string | null> {
+    try {
+      const res = await this.client.call(factory, registry.encodeFunctionData(method, args));
+      return String(registry.decodeFunctionResult(method, res)[0]).toLowerCase();
+    } catch (err) {
+      if (isDeterministicCallFailure(err)) return null;
+      throw err;
+    }
+  }
+
+  /** A concentrated-liquidity pool's tickSpacing(); null when it deterministically has none. */
+  private async readTickSpacing(address: string): Promise<bigint | null> {
+    try {
+      const res = await this.client.call(address, V3_POOL.encodeFunctionData("tickSpacing"));
+      return V3_POOL.decodeFunctionResult("tickSpacing", res)[0] as bigint;
+    } catch (err) {
+      if (isDeterministicCallFailure(err)) return null;
+      throw err;
+    }
+  }
 
   /** Read ERC-20 metadata, tolerating string- or bytes32-typed symbol/name. */
   public async getTokenMetadata(address: string): Promise<TokenMetadata> {
@@ -165,15 +267,30 @@ export class Contracts {
     const [t0, t1, factory] = await Promise.all([
       this.client.call(address, PAIR.encodeFunctionData("token0")),
       this.client.call(address, PAIR.encodeFunctionData("token1")),
-      this.client.call(address, PAIR.encodeFunctionData("factory")).catch(() => null),
+      this.readFactory(address),
     ]);
     return {
       token0: (PAIR.decodeFunctionResult("token0", t0)[0] as string).toLowerCase(),
       token1: (PAIR.decodeFunctionResult("token1", t1)[0] as string).toLowerCase(),
-      factory: factory
-        ? (PAIR.decodeFunctionResult("factory", factory)[0] as string).toLowerCase()
-        : "",
+      factory,
     };
+  }
+
+  /**
+   * A pool's own factory() answer, lowercased; "" only when the contract
+   * deterministically has none. A transport failure is rethrown: the factory
+   * becomes part of the pool's stored identity, which can no longer be
+   * rewritten, and it decides whether the pool is trusted, so "" must describe
+   * the contract and never an RPC blip.
+   */
+  private async readFactory(address: string): Promise<string> {
+    try {
+      const res = await this.client.call(address, PAIR.encodeFunctionData("factory"));
+      return (PAIR.decodeFunctionResult("factory", res)[0] as string).toLowerCase();
+    } catch (err) {
+      if (isDeterministicCallFailure(err)) return "";
+      throw err;
+    }
   }
 
   public async getReserves(address: string): Promise<Reserves> {
@@ -235,9 +352,24 @@ export class Contracts {
       this.getSqrtPriceX96(address),
       this.getBalanceOf(comp.token0, address).catch(() => 0n),
       this.getBalanceOf(comp.token1, address).catch(() => 0n),
-      this.getFeeTier(address).catch(() => null),
+      this.readFeeTier(address),
     ]);
     return { version: "v3", ...comp, reserve0, reserve1, sqrtPriceX96, feeTier };
+  }
+
+  /**
+   * fee() for pool resolution: null only when the pool deterministically has
+   * none. A transport failure is rethrown, since the tier is what the factory
+   * registry is asked by; a null from an RPC blip would make a real pool
+   * unverifiable.
+   */
+  private async readFeeTier(address: string): Promise<number | null> {
+    try {
+      return await this.getFeeTier(address);
+    } catch (err) {
+      if (isDeterministicCallFailure(err)) return null;
+      throw err;
+    }
   }
 
   /**
@@ -293,4 +425,11 @@ export class Contracts {
 
 function shortAddress(address: string): string {
   return `${address.slice(0, 6)}…${address.slice(-4)}`;
+}
+
+/** Classify a registry's answer (lowercased) for `pool` (lowercased). */
+function registrationOf(answer: string, pool: string): PoolRegistration {
+  if (answer === pool) return { status: "registered" };
+  if (answer === ZERO_ADDRESS) return { status: "unregistered" };
+  return { status: "other", registered: answer };
 }

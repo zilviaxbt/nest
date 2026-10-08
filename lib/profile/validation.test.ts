@@ -16,6 +16,48 @@ type NameCase = {
 };
 
 describe("validateProfileDisplayName", () => {
+  it("rejects compatibility and common confusable staff names while allowing international names", () => {
+    for (const name of ["аdmin", "ａｄｍｉｎ", "ádmin", "ѕupport", "οfficial", "𝒂𝒅𝒎𝒊𝒏"]) {
+      expect(validateProfileDisplayName(name), name).toMatchObject({ ok: false, error: "reserved" });
+    }
+    expect(validateProfileDisplayName("日本語の名前").ok).toBe(true);
+    expect(validateProfileDisplayName("🌙🦉").ok).toBe(true);
+  });
+
+  it.each([
+    ["Greek alpha with tonos", "άdmin"],
+    ["Greek alpha with tonos inside", "officiάl"],
+    ["Cyrillic ie with grave", "dѐv"],
+    ["dotless i", "admın"],
+    ["Latin small capitals", "ᴀᴅᴍɪɴ"],
+    ["Cherokee capitals", "ᎪᎠMIN"],
+    ["Cherokee small letters", "ꭺꭰꮇꭵɴ"],
+    ["Greek capital nu", "ADMIΝ"],
+    ["Greek capital mu", "ΜOD"],
+    ["Lisu letters", "ꓮꓓꓟꓲꓠ"],
+    ["Coptic capital ni and Armenian oh", "Ⲛest Suppօrt"],
+    ["Armenian capital oh", "Օfficial"],
+    ["Armenian seh", "sսpport"],
+    ["Armenian ra", "Owռer"],
+    ["Latin iota", "Admɩn"],
+    ["Cyrillic ghe", "Owneг"],
+    ["Coptic capitals only", "ⲂⲞⲦ"],
+    ["Cyrillic capitals only", "ВОТ"],
+    ["Greek capitals only", "ΒΟΤ"],
+    ["Cyrillic capitals and a Hangul filler", "ВОТ\u3164"],
+  ])("rejects a staff name spelled with %s", (_label, name) => {
+    expect(validateProfileDisplayName(name)).toMatchObject({ ok: false, error: "reserved" });
+  });
+
+  it.each([
+    "Москва", "Нестор", "Команда", "Νέστωρ", "Αθηνά", "ΑΘΗΝΑ", "ΝΙΚΟΣ",
+    "محمد", "हिन्दी", "한국어", "Müller", "José Martí",
+    // Genuine words a few of whose letters happen to fold onto "bot".
+    "Новотный", "Иван Новотный", "Вотинцев", "Животът е хубав", "Βότσης", "Βοτανικός", "ΒΟΤΑΝΙΚΟΣ",
+  ])("allows the international name %s", (name) => {
+    expect(validateProfileDisplayName(name)).toEqual({ ok: true, value: name });
+  });
+
   const cases: NameCase[] = [
     { label: "simple name", input: "Moon Walker", expected: { ok: true, value: "Moon Walker" } },
     { label: "trims edges", input: "  Zed  ", expected: { ok: true, value: "Zed" } },

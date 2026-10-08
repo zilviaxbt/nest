@@ -46,6 +46,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       upsert: async (p) => {
         sync.pairs.upsert(p);
       },
+      fillMissingFactory: async (a, t0, t1, f) => sync.pairs.fillMissingFactory(a, t0, t1, f),
       get: async (a) => sync.pairs.get(a),
       getMany: async (addrs) => sync.pairs.getMany(addrs),
       updateReserves: async (a, r0, r1, b, ts) => {
@@ -116,8 +117,8 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       count: async () => sync.pairHourly.count(),
     },
     tokenListings: {
-      replaceAll: async (rows) => {
-        sync.tokenListings.replaceAll(rows);
+      replaceAll: async (rows, ethUsd) => {
+        sync.tokenListings.replaceAll(rows, ethUsd ?? null);
       },
       computeRows: async (p) => sync.tokenListings.computeRows(p),
       rebuild: async (p) => sync.tokenListings.rebuild(p),

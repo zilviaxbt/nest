@@ -1,3 +1,4 @@
+import { META_REL_BLOCK, withRelationshipCoverage } from "./relationshipCoverage";
 import type {
   IChainClient,
   ILifecycle,
@@ -596,14 +597,17 @@ export class CoreIndexer implements ILifecycle {
         const result = await this.commitWindow(prepared, { backfillFloor: prepared.from });
         const hook = this.config.onHistoryRangePersisted;
         if (hook && result.novel.length) {
-          // Aggregate only the blocks this window genuinely inserted, as exact
-          // contiguous runs — not the window span. A re-walked window (or one
-          // holding sparse address-backfill rows) contains blocks whose deltas
-          // the additive relationship table already absorbed; spanning them
-          // would double-count. Fresh walks are fully novel, so this stays the
-          // single whole-window call it always was. Don't stall the getLogs
-          // walker on local SQL rollups.
-          const runs = contiguousRuns(result.novel);
+          // Aggregate only the novel blocks at or below the relationship
+          // watermark this commit read (preRelWatermark): the sweep passed
+          // those while they were absent and never returns, and it counts
+          // every newer one itself when it gets there. Use exact contiguous
+          // runs — not the window span. A re-walked window (or one holding
+          // sparse address-backfill rows) contains blocks whose deltas the
+          // additive relationship table already absorbed; spanning them would
+          // double-count. A fresh walk behind the sweep is fully novel, so it
+          // stays one whole-window call. Don't stall the getLogs walker on
+          // local SQL rollups.
+          const runs = contiguousRuns(result.novel.filter((block) => block <= result.preRelWatermark));
           void (async () => {
             for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
           })().catch((err) => {
@@ -803,6 +807,22 @@ export class CoreIndexer implements ILifecycle {
     };
   }
 
+  /**
+   * Commit a prepared window in one transaction.
+   *
+   * A history or heal window (advanceLiveWatermark false) is a relationship
+   * source commit: it takes its turn at the coverage lock with the
+   * relationship sweep's passes (relationshipCoverage.ts) and reads the
+   * sweep's watermark, explorerRelBlock, inside its own transaction before
+   * its rows become visible. That value comes back as `preRelWatermark`, and
+   * the caller's hook may aggregate only the novel blocks at or below it; the
+   * sweep counts every newer one when it reaches it (RelationshipAggregator).
+   *
+   * A live window takes neither the lock nor the read (`preRelWatermark` is
+   * -1). It only adds blocks above the explorerLastBlock a pass read, which
+   * no pass aggregates or skips, so the live tail never waits behind a pass
+   * or a heal: the live tail always wins.
+   */
   private async commitWindow(
     prepared: PreparedWindow,
     opts?: {
@@ -815,7 +835,7 @@ export class CoreIndexer implements ILifecycle {
        */
       backfillFloor?: number;
     },
-  ): Promise<{ from: number; to: number; count: number; novel: number[]; persistMs: number }> {
+  ): Promise<{ from: number; to: number; count: number; novel: number[]; persistMs: number; preRelWatermark: number }> {
     const tPersist0 = Date.now();
     const count = prepared.decoded.length;
     const live = prepared.advanceLiveWatermark;
@@ -829,12 +849,20 @@ export class CoreIndexer implements ILifecycle {
     // Outcome counter: rows landing is the outcome; count it for every live
     // commit (stale-generation ones included — their rows land too), inside
     // the same transaction as the rows so the counter can never overclaim.
-    const nextIngestTotal = live ? this.ingestCounterTotal + count : this.ingestCounterTotal;
+    // Only live windows move it, and the live loop commits them one at a
+    // time, so this total is still current when the commit lands. A history
+    // or heal window never writes it back: it can wait behind a relationship
+    // pass while live windows commit, and would regress the counter.
+    const nextIngestTotal = this.ingestCounterTotal + count;
     let staleSkip: "stale-generation" | "watermark-regression" | null = null;
     let novel: number[] = [];
+    let preRelWatermark = -1;
     // Filled inside the transaction, counted only once it commits.
     const tally = emptyTally();
-    await this.inPersistTransaction(async (tx) => {
+    const commit = () => this.inPersistTransaction(async (tx) => {
+      // Captured before these rows become visible, under the coverage lock,
+      // so no pass can move it before this commit lands.
+      if (!live) preRelWatermark = (await tx.meta.getNumber(META_REL_BLOCK)) ?? -1;
       novel = await this.persistWindow(tx, prepared.decoded, tally);
       if (opts?.backfillFloor !== undefined) {
         await tx.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, opts.backfillFloor);
@@ -865,7 +893,12 @@ export class CoreIndexer implements ILifecycle {
         }
       }
     });
-    this.ingestCounterTotal = nextIngestTotal;
+    if (live) {
+      await commit();
+      this.ingestCounterTotal = nextIngestTotal;
+    } else {
+      await withRelationshipCoverage(this.repos, commit);
+    }
     this.countRetention(tally);
     if (staleSkip) {
       this.logger.warn("Stale window committed data only — watermark left untouched", {
@@ -883,7 +916,7 @@ export class CoreIndexer implements ILifecycle {
       persistMs: Date.now() - tPersist0,
       live,
     });
-    return { from: prepared.from, to: prepared.to, count, novel, persistMs: Date.now() - tPersist0 };
+    return { from: prepared.from, to: prepared.to, count, novel, persistMs: Date.now() - tPersist0, preRelWatermark };
   }
 
   /**
@@ -1014,12 +1047,15 @@ export class CoreIndexer implements ILifecycle {
     const prepared = await this.prepareWindow(from, to, { advanceLiveWatermark: false, client: via });
     if (!prepared || prepared.from !== from) return false;
     const result = await this.commitWindow(prepared);
-    // Feed the relationship aggregator exactly the blocks this pass inserted,
-    // as contiguous runs — the same contract the history walk honors, so the
-    // additive graph never double-counts a re-walked block.
+    // Feed the relationship aggregator only the novel blocks at or below the
+    // watermark this commit read, as exact contiguous runs — the same contract
+    // the history walk honors. The sweep counts every newer healed block when
+    // it reaches it, so a heal ahead of the sweep (the usual case after a
+    // fast-forward) is counted once, and a re-walked block is never counted
+    // twice.
     const hook = this.config.onHistoryRangePersisted;
     if (hook && result.novel.length) {
-      const runs = contiguousRuns(result.novel);
+      const runs = contiguousRuns(result.novel.filter((block) => block <= result.preRelWatermark));
       void (async () => {
         for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
       })().catch((err) => {
@@ -1040,13 +1076,28 @@ export class CoreIndexer implements ILifecycle {
    * block's data exactly once; false means the block was already indexed and
    * this call only refreshed its rows. Throws, committing nothing, when a
    * transaction's receipt could not be fetched (see {@link fetchBlock}).
+   *
+   * The commit is a relationship source commit (see {@link commitWindow}):
+   * it takes its turn at the coverage lock after the RPC fetch, and
+   * `onCoverage` receives the sweep's watermark as read inside it. A novel
+   * block at or below that value is the caller's to aggregate (the sweep
+   * passed it while it was absent); one above it is the sweep's.
    */
-  public async ingestBlock(blockNumber: number): Promise<boolean> {
+  public async ingestBlock(
+    blockNumber: number, onCoverage?: (preRelationshipWatermark: number) => void,
+  ): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
     if (!decoded) return false;
+    let preRelationshipWatermark = -1;
     const tally = emptyTally();
-    const novel = await this.inPersistTransaction((tx) => this.persistWindow(tx, [decoded], tally));
+    const novel = await withRelationshipCoverage(this.repos, () =>
+      this.inPersistTransaction(async (tx) => {
+        preRelationshipWatermark = (await tx.meta.getNumber(META_REL_BLOCK)) ?? -1;
+        return this.persistWindow(tx, [decoded], tally);
+      }),
+    );
     this.countRetention(tally);
+    onCoverage?.(preRelationshipWatermark);
     return novel.includes(blockNumber);
   }
 

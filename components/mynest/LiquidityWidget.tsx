@@ -19,6 +19,7 @@ import { knownTokenLogo } from "@/lib/known-token-logos";
 import { useWallet } from "@/lib/wallet/context";
 import { useWalletBalances } from "@/lib/swap/hooks/useWalletBalances";
 import { LiquidityModal } from "@/components/defi/LiquidityModal";
+import { poolForPosition } from "@/components/defi/lp-shared";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 
 type Tab = "positions" | "pools";
@@ -119,11 +120,22 @@ export function LiquidityWidget() {
   const [positions, setPositions] = useState<V3Position[]>([]);
   const [tab, setTab] = useState<Tab>("pools");
   const [active, setActive] = useState<DefiPoolDto | undefined>(undefined);
+  /** The NFT a "Manage" click opened the modal for, so its Remove tab selects it. */
+  const [activePosition, setActivePosition] = useState<bigint | null>(null);
   const [walletOpen, setWalletOpen] = useState(false);
+  const openPool = (pool: DefiPoolDto, tokenId: bigint | null = null) => {
+    setActivePosition(tokenId);
+    setActive(pool);
+  };
 
   useEffect(() => {
     let cancelled = false;
+    // One read at a time: a tick that lands while the last one is still out
+    // is skipped rather than stacked on a slow backend.
+    let inFlight = false;
     const load = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch("/api/defi-pools");
         if (res.ok) {
@@ -135,6 +147,8 @@ export function LiquidityWidget() {
         }
       } catch {
         /* keep showing the last payload; the data-age tick reports the gap */
+      } finally {
+        inFlight = false;
       }
       if (!cancelled) setLoading(false);
     };
@@ -185,16 +199,6 @@ export function LiquidityWidget() {
   );
 
   const openPositions = positions.filter((p) => p.liquidity > 0n);
-
-  const poolForPosition = (pos: V3Position): DefiPoolDto | undefined => {
-    const a = pos.token0.toLowerCase();
-    const b = pos.token1.toLowerCase();
-    return pools.find((p) => {
-      const t0 = p.token0Address.toLowerCase();
-      const t1 = p.token1Address.toLowerCase();
-      return (t0 === a && t1 === b) || (t0 === b && t1 === a);
-    });
-  };
 
   return (
     <>
@@ -297,12 +301,12 @@ export function LiquidityWidget() {
             ) : (
               <div className="flex h-full min-h-0 flex-col">
                 {openPositions.map((pos) => {
-                  const pool = poolForPosition(pos);
+                  const pool = poolForPosition(pools, pos);
                   return (
                     <button
                       key={String(pos.tokenId)}
                       type="button"
-                      onClick={() => pool && setActive(pool)}
+                      onClick={() => pool && openPool(pool, pos.tokenId)}
                       className="rgl-no-drag flex min-h-[24px] w-full flex-1 items-center gap-2 border-b border-border/40 px-1 text-left font-mono text-[11px] transition-colors last:border-0 hover:bg-primary/5"
                     >
                       {pool ? (
@@ -367,7 +371,7 @@ export function LiquidityWidget() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setActive(pool)}
+                    onClick={() => openPool(pool)}
                     className="rgl-no-drag shrink-0 rounded-sm border border-primary/40 px-1.5 py-0.5 font-sans text-[10px] font-medium text-primary transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 hover:bg-primary/10"
                   >
                     Add
@@ -383,9 +387,13 @@ export function LiquidityWidget() {
         <LiquidityModal
           pool={active}
           pools={pools}
+          position={activePosition}
           holdings={holdings}
           holdingsLoading={holdingsLoading}
-          onClose={() => setActive(undefined)}
+          onClose={() => {
+            setActive(undefined);
+            setActivePosition(null);
+          }}
         />
       ) : null}
 

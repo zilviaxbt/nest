@@ -4,8 +4,8 @@ import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { IChainClient } from "../interfaces";
 import { FailoverChainClient } from "../rpc/FailoverChainClient";
 import { NoopLogger } from "../test/kit";
-import { failoverRecord, makeHarness, T0 } from "../test/metricsHarness";
-import { FALLBACK_CRITICAL_AFTER_MS, FALLBACK_ERRORS_PER_MIN } from "./MetricsService";
+import { failoverRecord, KEYED_FALLBACK, makeHarness, T0 } from "../test/metricsHarness";
+import { FALLBACK_CRITICAL_AFTER_MS, FALLBACK_ERRORS_PER_MIN, FALLBACK_REFUSAL_ALERT_MS } from "./MetricsService";
 import { alertFingerprint } from "./OpsNotifier";
 import { RPC_FAILOVER_KEY_PREFIX, RpcFailoverReporter } from "./RpcFailoverReporter";
 import type { Alert, MetricsSnapshot } from "./types";
@@ -26,6 +26,11 @@ function failoverAlerts(s: MetricsSnapshot): Alert[] {
 }
 
 const tiers = (alerts: Alert[]) => alerts.map((a) => `${a.level}:${a.message.split(" — ")[0]}`);
+
+/** The same-chain refusal rule's alerts. */
+function refusalAlerts(s: MetricsSnapshot): Alert[] {
+  return s.health.alerts.filter((a) => a.component === "rpc" && a.message.startsWith("RPC FALLBACK REFUSED"));
+}
 
 describe("healthSummary — fallback mode persisting (owner ruling O6)", () => {
   beforeEach(() => {
@@ -154,6 +159,99 @@ describe("healthSummary — fallback provider erroring (owner ruling O6)", () =>
   });
 });
 
+describe("healthSummary — a fallback refused by its same-chain check", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("pages when a role's fallback serves another chain, naming both chain ids", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "rpc:failover:indexer",
+      failoverRecord("primary", T0 - HOUR, { fallbackChainCheck: "mismatch", fallbackChainId: 1, expectedChainId: 4663 }),
+    );
+    expect(refusalAlerts(await h.seam.buildSnapshot())).toEqual([
+      {
+        level: "critical",
+        component: "rpc",
+        message:
+          "RPC FALLBACK REFUSED — indexer: the secondary endpoint serves chain 1, not 4663; " +
+          "failover is disabled until RPC_FALLBACK_URL is fixed",
+      },
+    ]);
+  });
+
+  it("pages while a breaker keeps refusing a fallback it cannot verify, with the reason scrubbed", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "rpc:failover:indexer",
+      failoverRecord("primary", T0 - HOUR, {
+        fallbackChainCheck: "unverified",
+        refusedFailovers: 4,
+        lastRefusedAt: T0 - 30_000,
+        lastRefusedReason: `getLogs: read ECONNRESET at ${KEYED_FALLBACK}`,
+      }),
+    );
+    const s = await h.seam.buildSnapshot();
+    expect(s.rpcFailover.roles.find((r) => r.role === "indexer")).toMatchObject({
+      fallbackChainCheck: "unverified",
+      refusedFailovers: 4,
+      lastRefusedAt: T0 - 30_000,
+      lastRefusedReason: "getLogs: read ECONNRESET at [url]",
+    });
+    const alerts = refusalAlerts(s);
+    expect(tiers(alerts)).toEqual(["critical:RPC FALLBACK REFUSED"]);
+    expect(alerts[0].message).toBe(
+      "RPC FALLBACK REFUSED — indexer: the breaker wanted to fail over (getLogs: read ECONNRESET at [url]) " +
+        "but the secondary endpoint's chain id could not be read, so it was refused",
+    );
+    expect(JSON.stringify(s)).not.toContain("sk-live-abc123def456xyz");
+  });
+
+  it("is quiet once the refusals stop, for a dead process's record, and for a build without the fields", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "rpc:failover:indexer",
+      failoverRecord("primary", T0 - HOUR, {
+        fallbackChainCheck: "unverified",
+        refusedFailovers: 9,
+        lastRefusedAt: T0 - FALLBACK_REFUSAL_ALERT_MS - 1_000,
+      }),
+    );
+    h.exMeta.set(
+      "rpc:failover:explorer",
+      failoverRecord("primary", T0 - 10 * HOUR, {
+        updatedAt: T0 - 10 * HOUR,
+        fallbackChainCheck: "mismatch",
+        fallbackChainId: 1,
+        expectedChainId: 4663,
+      }),
+    );
+    h.exMeta.set("rpc:failover:api", failoverRecord("primary", T0 - HOUR));
+    expect(refusalAlerts(await h.seam.buildSnapshot())).toEqual([]);
+  });
+
+  it("names every refusing role, and keeps one fingerprint while they and the reason move", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "rpc:failover:indexer",
+      failoverRecord("primary", T0 - HOUR, { fallbackChainCheck: "unverified", lastRefusedAt: T0, lastRefusedReason: "call: x" }),
+    );
+    const [one] = refusalAlerts(await h.seam.buildSnapshot());
+    h.exMeta.set(
+      "rpc:failover:explorer",
+      failoverRecord("primary", T0 - HOUR, { fallbackChainCheck: "mismatch", fallbackChainId: 1, expectedChainId: 4663 }),
+    );
+    const [two] = refusalAlerts(await h.seam.buildSnapshot());
+    expect(two.message).toMatch(/^RPC FALLBACK REFUSED — indexer, explorer: the secondary endpoint serves chain 1, not 4663/);
+    expect(alertFingerprint(one)).toBe(alertFingerprint(two));
+  });
+});
+
 // ------------------------------------------------- breaker → meta → health --
 
 /** The harness's explorer meta Map as the IExplorerMeta a reporter writes through. */
@@ -194,6 +292,32 @@ class DeadEndpoint implements IChainClient {
   }
   getNetwork(): Promise<{ chainId: number; name: string }> {
     return this.fail();
+  }
+}
+
+/** An endpoint that answers every call, with a fixed head, on a fixed chain. */
+class HeadEndpoint implements IChainClient {
+  constructor(
+    private readonly head: number,
+    private readonly chainId = 4663,
+  ) {}
+  getBlockNumber(): Promise<number> {
+    return Promise.resolve(this.head);
+  }
+  getLogs(): Promise<[]> {
+    return Promise.resolve([]);
+  }
+  getBlockTimestamp(): Promise<number> {
+    return Promise.resolve(1_700_000_000);
+  }
+  call(): Promise<string> {
+    return Promise.resolve("0x");
+  }
+  getBalance(): Promise<bigint> {
+    return Promise.resolve(0n);
+  }
+  getNetwork(): Promise<{ chainId: number; name: string }> {
+    return Promise.resolve({ chainId: this.chainId, name: "robinhood" });
   }
 }
 
@@ -246,7 +370,110 @@ describe("fallback health reaches the dashboard process through meta", () => {
       fallbackErroring: false,
       consecutiveFallbackFailures: 0,
       lastFallbackFailureAt: null,
+      lastLagProbeAt: null,
+      primaryHead: null,
+      fallbackHead: null,
+      lagTripsTotal: 0,
+      fallbackChainCheck: null,
+      fallbackChainId: null,
+      expectedChainId: null,
+      refusedFailovers: 0,
+      lastRefusedAt: null,
+      lastRefusedReason: null,
+      beyondHeadRefusals: 0,
     });
+    const rail = s.chain!.sources.roles.find((r) => r.role === "api");
+    expect(rail).toMatchObject({ primaryHead: null, fallbackHead: null, headLagBlocks: null, probedAt: null });
     expect(failoverAlerts(s)).toEqual([]);
+    expect(refusalAlerts(s)).toEqual([]);
+  });
+
+  it("a lag trip's heads, sample time, trip count and chain check round-trip through the reporter to the Sources rail", async () => {
+    const h = makeHarness();
+    const client = new FailoverChainClient(
+      new HeadEndpoint(1_000),
+      new HeadEndpoint(50_000),
+      { maxHeadLagBlocks: 1_000 },
+      new NoopLogger(),
+    );
+    await client.start();
+    expect(client.getStatus().mode).toBe("fallback");
+    const reporter = new RpcFailoverReporter("explorer", () => client.getStatus(), metaOver(h.exMeta), new NoopLogger());
+    await reporter.start();
+    await reporter.stop();
+    client.stop();
+
+    const s = await h.seam.buildSnapshot();
+    const explorer = s.rpcFailover.roles.find((r) => r.role === "explorer");
+    expect(explorer).toMatchObject({
+      mode: "fallback",
+      stale: false,
+      lastFailoverReason: "primary lagging 49000 blocks behind fallback",
+      primaryHead: 1_000,
+      fallbackHead: 50_000,
+      lagTripsTotal: 1,
+      failoverCount: 1,
+      fallbackChainCheck: "verified",
+      fallbackChainId: 4663,
+      expectedChainId: 4663,
+      refusedFailovers: 0,
+      beyondHeadRefusals: 0,
+    });
+    expect(explorer?.lastLagProbeAt).toEqual(expect.any(Number));
+
+    const rail = s.chain!.sources.roles.find((r) => r.role === "explorer");
+    expect(rail).toMatchObject({
+      state: "fallback",
+      primaryHead: 1_000,
+      fallbackHead: 50_000,
+      headLagBlocks: 49_000,
+      probedAt: explorer?.lastLagProbeAt,
+    });
+    expect(rail?.text).toContain("primary lagging 49000 blocks behind fallback");
+    expect(rail?.text).toContain("· primary lagging 49,000");
+    expect(s.rpcFailover.fallbackActive).toBe(true);
+    expect(refusalAlerts(s)).toEqual([]);
+  });
+
+  it("a primary momentarily ahead of the fallback reads as a lag of 0 on the rail", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      `${RPC_FAILOVER_KEY_PREFIX}explorer`,
+      failoverRecord("fallback", T0 - MIN, { primaryHead: 76_900_010, fallbackHead: 76_900_004, lastLagProbeAt: T0 }),
+    );
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.sources.roles.find((r) => r.role === "explorer")).toMatchObject({
+      primaryHead: 76_900_010,
+      fallbackHead: 76_900_004,
+      headLagBlocks: 0,
+      probedAt: T0,
+    });
+  });
+
+  it("a breaker whose fallback serves another chain reaches the dashboard as the refusal page", async () => {
+    const h = makeHarness();
+    const client = new FailoverChainClient(
+      new HeadEndpoint(1_000),
+      new HeadEndpoint(50_000, 1),
+      { maxHeadLagBlocks: 1_000, expectedChainId: 4663 },
+      new NoopLogger(),
+    );
+    await client.start();
+    expect(client.getStatus()).toMatchObject({ mode: "primary", fallbackChainCheck: "mismatch" });
+    const reporter = new RpcFailoverReporter("indexer", () => client.getStatus(), metaOver(h.exMeta), new NoopLogger());
+    await reporter.start();
+    await reporter.stop();
+    client.stop();
+
+    const s = await h.seam.buildSnapshot();
+    expect(s.rpcFailover.roles.find((r) => r.role === "indexer")).toMatchObject({
+      mode: "primary",
+      fallbackChainCheck: "mismatch",
+      fallbackChainId: 1,
+      expectedChainId: 4663,
+      lagTripsTotal: 0,
+    });
+    expect(tiers(refusalAlerts(s))).toEqual(["critical:RPC FALLBACK REFUSED"]);
+    expect(refusalAlerts(s)[0].message).toContain("serves chain 1, not 4663");
   });
 });

@@ -24,6 +24,11 @@ const IPFS_SCHEME_RE = /^ipfs:\/\/(?:ipfs\/)?(.+)$/i;
 /** CID-path sanity: CID segment then optional path, no traversal or query games. */
 const CID_PATH_RE = /^[a-zA-Z0-9]{32,128}(?:\/[a-zA-Z0-9._-]+)*$/;
 
+export function validIpfsPath(path: string): boolean {
+  return path.length <= 1024 && CID_PATH_RE.test(path) &&
+    path.split("/").every((segment) => segment !== "." && segment !== "..");
+}
+
 /** Extract the ipfs path (cid[/file…]) from any recognized IPFS-ish URL. */
 export function ipfsPathOf(url: string | null | undefined): string | null {
   const trimmed = url?.trim();
@@ -33,7 +38,7 @@ export function ipfsPathOf(url: string | null | undefined): string | null {
   // Strip query/fragment the gateway URL may carry — the CID identifies the
   // content; gateway params (size hints) don't survive re-homing.
   const path = m[1].split(/[?#]/, 1)[0];
-  return CID_PATH_RE.test(path) ? path : null;
+  return validIpfsPath(path) ? path : null;
 }
 
 /**

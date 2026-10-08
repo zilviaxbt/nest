@@ -14,12 +14,41 @@
  *   - decode: decodeSeaportOrderFulfilled, src/nft/decoders/seaport.ts
  *     (word-aligned manual parse, orientation, pro-rata allocation — the
  *     fixture tests in seaport.test.ts document the byte layout)
+ *   - emitter rule: NftSaleNormalizer's venue pass counts a fill only when the
+ *     LOG'S EMITTER is one of the venue's settlementContracts
+ *     (src/nft/venueRegistry.ts:54, Seaport 1.6). Anyone can emit a look-alike
+ *     OrderFulfilled from their own contract; only Seaport's code emits from
+ *     its address. MIRRORED: eth_getLogs is filtered by that address and every
+ *     returned log is re-checked, so a provider that ignored the filter still
+ *     lets nothing else through
+ *   - self-trade rule: MIRRORED. A leg naming one address as buyer AND seller
+ *     is the seller's mirror order of an offer accepted through
+ *     matchAdvancedOrders, never a sale: no movement proves it, so the live
+ *     normalizer drops it (NftSaleNormalizer.provenLeg, counted there as
+ *     selfTradeLegs). It is skipped here too and counted as selfTrade, so a
+ *     run over blocks the live normalizer already covered cannot bring that
+ *     double count back
+ *   - movement-evidence rule: otherwise deliberately NOT mirrored. The live
+ *     normalizer drops a leg that no same-tx nft_transfers /
+ *     nft_1155_transfers row proves; the explorer's NFT transfer history need
+ *     not reach back to genesis, so requiring it here would silently drop real
+ *     history. Genuine Seaport fills carry their transfers in the same tx, and
+ *     the emitter rule already shuts out forged events. Remaining divergence,
+ *     rare next to the mirror legs: a leg the live normalizer drops for want
+ *     of movement (a token sent to 0x0 instead of the buyer) or joins with its
+ *     other half (a third-party match, NftSaleNormalizer.joinThirdPartyMatches)
+ *     is written here as decoded. A --write run therefore belongs below the
+ *     live normalizer's cold-start block (its "NFT sale normalizer initialized
+ *     at live watermark" log line): pass --to, since TO defaults to the head
  *   - insert semantics: PgNftMarketRepository.insertSales — ON CONFLICT
  *     (tx_hash, log_index, fill_index) DO NOTHING, so reruns and overlap with
  *     the live normalizer can never double-write
  *   - pricing: native and WETH (WRAPPED_NATIVE_ADDRESS) value 1:1 at 18
  *     decimals; other ERC-20 currencies store price_native NULL and are KEPT —
- *     the standalone script has no PriceService (honest null, never guessed)
+ *     the standalone script has no PriceService (honest null, never guessed).
+ *     The live normalizer values USDG at the native/USD rate in force at the
+ *     sale's block; scripts/repair-nft-usdg-prices.mjs gives backfilled USDG
+ *     rows that value wherever the reference pool's trades are still stored
  *
  * CHECKPOINTED: with --write, progress persists in the explorer meta table
  * under 'script:nft_sales_backfill_block' after every chunk, so a rerun
@@ -107,6 +136,12 @@ const RPC_HOST = (() => {
 
 /** OrderFulfilled topic0 — src/nft/decoders/seaport.ts:10 / venueRegistry.ts. */
 const SEAPORT_TOPIC = "0x9d9af8e38d66c62e2c12f0225249fd9d721c54b83f48d9352c97c6cacdcb6f31";
+/**
+ * The only emitter whose OrderFulfilled counts: the Seaport 1.6 settlement
+ * contract, venueRegistry.ts:54 (the seaport entry's settlementContracts,
+ * which the live normalizer's emitter check reads). Lowercase.
+ */
+const SEAPORT_SETTLEMENT = "0x0000000000000068f116a894984e2db1123eb395";
 /** venue slug for rows this sweep writes — venueRegistry.ts seaport entry. */
 const VENUE = "seaport";
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -147,7 +182,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** One chunk fetch with a single halved-range retry (fill-explorer-gap.mjs idiom). */
 async function fetchLogs(a, b) {
   const get = (x, y) =>
-    rpc("eth_getLogs", [{ fromBlock: hex(x), toBlock: hex(y), topics: [[SEAPORT_TOPIC]] }], LOG_TIMEOUT_MS);
+    rpc(
+      "eth_getLogs",
+      [{ fromBlock: hex(x), toBlock: hex(y), address: SEAPORT_SETTLEMENT, topics: [[SEAPORT_TOPIC]] }],
+      LOG_TIMEOUT_MS,
+    );
   try {
     return await get(a, b);
   } catch (err) {
@@ -327,8 +366,10 @@ async function tsForBlocks(blockNumbers, lo, hi) {
   return out;
 }
 
-/** Patch zero-address parties from the stored same-tx ERC-721 transfer join —
- * the NftSaleNormalizer.patchParties mirror (write mode only). */
+/** Patch zero-address parties from the stored same-tx ERC-721 transfer join
+ * (write mode only). This is the normalizer's patch from before its evidence
+ * rule (NftSaleNormalizer.provenLeg): zero parties only, and a row with no
+ * transfer to patch from keeps its honest zeroes instead of being dropped. */
 async function patchParties(rows) {
   if (!db) return rows;
   const need = rows.filter((r) => r.buyer === ZERO || r.seller === ZERO);
@@ -403,13 +444,15 @@ if (!Number.isInteger(TO) || TO < FROM) usage("--to must be >= --from");
 
 console.log(
   `${WRITE ? "WRITE" : "DRY-RUN"}: sweeping OrderFulfilled over [${FROM}, ${TO}] ` +
-    `chunk=${CHUNK} pace=${PACE_MS}ms venue=${VENUE}`,
+    `chunk=${CHUNK} pace=${PACE_MS}ms venue=${VENUE} emitter=${SEAPORT_SETTLEMENT}`,
 );
 
 let totalLogs = 0;
 let totalSales = 0;
 let totalInserted = 0;
 let totalSkipped = 0;
+let totalForeign = 0;
+let totalSelfTrade = 0;
 
 for (let a = FROM; a <= TO; a += CHUNK) {
   const b = Math.min(TO, a + CHUNK - 1);
@@ -419,6 +462,11 @@ for (let a = FROM; a <= TO; a += CHUNK) {
   const rows = [];
   const blockSet = new Set();
   for (const log of logs) {
+    // The emitter rule never rests on the provider honoring the address filter.
+    if (String(log.address ?? "").toLowerCase() !== SEAPORT_SETTLEMENT) {
+      totalForeign += 1;
+      continue;
+    }
     const legs = decodeOrderFulfilled(log);
     if (legs === null) {
       totalSkipped += 1;
@@ -427,6 +475,12 @@ for (let a = FROM; a <= TO; a += CHUNK) {
     const blockNumber = num(log.blockNumber);
     blockSet.add(blockNumber);
     for (const leg of legs) {
+      // The seller's mirror leg (buyer = seller): never a sale, and the live
+      // normalizer drops it, so neither may this sweep (header: self-trade rule).
+      if (leg.buyer !== ZERO && leg.buyer === leg.seller) {
+        totalSelfTrade += 1;
+        continue;
+      }
       rows.push({
         tx_hash: log.transactionHash.toLowerCase(),
         log_index: num(log.logIndex),
@@ -458,7 +512,9 @@ for (let a = FROM; a <= TO; a += CHUNK) {
   console.log(
     `[${a}-${b}] logs=${logs.length} sales=${rows.length}` +
       (WRITE ? ` inserted(chunk-total)=${totalInserted}` : "") +
-      (totalSkipped ? ` skipped=${totalSkipped}` : ""),
+      (totalSkipped ? ` skipped=${totalSkipped}` : "") +
+      (totalForeign ? ` foreignEmitter=${totalForeign}` : "") +
+      (totalSelfTrade ? ` selfTrade=${totalSelfTrade}` : ""),
   );
   if (PACE_MS > 0 && b < TO) await sleep(PACE_MS);
 }
@@ -466,6 +522,6 @@ for (let a = FROM; a <= TO; a += CHUNK) {
 console.log(
   `DONE: logs=${totalLogs} saleRows=${totalSales} ` +
     (WRITE ? `inserted=${totalInserted} ` : "(dry-run, nothing written) ") +
-    `undecodable=${totalSkipped}`,
+    `undecodable=${totalSkipped} foreignEmitter=${totalForeign} selfTrade=${totalSelfTrade}`,
 );
 if (db) await db.end();

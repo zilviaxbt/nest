@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { RpcBlock, RpcReceipt } from "../../types";
 import { fakeClient, makeEnv } from "../../test/kit";
@@ -128,7 +128,7 @@ function makeFixture(blockNumbers: number[], discovered: number[]) {
     discoverTransactionBlocks: async () =>
       discovered.map((n) => ({ hash: `0xt${n}`, blockNumber: n })),
   };
-  return { env, indexer, aggregator, seam };
+  return { env, indexer, aggregator, backfiller, seam, client };
 }
 
 async function txCountAtoB(env: ReturnType<typeof makeEnv>): Promise<number> {
@@ -181,5 +181,96 @@ describe("AddressBackfiller exactly-once aggregation", () => {
     await seam.runOne(WALLET_A);
     expect(await txCountAtoB(env)).toBe(1);
     expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(1);
+  });
+
+  it("repairs a block the sweep passed while that block's fetch was still pending, exactly once", async () => {
+    // The race a job-wide watermark read lost: the sweep advanced over the
+    // block between the job's start and the block's commit, so the block was
+    // neither swept nor repaired.
+    const { env, indexer, aggregator, seam, client } = makeFixture([100, 120], [100]);
+    await indexer.ingestBlock(120); // data ahead of the backfilled block
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 50);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+
+    let fetching!: () => void, release!: () => void;
+    const started = new Promise<void>((resolve) => { fetching = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetchBlock = client.getBlockWithTransactions.bind(client);
+    vi.spyOn(client, "getBlockWithTransactions").mockImplementation(async (n: number) => {
+      if (n === 100) {
+        fetching();
+        await gate;
+      }
+      return fetchBlock(n);
+    });
+    const job = seam.runOne(WALLET_A);
+    await started;
+
+    // The sweep passes block 100 while it is still absent: [51, 119] is an
+    // empty gap, so the pass jumps to 120 and covers [120, 150].
+    expect(await aggregator.runOnce()).toBe(31);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBe(150);
+    expect(await txCountAtoB(env)).toBe(1);
+
+    release();
+    await job;
+    // Block 100 committed behind the watermark its own commit read (150), so
+    // the job repaired it, once.
+    expect(await txCountAtoB(env)).toBe(2);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(2);
+
+    // Nothing counts it again: a re-run finds it indexed, and the sweep has passed it.
+    await seam.runOne(WALLET_A);
+    expect(await aggregator.runOnce()).toBe(0);
+    expect(await txCountAtoB(env)).toBe(2);
+  });
+
+  it("counts every block a job committed when another block fails, and the failed one once on the re-run", async () => {
+    // The sweep passed all three blocks while they were absent, so each is the
+    // job's to repair. Block 110's receipt cannot be served yet. The job used
+    // to fail straight away at that block, skipping the aggregation, and the
+    // other worker went on committing blocks in the background; none of the
+    // committed blocks was ever novel again, so nothing ever counted them.
+    const { env, aggregator, backfiller, seam, client } = makeFixture([100, 110, 120], [100, 110, 120]);
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 150);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    let receiptUnavailable = true;
+    const fetchReceipt = client.getTransactionReceipt.bind(client);
+    vi.spyOn(client, "getTransactionReceipt").mockImplementation(async (hash: string) =>
+      receiptUnavailable && hash === "0xt110" ? null : fetchReceipt(hash),
+    );
+
+    await seam.runOne(WALLET_A);
+    // Blocks 100 and 120 landed and were counted before the job reported 110.
+    expect(await txCountAtoB(env)).toBe(2);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(2);
+    const failed = await backfiller.getStatus(WALLET_A);
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toContain("Block 110");
+
+    // The RPC recovers and the address is opened again: only block 110 is new.
+    receiptUnavailable = false;
+    await seam.runOne(WALLET_A);
+    expect(await txCountAtoB(env)).toBe(3);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(3);
+    expect((await backfiller.getStatus(WALLET_A)).status).toBe("complete");
+    expect(await aggregator.runOnce()).toBe(0);
+    expect(await txCountAtoB(env)).toBe(3);
+  });
+
+  it("stops taking new blocks once it has seen a failure per worker, as in an RPC outage", async () => {
+    const { env, backfiller, seam, client } = makeFixture([100, 110, 120, 130], [100, 110, 120, 130]);
+    const requested: number[] = [];
+    vi.spyOn(client, "getBlockWithTransactions").mockImplementation(async (n: number) => {
+      requested.push(n);
+      throw new Error("RPC unavailable");
+    });
+
+    await seam.runOne(WALLET_A);
+    // Two workers: the first two blocks fail, and at most one more starts
+    // before the job sees both failures; the last block is never requested.
+    expect(requested).not.toContain(130);
+    expect((await backfiller.getStatus(WALLET_A)).status).toBe("failed");
+    expect(await env.explorer.blocks.count()).toBe(0);
   });
 });

@@ -4,6 +4,8 @@ import {
   getAddress,
   maxUint256,
   parseUnits,
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
   type Address,
   type EIP1193Provider,
 } from "viem";
@@ -18,13 +20,36 @@ import {
   expectedV2Burn,
   minAmountDisplay,
   minBpsFor,
+  parseLiquidityAmount,
   readPoolFee,
   removeV2Liquidity,
   setLiquidityReadClient,
   tokenDecimals,
+  positionsForPool,
+  quoteOtherAmount,
+  removeV3Liquidity,
+  truncateDecimalAmount,
+  advanceLiquidityTransaction,
+  checkLiquidityTransaction,
+  LIQUIDITY_DROPPED_HEAD_MARGIN_MS,
+  LIQUIDITY_VERDICT_HOLD_MS,
+  POSITION_POOL_MISMATCH_MESSAGE,
+  type V3Position,
   withdrawalDisclosure,
   type LiquidityReadClient,
+  type LiquiditySuspicion,
 } from "./actions";
+import {
+  LIQUIDITY_BUSY_MESSAGE,
+  LIQUIDITY_DEADLINE_MARGIN_MS,
+  LIQUIDITY_DEADLINE_SECONDS,
+  LIQUIDITY_STUCK_AFTER_MS,
+  LiquidityPendingError,
+  readLiquidityTransaction,
+  resetLiquidityTransactionsForTests,
+  writeLiquidityTransaction,
+  type LiquidityTransaction,
+} from "./pending";
 import { TARGET_CHAIN } from "@/lib/wallet/chain";
 import {
   UNSUPPORTED_DEX_MESSAGE,
@@ -149,6 +174,11 @@ function decodeRouterCall(tx: TxRequest): { functionName: string; args: readonly
 }
 
 afterEach(() => {
+  // Forget every tracked broadcast and in-flight reservation, so no test starts
+  // blocked by the pending record or the wallet reservation another one left.
+  resetLiquidityTransactionsForTests();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
   setLiquidityReadClient(null);
   vi.unstubAllEnvs();
   vi.resetModules();
@@ -221,7 +251,8 @@ describe("readPoolFee", () => {
     // could point a deposit at a different pool than the one displayed.
     const { client } = fakeClient({ fee: new Error("rpc down") });
     setLiquidityReadClient(client);
-    await expect(readPoolFee(POOL)).rejects.toThrow();
+    // In the house fail-closed words, not as a raw viem error.
+    await expect(readPoolFee(POOL)).rejects.toThrow(/could not read this pool's fee tier.*try again in a moment/i);
   });
 
   it("rejects an unusable fee", async () => {
@@ -620,6 +651,11 @@ describe("removeV2Liquidity", () => {
       expect.any(BigInt),
     ]);
   });
+
+  it("records the deadline its calldata carries, so tracking knows when it runs out", async () => {
+    const call = await removeAndDecode({ ...reserves, token0: TOKEN_A }, { tokenA: TOKEN_A, tokenB: TOKEN_B });
+    expect(readLiquidityTransaction(OWNER)?.deadline).toBe(Number(call.args[6] as bigint));
+  });
 });
 
 describe("addLiquidity", () => {
@@ -697,16 +733,93 @@ describe("addLiquidity", () => {
   });
 });
 
+describe("quoteOtherAmount", () => {
+  // Every quote below is one the app generates itself, so a deposit that refuses
+  // it is a deposit the user cannot make without retyping the number.
+  it("cuts a 6-decimal quote so the deposit accepts it", () => {
+    const amount = quoteOtherAmount("1", 1, 0.25001234, 6);
+    expect(amount).toBe("0.250012");
+    expect(parseLiquidityAmount(amount, 6)).toBe(250_012n);
+  });
+
+  it("cuts a quote to a 2-decimal token's precision", () => {
+    const amount = quoteOtherAmount("1", 1, 12.3456, 2);
+    expect(amount).toBe("12.34");
+    expect(parseLiquidityAmount(amount, 2)).toBe(1_234n);
+  });
+
+  it("cuts a quote below 1e-4 to an 8-decimal token's precision", () => {
+    const amount = quoteOtherAmount("1", 1, 0.000012345679, 8);
+    expect(amount).toBe("0.00001234");
+    expect(parseLiquidityAmount(amount, 8)).toBe(1_234n);
+  });
+
+  it("writes a memecoin-sized quote as a plain decimal", () => {
+    // 1000 MEME in a pool pricing it at 1e-10 ETH: 1e-7 ETH, which toPrecision
+    // would write as "1.0000000e-7" and parseUnits would refuse.
+    const amount = quoteOtherAmount("1000", 1e12, 100, 18);
+    expect(amount).toBe("0.0000001");
+    expect(parseLiquidityAmount(amount, 18)).toBe(100_000_000_000n);
+  });
+
+  it("rounds down, never up, so a quote never asks for more than the reserves imply", () => {
+    expect(quoteOtherAmount("1", 1, 0.99999999, 6)).toBe("0.999999");
+  });
+
+  it("drops trailing zeros and gives no quote when nothing survives the cut", () => {
+    expect(quoteOtherAmount("1", 1, 2, 18)).toBe("2");
+    expect(quoteOtherAmount("1", 1e12, 1, 6)).toBe("");
+  });
+
+  it("leaves the quote uncut while the decimals are unknown", () => {
+    expect(quoteOtherAmount("1", 1, 0.25001234)).toBe("0.25001234");
+  });
+});
+
+describe("truncateDecimalAmount", () => {
+  it("cuts the fraction, keeps the integer part and drops trailing zeros", () => {
+    expect(truncateDecimalAmount("12.345600", 4)).toBe("12.3456");
+    expect(truncateDecimalAmount("12.345600", 0)).toBe("12");
+    expect(truncateDecimalAmount("007.50", 6)).toBe("7.5");
+  });
+
+  it("returns an empty string for zero rather than a zero amount", () => {
+    expect(truncateDecimalAmount("0.0000001", 6)).toBe("");
+    expect(truncateDecimalAmount("", 6)).toBe("");
+  });
+
+  it("leaves text that is not a plain decimal for the parser to refuse", () => {
+    expect(truncateDecimalAmount("1e+21", 6)).toBe("1e+21");
+  });
+});
+
 describe("minAmountDisplay", () => {
   it("applies the same tolerance the router will enforce", () => {
-    expect(minAmountDisplay("100", DEFAULT_SLIPPAGE_BPS)).toBe("99.0000");
-    expect(minAmountDisplay("1", 250)).toBe("0.9750");
+    expect(minAmountDisplay("100", DEFAULT_SLIPPAGE_BPS)).toBe("99");
+    expect(minAmountDisplay("1", 250)).toBe("0.975");
   });
 
   it("shows nothing rather than a wrong number for input that is not an amount", () => {
     for (const v of ["", "  ", "abc", "0", "-1", "1e18"]) {
       expect(minAmountDisplay(v, DEFAULT_SLIPPAGE_BPS)).toBe("");
     }
+  });
+
+  it("cuts an 18-decimal floor to six significant figures", () => {
+    // Enforced: ceil(1.234567890123456789e18 * 0.99) = 1.222222211222222222e18 wei.
+    expect(minAmountDisplay("1.234567890123456789", DEFAULT_SLIPPAGE_BPS, 18)).toBe("1.22222");
+    expect(minAmountDisplay("0.0000123456789", DEFAULT_SLIPPAGE_BPS, 18)).toBe("0.0000122222");
+  });
+
+  it("rounds the shown floor down, never above the floor enforced", () => {
+    // 1.9999999 at 0% tolerance enforces exactly 1.9999999; rounding to six
+    // figures would print 2, a floor the router does not promise.
+    expect(minAmountDisplay("1.9999999", 0, 18)).toBe("1.99999");
+  });
+
+  it("keeps every whole-number digit of a large floor", () => {
+    expect(minAmountDisplay("123456.789", DEFAULT_SLIPPAGE_BPS, 18)).toBe("122222");
+    expect(minAmountDisplay("10000000", DEFAULT_SLIPPAGE_BPS, 18)).toBe("9900000");
   });
 });
 
@@ -723,8 +836,8 @@ describe("depositDisclosure", () => {
     const rows = depositDisclosure(base);
     const by = (label: string) => rows.find((r) => r.label === label);
     expect(by("Max slippage")?.value).toBe("1%");
-    expect(by("Minimum ETH")?.value).toBe("0.9900 ETH");
-    expect(by("Minimum USDC")?.value).toBe("1980.0000 USDC");
+    expect(by("Minimum ETH")?.value).toBe("0.99 ETH");
+    expect(by("Minimum USDC")?.value).toBe("1980 USDC");
     expect(by("Approving")?.address).toBe(V2_ROUTER);
   });
 
@@ -779,3 +892,473 @@ describe("the read-client seam", () => {
     expect(await tokenDecimals(TOKEN_A)).toBe(8);
   });
 });
+
+describe("liquidity review regressions", () => {
+  const addParams = (provider: EIP1193Provider) => ({
+    provider, owner: OWNER, version: "v2" as const, poolAddress: POOL,
+    tokenA: TOKEN_A, tokenB: TOKEN_B, amountA: "1", amountB: "1", useNativeEth: false,
+  });
+
+  it("rejects rounding a low-decimal deposit upward before any approval", async () => {
+    const { client, log } = fakeClient({ decimals: 0 });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(addLiquidity({ ...addParams(provider), amountA: "1.6" })).rejects.toThrow("0 decimal places");
+    expect(sent).toEqual([]);
+  });
+
+  it("rounds positive minimums upward and discloses the same discrete floor", async () => {
+    const { client, log } = fakeClient({ decimals: 0, getPair: POOL, getReserves: [10n, 10n, 0], allowance: 0n });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await addLiquidity(addParams(provider));
+    const call = decodeRouterCall(sent.at(-1)!);
+    expect(call.args.slice(2, 6)).toEqual([1n, 1n, 1n, 1n]);
+    expect(minAmountDisplay("1", 100, 0)).toBe("1");
+    expect(minAmountDisplay("1.6", 100, 0)).toBe("");
+    expect(minAmountDisplay("0.000001", 100, 6)).toBe("0.000001");
+  });
+
+  it("returns a plain decimal autoquote that can be encoded", () => {
+    const amount = quoteOtherAmount("1", 1_000_000_000, 1);
+    expect(amount).not.toMatch(/[eE]/);
+    expect(parseUnits(amount, 18)).toBe(1_000_000_000n);
+  });
+
+  it("matches only NFTs from the chosen token pair and fee tier", () => {
+    const base: V3Position = { tokenId: 1n, token0: TOKEN_A, token1: TOKEN_B, fee: 500,
+      tickLower: -10, tickUpper: 10, liquidity: 10n, tokensOwed0: 0n, tokensOwed1: 0n };
+    const positions = [base, { ...base, tokenId: 2n, fee: 3000 }];
+    expect(positionsForPool(positions, TOKEN_B, TOKEN_A, 3000).map(p => p.tokenId)).toEqual([2n]);
+    expect(positionsForPool(positions, TOKEN_A, TOKEN_B, null)).toEqual([]);
+  });
+
+  it("refuses an NFT from another pool before simulating or sending its withdrawal", async () => {
+    const position = [0n, ZERO, TOKEN_A, TOKEN_B, 500, -10, 10, 10n, 0n, 0n, 0n, 0n];
+    const { client, log } = fakeClient({ positions: position, getPool: OTHER_POOL });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(removeV3Liquidity({ provider, owner: OWNER, tokenId: 1n, poolAddress: POOL, liquidity: 10n }))
+      .rejects.toThrow(POSITION_POOL_MISMATCH_MESSAGE);
+    expect(sent).toEqual([]);
+  });
+
+  it("reports a failed position read as retryable, before any pool lookup or send", async () => {
+    const { client, log } = fakeClient({ positions: new Error("HttpRequestError: 429") });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(removeV3Liquidity({ provider, owner: OWNER, tokenId: 1n, poolAddress: POOL, liquidity: 10n }))
+      .rejects.toThrow(/could not read this position.*try again in a moment/i);
+    expect(log).not.toContain("read:getPool");
+    expect(sent).toEqual([]);
+  });
+
+  it("retains the broadcast hash on receipt failure and refuses a duplicate deposit", async () => {
+    vi.useFakeTimers();
+    const { client, log } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
+    let available = false;
+    client.getTransactionReceipt = vi.fn(async () => {
+      if (!available) throw new Error("receipt unavailable");
+      return { status: "success" };
+    }) as unknown as LiquidityReadClient["getTransactionReceipt"];
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    const onBroadcast = vi.fn((hash: `0x${string}`) => {
+      expect(readLiquidityTransaction(OWNER)?.hash).toBe(hash);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("pending");
+    });
+    const submitted = addLiquidity({ ...addParams(provider), onBroadcast });
+    const assertion = expect(submitted).rejects.toBeInstanceOf(LiquidityPendingError);
+    await vi.runAllTimersAsync();
+    await assertion;
+    const recorded = readLiquidityTransaction(OWNER)!;
+    expect(onBroadcast).toHaveBeenCalledWith(recorded.hash);
+    expect(recorded.status).toBe("pending");
+    await expect(addLiquidity(addParams(provider))).rejects.toBeInstanceOf(LiquidityPendingError);
+    expect(sent).toHaveLength(1);
+    expect((await checkLiquidityTransaction(recorded, null)).row.status).toBe("pending");
+    available = true;
+    expect((await checkLiquidityTransaction(recorded, null)).row.status).toBe("confirmed");
+  });
+
+  it("reserves the action while the wallet is open and rejects a concurrent deposit", async () => {
+    const { client } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
+    setLiquidityReadClient(client);
+    let broadcast!: (hash: string) => void;
+    const sent = vi.fn(() => new Promise<string>(resolve => { broadcast = resolve; }));
+    const provider = { request: async ({ method }: { method: string }) =>
+      method === "eth_chainId" ? TARGET_CHAIN.chainIdHex : sent() } as unknown as EIP1193Provider;
+    const params = { provider, owner: OWNER, version: "v2" as const, poolAddress: POOL,
+      tokenA: TOKEN_A, tokenB: TOKEN_B, amountA: "1", amountB: "1", useNativeEth: false };
+    const first = addLiquidity(params);
+    await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+    await expect(addLiquidity(params)).rejects.toThrow(LIQUIDITY_BUSY_MESSAGE);
+    broadcast(`0x${"34".repeat(32)}`);
+    await first;
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses the send when another tab holds the wallet reservation", async () => {
+    // The in-page Set is empty here, so only the Web Lock stands between this
+    // call and a second wallet prompt: navigator.locks hands back no lock when
+    // another tab already holds it.
+    const request = vi.fn(async (_name: string, _options: unknown, callback: (lock: null) => unknown) => callback(null));
+    vi.stubGlobal("navigator", { locks: { request } });
+    const { client, log } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(addLiquidity(addParams(provider))).rejects.toThrow(LIQUIDITY_BUSY_MESSAGE);
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining(OWNER.toLowerCase()),
+      { ifAvailable: true },
+      expect.any(Function),
+    );
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("checkLiquidityTransaction", () => {
+  const HASH = `0x${"77".repeat(32)}` as const;
+  const SENT_AT = 1_000_000_000_000;
+  const MINUTE = 60_000;
+  const pendingRow = (over: Partial<LiquidityTransaction> = {}): LiquidityTransaction => ({
+    owner: OWNER.toLowerCase(),
+    hash: HASH,
+    chainId: 4663,
+    submittedAt: SENT_AT,
+    status: "pending",
+    ...over,
+  });
+
+  const notFound = {
+    receipt: (): never => {
+      throw new TransactionReceiptNotFoundError({ hash: HASH });
+    },
+    tx: (): never => {
+      throw new TransactionNotFoundError({ hash: HASH });
+    },
+  };
+  const rpcDown = (): never => {
+    throw new Error("HttpRequestError: 503");
+  };
+  const unmined = (nonce: number) => () => ({ hash: HASH, nonce, blockNumber: null });
+  /** A current node: its head is the moment of the poll. */
+  const currentHead = (now: number) => () => Math.floor(now / 1000);
+  /**
+   * When pendingRow() (no stored deadline, so the latest one it can have had)
+   * becomes stuck: its deadline, plus the margin for a fast browser clock.
+   */
+  const STUCK_AT = SENT_AT + LIQUIDITY_DEADLINE_SECONDS * 1000 + LIQUIDITY_DEADLINE_MARGIN_MS;
+
+  /**
+   * The chain as the poll sees it. Each answer is a value or a thrower, so a test
+   * can tell a definite "not found" (viem's named errors) from an RPC failure,
+   * which must never count as evidence. Unstubbed reads answer "not found".
+   */
+  function chain(answers: {
+    receipt?: () => unknown;
+    tx?: () => unknown;
+    count?: () => number;
+    headSeconds?: () => number;
+  }): string[] {
+    const reads: string[] = [];
+    const client = {
+      async getTransactionReceipt() {
+        reads.push("receipt");
+        return (answers.receipt ?? notFound.receipt)();
+      },
+      async getTransaction() {
+        reads.push("tx");
+        return (answers.tx ?? notFound.tx)();
+      },
+      async getTransactionCount() {
+        reads.push("count");
+        if (!answers.count) throw new Error("unstubbed count");
+        return answers.count();
+      },
+      async getBlock() {
+        reads.push("head");
+        if (!answers.headSeconds) throw new Error("unstubbed head");
+        return { timestamp: BigInt(answers.headSeconds()) };
+      },
+    };
+    setLiquidityReadClient(client as unknown as LiquidityReadClient);
+    return reads;
+  }
+
+  it("ends the record with the receipt's verdict", async () => {
+    chain({ receipt: () => ({ status: "success" }) });
+    expect((await checkLiquidityTransaction(pendingRow(), null, SENT_AT)).row.status).toBe("confirmed");
+    chain({ receipt: () => ({ status: "reverted" }) });
+    expect((await checkLiquidityTransaction(pendingRow(), null, SENT_AT)).row.status).toBe("reverted");
+  });
+
+  it("never reads an RPC outage as evidence, however long it lasts", async () => {
+    // The read RPC being down is the case this tracking exists for: a record
+    // that unblocked on errors alone would re-enable a deposit that went through.
+    const now = SENT_AT + 60 * MINUTE;
+    const reads = chain({ receipt: rpcDown, tx: rpcDown, headSeconds: currentHead(now) });
+    const result = await checkLiquidityTransaction(pendingRow(), null, now);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+    expect(reads).toEqual(["receipt"]);
+  });
+
+  it("stores the nonce once a node returns the transaction", async () => {
+    chain({ tx: unmined(7), count: () => 7 });
+    const result = await checkLiquidityTransaction(pendingRow(), null, SENT_AT + MINUTE);
+    expect(result.row).toMatchObject({ status: "pending", nonce: 7 });
+    expect(result.suspicion).toBeNull();
+  });
+
+  it("ends a record as replaced only after the taken nonce has held for the hold time", async () => {
+    // Mined nonce 8 > this transaction's 7: another transaction took the slot.
+    chain({ count: () => 8 });
+    const row = pendingRow({ nonce: 7 });
+    const first = await checkLiquidityTransaction(row, null, SENT_AT + MINUTE);
+    expect(first.row.status).toBe("pending");
+    expect(first.suspicion).toEqual({ hash: HASH, kind: "replaced", since: SENT_AT + MINUTE });
+
+    const early = await checkLiquidityTransaction(row, first.suspicion, SENT_AT + MINUTE + LIQUIDITY_VERDICT_HOLD_MS - 1);
+    expect(early.row.status).toBe("pending");
+    expect(early.suspicion).toBe(first.suspicion);
+
+    const held = await checkLiquidityTransaction(row, first.suspicion, SENT_AT + MINUTE + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(held.row.status).toBe("replaced");
+    expect(held.suspicion).toBeNull();
+  });
+
+  it("takes a receipt that turns up on the last look over the inference", async () => {
+    let receipts = 0;
+    chain({
+      receipt: () => {
+        receipts += 1;
+        // The poll's first read misses it; the read just before ending the record finds it.
+        if (receipts === 1) notFound.receipt();
+        return { status: "success" };
+      },
+      count: () => 8,
+    });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(receipts).toBe(2);
+    expect(result.row.status).toBe("confirmed");
+  });
+
+  it("does not suspect a transaction the node reports as mined", async () => {
+    // A receipt read that lands on a lagging node, beside a transaction read that
+    // shows a block: the deposit went through, so nothing may unblock.
+    chain({ tx: () => ({ hash: HASH, nonce: 7, blockNumber: 123n }), count: () => 8 });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+  });
+
+  it("drops a held suspicion once the nonce is seen not taken", async () => {
+    chain({ count: () => 7 });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+  });
+
+  it("keeps a held suspicion when the nonce read fails, without ending the record", async () => {
+    chain({ count: rpcDown });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBe(suspicion);
+  });
+
+  it("waits the full stuck time before it suspects a hash nobody has seen", async () => {
+    for (const now of [SENT_AT + LIQUIDITY_STUCK_AFTER_MS - 1, STUCK_AT - 1]) {
+      const reads = chain({ headSeconds: currentHead(now) });
+      const result = await checkLiquidityTransaction(pendingRow(), null, now);
+      expect(result.row.status).toBe("pending");
+      expect(result.suspicion).toBeNull();
+      expect(reads).not.toContain("head");
+    }
+  });
+
+  it("keeps a deposit pending while its own deadline still lets it go through", async () => {
+    // A real v2 deposit through the module, with an unlimited allowance standing,
+    // whose receipt never shows up: the wallet holds it behind an earlier
+    // transaction, so no node has it yet. Its calldata stays valid for 20 minutes.
+    vi.useFakeTimers();
+    vi.setSystemTime(SENT_AT);
+    const { client, log } = fakeClient({
+      decimals: 18, getPair: POOL, getReserves: [10n ** 21n, 10n ** 21n, 0], allowance: maxUint256,
+    });
+    client.getTransactionReceipt = (async () => notFound.receipt()) as unknown as LiquidityReadClient["getTransactionReceipt"];
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    const deposit = addLiquidity({
+      provider, owner: OWNER, version: "v2", poolAddress: POOL, tokenA: TOKEN_A, tokenB: TOKEN_B,
+      amountA: "1", amountB: "1", useNativeEth: false, approvalMode: "unlimited",
+    });
+    const handedOff = expect(deposit).rejects.toBeInstanceOf(LiquidityPendingError);
+    await vi.runAllTimersAsync();
+    await handedOff;
+    vi.useRealTimers();
+    const deadline = Number(decodeRouterCall(sent[0]).args[7] as bigint);
+    expect(readLiquidityTransaction(OWNER)).toMatchObject({ status: "pending", submittedAt: SENT_AT, deadline });
+    expect(deadline * 1000).toBe(SENT_AT + 20 * MINUTE);
+
+    // A current node with no record of the hash. Ending the record ten minutes in
+    // re-enabled Add, and with the allowance standing a second deposit went
+    // through beside the first once the wallet sent it.
+    let suspicion: LiquiditySuspicion | null = null;
+    for (const at of [10 * MINUTE, 10 * MINUTE + LIQUIDITY_VERDICT_HOLD_MS, 15 * MINUTE, 20 * MINUTE + LIQUIDITY_VERDICT_HOLD_MS]) {
+      chain({ headSeconds: currentHead(SENT_AT + at) });
+      suspicion = await advanceLiquidityTransaction(OWNER, suspicion, SENT_AT + at);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("pending");
+    }
+    expect(suspicion).toBeNull();
+
+    // Past the deadline by this browser's clock and on the node's head, the
+    // calldata can never go through, and the record ends as before.
+    const stuckAt = deadline * 1000 + LIQUIDITY_DEADLINE_MARGIN_MS;
+    chain({ headSeconds: currentHead(stuckAt) });
+    suspicion = await advanceLiquidityTransaction(OWNER, suspicion, stuckAt);
+    chain({ headSeconds: currentHead(stuckAt + LIQUIDITY_VERDICT_HOLD_MS) });
+    await advanceLiquidityTransaction(OWNER, suspicion, stuckAt + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(readLiquidityTransaction(OWNER)?.status).toBe("dropped");
+  });
+
+  it("keeps a record with a known, unused nonce pending until its deadline has passed", async () => {
+    // Nonce 7 is still free (the count is 7), so the hash can still be mined.
+    const row = pendingRow({ nonce: 7, deadline: SENT_AT / 1000 + LIQUIDITY_DEADLINE_SECONDS });
+    let suspicion: LiquiditySuspicion | null = null;
+    for (const at of [SENT_AT + 10 * MINUTE, SENT_AT + 10 * MINUTE + LIQUIDITY_VERDICT_HOLD_MS]) {
+      chain({ count: () => 7, headSeconds: currentHead(at) });
+      const result = await checkLiquidityTransaction(row, suspicion, at);
+      expect(result.row.status).toBe("pending");
+      suspicion = result.suspicion;
+    }
+    expect(suspicion).toBeNull();
+    // Past the deadline the router refuses the calldata whatever the nonce, so
+    // the free slot no longer means it can go through.
+    chain({ count: () => 7, headSeconds: currentHead(STUCK_AT) });
+    const first = await checkLiquidityTransaction(row, null, STUCK_AT);
+    chain({ count: () => 7, headSeconds: currentHead(STUCK_AT + LIQUIDITY_VERDICT_HOLD_MS) });
+    expect((await checkLiquidityTransaction(row, first.suspicion, STUCK_AT + LIQUIDITY_VERDICT_HOLD_MS)).row.status)
+      .toBe("dropped");
+  });
+
+  it("never drops a mined hash on a stalled node, whatever the browser clock says", async () => {
+    // The browser clock runs five minutes slow, so the record dates the send five
+    // minutes early, and the read node stalled a minute before the real send: it
+    // has not reached the block the deposit went into. Measured against the
+    // browser clock, its head looked past the send.
+    const realSend = SENT_AT;
+    const browserSend = realSend - 5 * MINUTE;
+    const row = pendingRow({ submittedAt: browserSend, deadline: browserSend / 1000 + LIQUIDITY_DEADLINE_SECONDS });
+    const frozenHead = () => Math.floor((realSend - MINUTE) / 1000);
+    let suspicion: LiquiditySuspicion | null = null;
+    for (const minutes of [10, 10.5, 30, 60, 24 * 60]) {
+      chain({ headSeconds: frozenHead });
+      const result = await checkLiquidityTransaction(row, suspicion, browserSend + minutes * MINUTE);
+      expect(result.row.status).toBe("pending");
+      suspicion = result.suspicion;
+    }
+    expect(suspicion).toBeNull();
+  });
+
+  it("ends a record as dropped once a current node has held no record of it for the hold time", async () => {
+    const at = STUCK_AT;
+    chain({ headSeconds: currentHead(at) });
+    const first = await checkLiquidityTransaction(pendingRow(), null, at);
+    expect(first.row.status).toBe("pending");
+    expect(first.suspicion).toMatchObject({ kind: "dropped", since: at });
+
+    chain({ headSeconds: currentHead(at + LIQUIDITY_VERDICT_HOLD_MS) });
+    const held = await checkLiquidityTransaction(pendingRow(), first.suspicion, at + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(held.row.status).toBe("dropped");
+  });
+
+  it("never drops a hash on the word of a stalled node", async () => {
+    // A node whose head stopped before the send (plus the margin) has simply not
+    // reached the transaction yet; its "not found" proves nothing.
+    const at = SENT_AT + 60 * MINUTE;
+    chain({ headSeconds: () => Math.floor((SENT_AT + LIQUIDITY_DROPPED_HEAD_MARGIN_MS - 1000) / 1000) });
+    const suspicion = { hash: HASH, kind: "dropped" as const, since: SENT_AT + LIQUIDITY_STUCK_AFTER_MS };
+    const result = await checkLiquidityTransaction(pendingRow(), suspicion, at);
+    expect(result.row.status).toBe("pending");
+    // Not refuted either: the node may catch up and confirm the reading.
+    expect(result.suspicion).toBe(suspicion);
+  });
+
+  it("never drops a hash when the transaction read fails rather than answering", async () => {
+    const at = SENT_AT + 60 * MINUTE;
+    const reads = chain({ tx: rpcDown, headSeconds: currentHead(at) });
+    const result = await checkLiquidityTransaction(pendingRow(), null, at);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+    expect(reads).not.toContain("head");
+  });
+
+  it("refutes a dropped suspicion once the transaction is found", async () => {
+    chain({ tx: unmined(7), count: () => 7 });
+    const suspicion = { hash: HASH, kind: "dropped" as const, since: SENT_AT + LIQUIDITY_STUCK_AFTER_MS };
+    const result = await checkLiquidityTransaction(pendingRow(), suspicion, SENT_AT + 60 * MINUTE);
+    expect(result.row).toMatchObject({ status: "pending", nonce: 7 });
+    expect(result.suspicion).toBeNull();
+  });
+
+  describe("advanceLiquidityTransaction", () => {
+    it("stores the poll's verdict while the record is still pending", async () => {
+      writeLiquidityTransaction(pendingRow());
+      chain({ receipt: () => ({ status: "success" }) });
+      await advanceLiquidityTransaction(OWNER, null, SENT_AT);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("confirmed");
+    });
+
+    it("never overwrites an ending another tab stored while the reads were out", async () => {
+      writeLiquidityTransaction(pendingRow());
+      chain({
+        receipt: () => {
+          // Another tab's receipt lands mid-read; this poll's answer is older.
+          writeLiquidityTransaction(pendingRow({ status: "reverted" }));
+          notFound.receipt();
+        },
+        tx: unmined(7),
+        count: () => 7,
+      });
+      await advanceLiquidityTransaction(OWNER, null, SENT_AT + MINUTE);
+      expect(readLiquidityTransaction(OWNER)).toMatchObject({ status: "reverted" });
+      expect(readLiquidityTransaction(OWNER)?.nonce).toBeUndefined();
+    });
+
+    it("lets a receipt replace an ending another tab only inferred while the reads were out", async () => {
+      writeLiquidityTransaction(pendingRow());
+      chain({
+        receipt: () => {
+          // The user clears the record in another tab mid-read, but the chain
+          // has the receipt: the truth wins, as the cross-tab merge rule says.
+          writeLiquidityTransaction(pendingRow({ status: "cleared" }));
+          return { status: "success" };
+        },
+      });
+      await advanceLiquidityTransaction(OWNER, null, SENT_AT + LIQUIDITY_STUCK_AFTER_MS);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("confirmed");
+    });
+
+    it("leaves an ended record alone and carries no suspicion", async () => {
+      writeLiquidityTransaction(pendingRow({ status: "confirmed" }));
+      const reads = chain({});
+      const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+      expect(await advanceLiquidityTransaction(OWNER, suspicion, SENT_AT)).toBeNull();
+      expect(reads).toEqual([]);
+    });
+  });
+
+  it("ignores a suspicion held for a different hash", async () => {
+    chain({ count: () => 8 });
+    const other = { hash: `0x${"88".repeat(32)}` as const, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), other, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toEqual({ hash: HASH, kind: "replaced", since: SENT_AT + 5 * MINUTE });
+  });
+});
+

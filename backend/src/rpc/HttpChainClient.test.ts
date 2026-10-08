@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { IMetrics } from "../interfaces";
 import { NoopLogger } from "../test/kit";
-import { HttpChainClient, parseSyncStatus, type HttpChainClientOptions } from "./HttpChainClient";
+import {
+  HttpChainClient,
+  RATE_LIMIT_COOLDOWN_MAX_MS,
+  RpcCallError,
+  parseSyncStatus,
+  type HttpChainClientOptions,
+} from "./HttpChainClient";
 
 /** The slice of ethers' JsonRpcProvider these tests exercise. */
 interface FakeProvider {
@@ -546,6 +552,159 @@ describe("HttpChainClient.getSyncStatus (eth_syncing)", () => {
       { op: "getSyncStatus", ok: false },
     ]);
   });
+});
+
+describe("HttpChainClient.getChainId (eth_chainId on the wire)", () => {
+  it("answers what the endpoint says, not the configured chain", async () => {
+    const sent: string[] = [];
+    const client = makeClient({
+      send: async (method) => {
+        sent.push(method);
+        return "0x1";
+      },
+    });
+    expect(await client.getChainId()).toBe(1); // configured 4663; the endpoint says 1
+    expect(sent).toEqual(["eth_chainId"]);
+  });
+
+  it("rejects an answer that is not a chain id", async () => {
+    for (const answer of ["0x", null, "banana", "0x0", -5]) {
+      const client = makeClient({ send: async () => answer });
+      const err = await client.getChainId().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RpcCallError);
+      expect((err as Error).message).toBe('RPC "getChainId" answered something that is not a chain id');
+    }
+  });
+
+  it("takes the head fetch's short retry budget, not the full one", async () => {
+    let sends = 0;
+    const client = makeClient(
+      {
+        send: async () => {
+          sends++;
+          throw new Error("connect ETIMEDOUT");
+        },
+      },
+      { maxRetries: 8 },
+    );
+    await expect(client.getChainId()).rejects.toThrow(/failed after 2 attempt\(s\)/);
+    expect(sends).toBe(2);
+  });
+});
+
+describe("HttpChainClient shared 429 cooldown (paced endpoints)", () => {
+  const T = 1_800_000_000_000;
+  const rateLimited = () => new Error("server response 429 Too Many Requests (code=SERVER_ERROR)");
+
+  /** eth_call refuses with a 429 while `refusals` lasts; `at` records when each request reached it. */
+  function scriptedEndpoint(latencyMs = 0) {
+    const at: number[] = [];
+    const state = { refusals: 0 };
+    const provider = {
+      call: async (): Promise<string> => {
+        at.push(Date.now() - T);
+        const refused = state.refusals > 0;
+        if (refused) state.refusals--;
+        if (latencyMs > 0) await new Promise((resolve) => setTimeout(resolve, latencyMs));
+        if (refused) throw rateLimited();
+        return "0x";
+      },
+    };
+    return { at, state, provider };
+  }
+
+  async function withClock(body: () => Promise<void>): Promise<void> {
+    vi.useFakeTimers();
+    vi.setSystemTime(T);
+    try {
+      await body();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("holds every caller of the endpoint back until the cooldown ends", () =>
+    withClock(async () => {
+      const e = scriptedEndpoint();
+      e.state.refusals = 1;
+      const client = makeClient(e.provider, { maxRetries: 3, rateLimitDelayMs: 1_000 });
+      const a = client.call("0xa", "0x");
+      await vi.advanceTimersByTimeAsync(10);
+      const b = client.call("0xb", "0x"); // asks 10ms into A's cooldown
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await a).toBe("0x");
+      expect(await b).toBe("0x");
+      expect(e.at).toHaveLength(3);
+      expect(e.at[0]).toBe(0);
+      // Nothing reached the endpoint during the cooldown, B's first request included.
+      expect(e.at.slice(1).every((t) => t >= 1_000)).toBe(true);
+    }));
+
+  it("doubles the cooldown for each refusal after one ends, up to the cap; a success ends the episode", () =>
+    withClock(async () => {
+      expect(RATE_LIMIT_COOLDOWN_MAX_MS).toBe(30_000);
+      const e = scriptedEndpoint();
+      e.state.refusals = 6;
+      const client = makeClient(e.provider, { maxRetries: 8, rateLimitDelayMs: 1_000 });
+      const first = client.call("0xa", "0x");
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await first).toBe("0x");
+      const gaps = (from: number) => e.at.slice(from + 1).map((t, i) => Math.round(t - e.at[from + i]));
+      expect(gaps(0)).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000]);
+
+      e.state.refusals = 1; // a fresh episode starts over at the base cooldown
+      const again = client.call("0xa", "0x");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await again).toBe("0x");
+      expect(gaps(7)).toEqual([1_000]);
+    }));
+
+  it("lets 429s that answer requests sent before the cooldown join it instead of doubling it", () =>
+    withClock(async () => {
+      const e = scriptedEndpoint(50);
+      e.state.refusals = 2;
+      const client = makeClient(e.provider, { maxRetries: 3, rateLimitDelayMs: 1_000 });
+      const a = client.call("0xa", "0x");
+      const b = client.call("0xb", "0x"); // both in flight when the endpoint pushes back
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await a).toBe("0x");
+      expect(await b).toBe("0x");
+      expect(e.at).toHaveLength(4);
+      // One 1,000ms cooldown from the first refusal covers both retries (a doubled one would put them past 2,000).
+      for (const t of e.at.slice(2)) {
+        expect(t).toBeGreaterThanOrEqual(1_050);
+        expect(t).toBeLessThan(1_200);
+      }
+    }));
+
+  it("quiets the client even when the refused call gives up on that attempt", () =>
+    withClock(async () => {
+      const e = scriptedEndpoint();
+      e.state.refusals = 1;
+      const client = makeClient(e.provider, { maxRetries: 0, rateLimitDelayMs: 1_000 });
+      await expect(client.call("0xa", "0x")).rejects.toThrow(/429/);
+      const b = client.call("0xb", "0x");
+      await vi.advanceTimersByTimeAsync(999);
+      expect(e.at).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await b).toBe("0x");
+      expect(e.at).toEqual([0, 1_000]);
+    }));
+
+  it("leaves an unpaced client (a self-hosted node) as it was: a fixed delay, nobody else held", () =>
+    withClock(async () => {
+      const e = scriptedEndpoint();
+      e.state.refusals = 3;
+      const client = makeClient(e.provider, { maxRps: 0, maxRetries: 3, rateLimitDelayMs: 1_000 });
+      const a = client.call("0xa", "0x");
+      await vi.advanceTimersByTimeAsync(10);
+      const b = client.call("0xb", "0x");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await a).toBe("0x");
+      expect(await b).toBe("0x");
+      // B went straight out at 10ms; every retry waited exactly the fixed 1,000ms.
+      expect(e.at).toEqual([0, 10, 1_000, 1_010, 2_000]);
+    }));
 });
 
 describe("parseSyncStatus", () => {

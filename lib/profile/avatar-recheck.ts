@@ -11,7 +11,7 @@
  */
 
 import { explorerClient } from "@/lib/explorer/client";
-import { patchProfileAvatar, type PublicProfile } from "@/lib/profile/store";
+import { getProfile, patchProfileAvatar, type PublicProfile } from "@/lib/profile/store";
 
 /** How long a save-time or read-time ownership check stays fresh. */
 export const AVATAR_RECHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -99,11 +99,11 @@ export async function refreshStaleAvatars(
       );
       if (status === "owned") {
         const avatar = { ...profile.avatar, recheckedAt: now };
-        await patchProfileAvatar(profile.address, avatar);
-        out.push({ ...profile, avatar });
+        const applied = await patchProfileAvatar(profile.address, avatar, profile.avatar);
+        out.push((await getProfile(profile.address)) ?? (applied ? { ...profile, avatar } : profile));
       } else if (status === "not_owned") {
-        await patchProfileAvatar(profile.address, null);
-        out.push({ ...profile, avatar: null });
+        const applied = await patchProfileAvatar(profile.address, null, profile.avatar);
+        out.push((await getProfile(profile.address)) ?? (applied ? { ...profile, avatar: null } : profile));
       } else {
         out.push(profile); // unknown: keep, do not stamp — retried next read
       }

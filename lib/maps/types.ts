@@ -55,7 +55,9 @@ export interface TokenHolding {
   name: string;
   balance: string;
   balanceUsd?: number | null;
-  decimals: number;
+  /** Unit price behind balanceUsd, kept when the value is past the position cap so the row still sorts by size. */
+  priceUsd?: number | null;
+  decimals?: number;
 }
 
 export interface TransferRecord {
@@ -92,6 +94,7 @@ export interface NestNode {
   balance?: string;
   balanceUsd?: number | null;
   txCount?: number;
+  /** 0–1 share of supply. A raw bubble map sends share of its sampled holders; indexerTokenMap rebases it. */
   holderShare?: number;
   tokenBalance?: string;
   firstSeen?: number;
@@ -138,6 +141,7 @@ export interface NestGraph {
   centerAddress: string;
   viewMode: ViewMode;
   generatedAt: number;
+  truncated?: boolean;
 }
 
 export interface WalletMapResponse {
@@ -222,7 +226,8 @@ export interface HoldersResponse {
 export interface GraphExpandRequest {
   address: string;
   viewMode: ViewMode;
-  depth?: number;
+  /** The graph route expands one hop only. */
+  depth?: 1;
   timeRange?: TimeRange;
   source?: MapsDataSource;
 }

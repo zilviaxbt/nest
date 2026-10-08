@@ -59,6 +59,7 @@ function listing(
     txns24h: 0,
     priceChange24h: null,
     liquidityUsd: 0,
+    liquidityNative: null,
     pairCount: 1,
     lastTs: 0,
     updatedAt: 0,
@@ -74,6 +75,8 @@ function makeService(repos: IRepositories, dexOver: Partial<DexConfig> = {}): An
   const dex: DexConfig = {
     factories: [],
     v3Factories: [],
+    trustedFactories: [],
+    poolProvenance: "observe",
     v3RefreshIntervalMs: 0,
     v3RefreshMaxPools: 0,
     v4PoolManagers: [],

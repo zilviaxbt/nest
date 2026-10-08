@@ -10,7 +10,7 @@
  */
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BellRing } from "lucide-react";
 import {
   AlertsRequestError,
@@ -75,6 +75,9 @@ export function AlertsWidget() {
     setRuleCount(null);
     setSessionRejected(false);
   }, [session]);
+  // The same rule for a read that left before the change: its reply bails.
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
   const load = useCallback(async () => {
     if (!session) return;
@@ -83,11 +86,13 @@ export function AlertsWidget() {
         fetchAlertInbox(session, { limit: ROWS }),
         fetchAlertRules(session),
       ]);
+      if (sessionRef.current !== session) return;
       alertsWidgetLastFetchMs = Date.now();
       setFired(inbox.notifications.map(toFiredView));
       setRuleCount(rules.rules.length);
       setSessionRejected(false);
     } catch (err) {
+      if (sessionRef.current !== session) return;
       // An expired session downgrades to the setup state; anything else keeps
       // the last good rows (the blip rule every widget follows).
       if (err instanceof AlertsRequestError && (err.status === 401 || err.status === 403)) {

@@ -54,7 +54,7 @@ import {
   EXPLORER_LAG_YIELD_BLOCKS,
   ExplorerLagGate,
 } from "./indexer/explorerLagGate";
-import { dexLiveLagGateStatus, isDexLiveTailBehind } from "./indexer/dexLivePriority";
+import { dexLiveLagGateStatus, isDexLiveTailBehind, META_DEX_LAST_BLOCK } from "./indexer/dexLivePriority";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
 import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
@@ -84,6 +84,7 @@ import {
   OpsNotifyConfigStore,
   PeakTracker,
   PairCacheReporter,
+  PoolProvenanceReporter,
   SqlConsole,
   bindOpsNotifyControl,
   buildOpsNotifyTransport,
@@ -106,6 +107,7 @@ import {
 } from "./monitoring";
 import { HistoricalNativeUsd, PriceService } from "./pricing";
 import { FailoverChainClient, HttpChainClient } from "./rpc";
+import { urlRedactor } from "./shared/redact";
 import {
   PairService,
   CandleBackfiller,
@@ -165,6 +167,8 @@ export class Application {
   private readonly pgDatabase: PgDatabase | undefined;
   /** Postgres connection backing the DEX product tables (only when DEX_DB_BACKEND=postgres). */
   private readonly pgDexDatabase: PgDatabase | undefined;
+  /** The SQL console's optional SELECT-only logins (MONITOR_*_PG_URL), one per distinct URL. */
+  private readonly monitorSqlDatabases: PgDatabase[];
   /** The explorer repository set, backed by SQLite or Postgres per config. */
   private readonly explorerRepos: IExplorerRepositories;
   private readonly repositories: IRepositories;
@@ -360,6 +364,11 @@ export class Application {
           probeIntervalMs: config.rpcFallback.probeIntervalMs,
           recoveryProbes: config.rpcFallback.recoveryProbes,
           maxHeadLagBlocks: config.rpcFallback.maxHeadLagBlocks,
+          recoveryMaxHeadLagBlocks: config.rpcFallback.recoveryMaxHeadLagBlocks,
+          lagTripProbes: config.rpcFallback.lagTripProbes,
+          // The fallback serves nothing until its eth_chainId matches this
+          // (CHAIN_ID; unset, the primary's own answer).
+          expectedChainId: config.chainId,
           // The reporter is constructed further down (it needs the meta repo);
           // read the field at call time so trips flush to the dashboard
           // immediately instead of waiting out the 15s cadence.
@@ -368,9 +377,17 @@ export class Application {
         this.logger,
       );
       this.client = this.failoverClient;
+      // Names and numbers only: the fallback URL carries a provider key.
       this.logger.info("RPC failover armed: secondary endpoint configured", {
         failureThreshold: config.rpcFallback.failureThreshold,
         probeIntervalMs: config.rpcFallback.probeIntervalMs,
+        maxHeadLagBlocks: config.rpcFallback.maxHeadLagBlocks,
+        lagTripProbes: config.rpcFallback.lagTripProbes,
+        recoveryMaxHeadLagBlocks: config.rpcFallback.recoveryMaxHeadLagBlocks,
+        recoveryProbes: config.rpcFallback.recoveryProbes,
+        expectedChainId: config.chainId ?? "the primary's",
+        fallbackMaxRps: config.rpcFallback.maxRps,
+        fallbackMaxConcurrency: config.rpcFallback.maxConcurrency,
       });
     } else {
       this.failoverClient = undefined;
@@ -413,6 +430,7 @@ export class Application {
       tokenMetadata,
       contracts,
       this.logger,
+      { trustedFactories: config.dex.trustedFactories, mode: config.dex.poolProvenance },
     );
     // Instant-pool launchpads (Pons, Party, Openfair) never emit TokenLaunched —
     // their launch IS the creation of a token/WETH pool from a registry factory.
@@ -955,6 +973,37 @@ export class Application {
       },
     };
 
+    // SQL console Postgres sessions (see SqlConsole). A source whose
+    // MONITOR_*_PG_URL is set runs console statements on that SELECT-only
+    // login; otherwise on a client of its writer's own pool. Either way the
+    // session is read-only, rolled back and destroyed. Logins are opened only
+    // in the role that serves the monitor, one store per distinct URL (DEX and
+    // explorer share the nest database, so one login can serve both), and
+    // their pools stay empty until a console query asks. The URLs are never
+    // logged, and console errors are scrubbed of them.
+    const monitorSqlByUrl = new Map<string, PgDatabase>();
+    const monitorSqlDatabase = (url: string | undefined, writer: PgDatabase | undefined): PgDatabase | undefined => {
+      if (!url || !writer || !runIndexer) return undefined;
+      let db = monitorSqlByUrl.get(url);
+      if (!db) {
+        db = new PgDatabase(url, this.logger, { migrate: false, maxConnections: 2 });
+        monitorSqlByUrl.set(url, db);
+      }
+      return db;
+    };
+    const dexMonitorDb = monitorSqlDatabase(config.monitor.dexPgUrl, this.pgDexDatabase);
+    const explorerMonitorDb = monitorSqlDatabase(config.monitor.explorerPgUrl, this.pgDatabase);
+    this.monitorSqlDatabases = [...monitorSqlByUrl.values()];
+    const monitorUrlScrubbers = [...monitorSqlByUrl.keys()].map((url) => urlRedactor(url));
+    if (runIndexer && (this.pgDexDatabase || this.pgDatabase)) {
+      const mode = (writer: PgDatabase | undefined, monitor: PgDatabase | undefined): string =>
+        !writer ? "not on Postgres" : monitor ? "SELECT-only monitor login" : "writer pool, read-only session";
+      this.logger.info("SQL console Postgres sessions", {
+        dex: mode(this.pgDexDatabase, dexMonitorDb),
+        explorer: mode(this.pgDatabase, explorerMonitorDb),
+      });
+    }
+
     this.monitoringServer = new MonitoringServer(
       config.monitor,
       metricsService,
@@ -965,7 +1014,11 @@ export class Application {
       receiptBackfillControl,
       rpcUsageControl,
       new DbLookup(analytics, explorerService),
-      new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase),
+      new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase, {
+        dexMonitorDb,
+        explorerMonitorDb,
+        redact: (text) => monitorUrlScrubbers.reduce((out, scrub) => scrub(out), text),
+      }),
       explorerPruneControl,
       opsNotifyControl,
     );
@@ -1133,6 +1186,9 @@ export class Application {
           this.peakTracker,
           // Logs the pairs-by-token cache counters once a minute (silent on SQLite).
           new PairCacheReporter(this.repositories.pairs, this.logger),
+          // Logs the trusted factory set and DEX_POOL_PROVENANCE once, then the
+          // provenance counts by reason and factory at most every 10 minutes.
+          new PoolProvenanceReporter(pairService, this.logger),
           ...this.featureIndexers,
           this.monitoringServer,
           this.metricsHistory,
@@ -1214,7 +1270,14 @@ export class Application {
     const nftSaleNormalizer = nftMarketOn
       ? new NftSaleNormalizer(
           explorerRepos,
-          priceService,
+          // A stablecoin-priced sale is valued at the native/USD rate in force
+          // at its block, read from the live reference pool's own stored
+          // trades: the rate source V4SwapReconciler refills swaps with. The
+          // normalizer gets no token pricer, so the route walk is unreachable.
+          new HistoricalNativeUsd({
+            referencePool: () => priceService.nativeUsdReferencePool(),
+            swaps: this.repositories.swaps,
+          }),
           this.repositories.tokens,
           {
             enabled: true,
@@ -1222,8 +1285,12 @@ export class Application {
             pauseMs: 250,
             idleMs: 5_000,
             wrappedNative: config.dex.wrappedNative,
+            stablecoins: config.dex.stablecoins,
           },
           this.logger,
+          // Those trades are the DEX's: a stablecoin sale waits for its block
+          // to pass the DEX live watermark before it is valued.
+          { dexWatermark: () => this.repositories.meta.getNumber(META_DEX_LAST_BLOCK) },
         )
       : undefined;
     const nftStatsJob = nftMarketOn
@@ -1508,6 +1575,12 @@ export class Application {
       await this.resolveOpsNotifyConfigAtBoot();
     }
 
+    // Before any tail polls: the fallback's same-chain check and one head
+    // comparison, bounded to 5s together, so a process restarted while the
+    // node lags begins on the fallback instead of re-parking every tail behind
+    // the stuck node (2026-09-30 22:44Z). No-op without RPC_FALLBACK_URL.
+    await this.failoverClient?.start();
+
     await this.copybackGate?.prepare();
     for (const startable of this.startables) {
       if (this.copybackGate?.holds(startable)) continue; // the gate starts it once the copy-back's suffix is copied
@@ -1564,10 +1637,11 @@ export class Application {
       }
     }
 
-    // Not a startable (it has no start step) — just halt its recovery probe.
+    // Not a startable (it starts before them and its stop is synchronous) —
+    // just halt its probes.
     this.failoverClient?.stop();
 
-    for (const pool of [this.pgDatabase, this.pgDexDatabase]) {
+    for (const pool of [this.pgDatabase, this.pgDexDatabase, ...this.monitorSqlDatabases]) {
       if (!pool) continue;
       try {
         await pool.close();

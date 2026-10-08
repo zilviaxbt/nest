@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveExternalChannels } from "../alerts/externalChannels";
+import { LAUNCHPADS } from "../launchpads/registry";
 import {
   ALERTS_DISCORD_USERNAME_DEFAULT,
   API_RATE_LIMIT_AUTHED_RPM_DEFAULT,
@@ -15,6 +16,13 @@ import {
 const TOUCHED = [
   "RPC_URL",
   "RPC_FALLBACK_URL",
+  "RPC_FALLBACK_MAX_RPS",
+  "RPC_FALLBACK_MAX_CONCURRENCY",
+  "RPC_FAILOVER_MAX_HEAD_LAG",
+  "RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG",
+  "RPC_FAILOVER_LAG_TRIP_PROBES",
+  "RPC_FAILOVER_RECOVERY_PROBES",
+  "RPC_FAILOVER_PROBE_INTERVAL_MS",
   "CHAIN_ID",
   "WRAPPED_NATIVE_ADDRESS",
   "NEST_ROLE",
@@ -55,6 +63,8 @@ const TOUCHED = [
   "OPS_NOTIFY_CONFIG_KEY",
   "OPS_NOTIFY_CONFIG_KEY_PREV",
   "MONITOR_INGEST_TOKEN",
+  "MONITOR_DEX_PG_URL",
+  "MONITOR_EXPLORER_PG_URL",
   "ALERTS_TELEGRAM_ENABLED",
   "ALERTS_TELEGRAM_BOT_TOKEN",
   "ALERTS_TELEGRAM_BOT_USERNAME",
@@ -77,6 +87,10 @@ const TOUCHED = [
   "TOKEN_METADATA_SWEEP",
   "API_RATE_LIMIT_RPM",
   "API_RATE_LIMIT_AUTHED_RPM",
+  "DEX_FACTORY_ADDRESSES",
+  "DEX_V3_FACTORY_ADDRESSES",
+  "DEX_TRUSTED_FACTORY_ADDRESSES",
+  "DEX_POOL_PROVENANCE",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -91,6 +105,13 @@ function setEnv(overrides: Record<string, string> = {}): void {
   const base: Record<string, string> = {
     RPC_URL: "http://127.0.0.1:8547",
     RPC_FALLBACK_URL: "",
+    RPC_FALLBACK_MAX_RPS: "",
+    RPC_FALLBACK_MAX_CONCURRENCY: "",
+    RPC_FAILOVER_MAX_HEAD_LAG: "",
+    RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "",
+    RPC_FAILOVER_LAG_TRIP_PROBES: "",
+    RPC_FAILOVER_RECOVERY_PROBES: "",
+    RPC_FAILOVER_PROBE_INTERVAL_MS: "",
     CHAIN_ID: "4663",
     WRAPPED_NATIVE_ADDRESS: "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
     NEST_ROLE: "all",
@@ -131,6 +152,8 @@ function setEnv(overrides: Record<string, string> = {}): void {
     OPS_NOTIFY_CONFIG_KEY: "",
     OPS_NOTIFY_CONFIG_KEY_PREV: "",
     MONITOR_INGEST_TOKEN: "",
+    MONITOR_DEX_PG_URL: "",
+    MONITOR_EXPLORER_PG_URL: "",
     ALERTS_TELEGRAM_ENABLED: "",
     ALERTS_TELEGRAM_BOT_TOKEN: "",
     ALERTS_TELEGRAM_BOT_USERNAME: "",
@@ -153,6 +176,10 @@ function setEnv(overrides: Record<string, string> = {}): void {
     TOKEN_METADATA_SWEEP: "",
     API_RATE_LIMIT_RPM: "",
     API_RATE_LIMIT_AUTHED_RPM: "",
+    DEX_FACTORY_ADDRESSES: "",
+    DEX_V3_FACTORY_ADDRESSES: "",
+    DEX_TRUSTED_FACTORY_ADDRESSES: "",
+    DEX_POOL_PROVENANCE: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -204,6 +231,92 @@ describe("RPC budget resolution (loadConfig)", () => {
     const { config } = loadConfig();
     expect(config.indexer.rpcMaxBurst).toBe(200);
     expect(config.indexer.rpcBatchMaxCount).toBe(10);
+  });
+});
+
+describe("RPC failover lag trip and hysteresis knobs (loadConfig)", () => {
+  const PUBLIC_RPC = "https://rpc.example.test";
+  const failoverWarnings = (warnings: string[]) => warnings.filter((w) => w.startsWith("RPC_FAILOVER"));
+
+  it("defaults: trip beyond 1,000 blocks after 3 probes, recover within 100 for 3 probes, every 15s", () => {
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC });
+    const { config, warnings } = loadConfig();
+    expect(config.rpcFallback).toMatchObject({
+      url: PUBLIC_RPC,
+      maxHeadLagBlocks: 1_000,
+      lagTripProbes: 3,
+      recoveryMaxHeadLagBlocks: 100,
+      recoveryProbes: 3,
+      probeIntervalMs: 15_000,
+    });
+    expect(config.chainId).toBe(4663); // the chain the fallback's eth_chainId must match
+    expect(failoverWarnings(warnings)).toEqual([]);
+  });
+
+  it("is dormant without RPC_FALLBACK_URL", () => {
+    setEnv();
+    expect(loadConfig().config.rpcFallback.url).toBeUndefined();
+  });
+
+  it("plumbs explicit values through", () => {
+    setEnv({
+      RPC_FALLBACK_URL: PUBLIC_RPC,
+      RPC_FAILOVER_MAX_HEAD_LAG: "600",
+      RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "40",
+      RPC_FAILOVER_LAG_TRIP_PROBES: "4",
+      RPC_FAILOVER_RECOVERY_PROBES: "5",
+    });
+    expect(loadConfig().config.rpcFallback).toMatchObject({
+      maxHeadLagBlocks: 600,
+      recoveryMaxHeadLagBlocks: 40,
+      lagTripProbes: 4,
+      recoveryProbes: 5,
+    });
+  });
+
+  it("clamps a recovery bound above the trip bound to it, naming both variables", () => {
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_MAX_HEAD_LAG: "200", RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "500" });
+    const { config, warnings } = loadConfig();
+    expect(config.rpcFallback.recoveryMaxHeadLagBlocks).toBe(200);
+    expect(failoverWarnings(warnings)).toEqual([
+      "RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG (500) is above RPC_FAILOVER_MAX_HEAD_LAG (200); using 200, " +
+        "which leaves no hysteresis between trip and recovery.",
+    ]);
+  });
+
+  it("does not warn about the clamp with no fallback, or with the head comparison off", () => {
+    setEnv({ RPC_FAILOVER_MAX_HEAD_LAG: "200", RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "500" });
+    expect(failoverWarnings(loadConfig().warnings)).toEqual([]);
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_MAX_HEAD_LAG: "0", RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "500" });
+    const { config, warnings } = loadConfig();
+    expect(config.rpcFallback).toMatchObject({ maxHeadLagBlocks: 0, recoveryMaxHeadLagBlocks: 0 });
+    expect(failoverWarnings(warnings)).toEqual([]);
+  });
+
+  it("keeps at least one trip probe, and rejects a malformed bound at boot", () => {
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_LAG_TRIP_PROBES: "0" });
+    expect(loadConfig().config.rpcFallback.lagTripProbes).toBe(1);
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "1e2" });
+    expect(() => loadConfig()).toThrow(/RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG must be an integer/);
+  });
+
+  it("slices the fallback budget by the role's share, like the primary's", () => {
+    // The node VM's indexer with the totals the public RPC carried on 2026-10-01.
+    setEnv({
+      NEST_ROLE: "indexer",
+      RPC_FALLBACK_URL: PUBLIC_RPC,
+      RPC_FALLBACK_MAX_RPS: "28",
+      RPC_FALLBACK_MAX_CONCURRENCY: "20",
+    });
+    expect(loadConfig().config.rpcFallback).toMatchObject({ maxRps: 6, maxConcurrency: 4 });
+    setEnv({
+      NEST_ROLE: "indexer",
+      RPC_FALLBACK_URL: PUBLIC_RPC,
+      RPC_FALLBACK_MAX_RPS: "28",
+      RPC_FALLBACK_MAX_CONCURRENCY: "20",
+      RPC_BUDGET_SHARE_INDEXER: "1",
+    });
+    expect(loadConfig().config.rpcFallback).toMatchObject({ maxRps: 28, maxConcurrency: 20 });
   });
 });
 
@@ -379,6 +492,85 @@ describe("explorer fast-forward tripwire (loadConfig)", () => {
       EXPLORER_BACKFILL_BLOCKS: "5000",
     });
     expect(() => loadConfig()).not.toThrow();
+  });
+});
+
+/**
+ * Pool discovery treats the trusted factory set as a security boundary, so a
+ * factory the code already knows must never drop out of it through a missing
+ * .env line, and the provenance mode must never be guessed from a typo.
+ */
+describe("trusted DEX factories and DEX_POOL_PROVENANCE (loadConfig)", () => {
+  const V2_A = "0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f";
+  const V2_B = "0xfc2e4da3edb2e18100473339c763705d263d20a9";
+  const V3 = "0x1f7d7550b1b028f7571e69a784071f0205fd2efa";
+  const EXTRA = "0xe0c4ceb92d08ca985bb70fe0a22feb121a9854a8";
+  const PAD_POOL_FACTORIES = LAUNCHPADS.flatMap((pad) => pad.poolFactories);
+
+  it("unites both DEX lists, every launchpad pool factory and the extra list, lowercased and once each", () => {
+    setEnv({
+      DEX_FACTORY_ADDRESSES: `${V2_A.toUpperCase()},${V2_B}`,
+      DEX_V3_FACTORY_ADDRESSES: V3,
+      DEX_TRUSTED_FACTORY_ADDRESSES: `${EXTRA}, ${V2_A}`,
+    });
+    const { dex } = loadConfig().config;
+    expect(dex.trustedFactories).toEqual([V2_A, V2_B, V3, ...PAD_POOL_FACTORIES, EXTRA]);
+    // The source lists keep their own meaning (labels, metrics).
+    expect(dex.factories).toEqual([V2_A, V2_B]);
+    expect(dex.v3Factories).toEqual([V3]);
+  });
+
+  it("includes the V3 factory and the Pons, Party and Openfair pool factories", () => {
+    setEnv({ DEX_FACTORY_ADDRESSES: V2_A, DEX_V3_FACTORY_ADDRESSES: V3 });
+    const { trustedFactories } = loadConfig().config.dex;
+    expect(trustedFactories).toContain(V3);
+    expect(trustedFactories).toEqual(
+      expect.arrayContaining([
+        "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd",
+        "0xe51960f1b45f1c9fb6d166e6a884f866fc70433b",
+        "0x1ac9db4a2608ba45d6127b1737949b51bb54b7f3",
+      ]),
+    );
+  });
+
+  it("still trusts the launchpad pool factories with every list unset, so it does not warn", () => {
+    setEnv();
+    const { config, warnings } = loadConfig();
+    expect(config.dex.trustedFactories).toEqual(PAD_POOL_FACTORIES);
+    expect(warnings.some((w) => w.startsWith("No trusted DEX factory"))).toBe(false);
+  });
+
+  it("defaults DEX_POOL_PROVENANCE to observe and accepts either mode in any case", () => {
+    setEnv();
+    expect(loadConfig().config.dex.poolProvenance).toBe("observe");
+    setEnv({ DEX_POOL_PROVENANCE: " Enforce " });
+    expect(loadConfig().config.dex.poolProvenance).toBe("enforce");
+    setEnv({ DEX_POOL_PROVENANCE: "observe" });
+    expect(loadConfig().config.dex.poolProvenance).toBe("observe");
+  });
+
+  it("refuses an unknown DEX_POOL_PROVENANCE instead of guessing a mode", () => {
+    setEnv({ DEX_POOL_PROVENANCE: "enforced" });
+    expect(() => loadConfig()).toThrow(/DEX_POOL_PROVENANCE must be one of observe, enforce/);
+  });
+
+  it("warns with the mode's consequence when the trusted set is empty", async () => {
+    vi.resetModules();
+    vi.doMock("../launchpads/registry", () => ({ LAUNCHPADS: [] }));
+    try {
+      const { loadConfig: loadWithoutPads } = await import("./env");
+      setEnv();
+      expect(loadWithoutPads().warnings).toContainEqual(
+        expect.stringContaining("every newly discovered V2/V3 pool will be counted as untrusted"),
+      );
+      setEnv({ DEX_POOL_PROVENANCE: "enforce" });
+      expect(loadWithoutPads().warnings).toContainEqual(
+        expect.stringContaining("no new V2/V3 pool will be discovered"),
+      );
+    } finally {
+      vi.doUnmock("../launchpads/registry");
+      vi.resetModules();
+    }
   });
 });
 
@@ -898,6 +1090,25 @@ describe("MONITOR_INGEST_TOKEN floor (loadConfig)", () => {
     expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
     setEnv({ MONITOR_INGEST_TOKEN: "" });
     expect(loadConfig().config.monitor.ingestToken).toBeUndefined();
+  });
+});
+
+describe("SQL console monitor logins (MONITOR_DEX_PG_URL / MONITOR_EXPLORER_PG_URL)", () => {
+  const DEX_URL = "postgres://nest_monitor_ro:monitor-secret-0123@db.internal:5432/nest";
+
+  it("are optional: unset or blank leaves both undefined", () => {
+    setEnv();
+    const { config } = loadConfig();
+    expect(config.monitor.dexPgUrl).toBeUndefined();
+    expect(config.monitor.explorerPgUrl).toBeUndefined();
+  });
+
+  it("are read trimmed, each on its own, and never echoed in a boot warning", () => {
+    setEnv({ MONITOR_DEX_PG_URL: `  ${DEX_URL}\r` });
+    const { config, warnings } = loadConfig();
+    expect(config.monitor.dexPgUrl).toBe(DEX_URL);
+    expect(config.monitor.explorerPgUrl).toBeUndefined();
+    expect(warnings.join("\n")).not.toContain("monitor-secret");
   });
 });
 

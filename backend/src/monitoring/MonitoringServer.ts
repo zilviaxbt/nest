@@ -97,6 +97,21 @@ function parseOpsNotifyBody(req: Request, res: Response, next: NextFunction): vo
 }
 
 /**
+ * HTTP status for a failed POST /db/sql, from SqlConsole's message: 429 while
+ * another console query holds the source, 503 when a MONITOR_*_PG_URL login is
+ * refused (an operator's configuration to fix, not the query's fault), 400
+ * for a refused or failed statement, and 500 (logged as an error) otherwise.
+ */
+export function sqlConsoleErrorStatus(message: string): number {
+  if (/still running/i.test(message)) return 429;
+  if (/Monitor SQL login/i.test(message)) return 503;
+  if (/not allowed|only SELECT|empty query|multiple statements|must start|invalid|unknown source|not configured|timed out|output budget/i.test(message)) {
+    return 400;
+  }
+  return 500;
+}
+
+/**
  * Bind addresses that only this machine can reach. Mirrors the boot warning
  * in `config/env.ts` (non-loopback host without a token) — the two must agree
  * on what "loopback" means, or the warning and the 403 would disagree.
@@ -448,11 +463,12 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private handleDbSql(req: Request, res: Response): void {
-    // Same gate as the toggles, not the ingest-only check: the console runs the
-    // statement on the indexer's OWN pg pools with a keyword regex as the only
-    // guard, so a "SELECT" can still terminate every other backend of the role
-    // (pg_terminate_backend) or hold a pooled connection for the full
-    // statement_timeout — a disruptive surface, not a read.
+    // Same gate as the toggles, not the ingest-only check. SqlConsole runs each
+    // statement read-only, rolls it back and destroys its session, but unless
+    // MONITOR_*_PG_URL names a SELECT-only login that session is the indexer's
+    // own writer login, kept from signalling backends or reading server files
+    // only by a name check, and every query holds a connection for up to the
+    // statement timeout. A disruptive surface, not a read.
     if (!this.assertControlWrite(req, res)) return;
     const console = this.requireSqlConsole(res);
     if (!console) return;
@@ -476,12 +492,10 @@ export class MonitoringServer implements ILifecycle {
       .then((result) => res.json(result))
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : "query failed";
-        const status = /not allowed|empty query|multiple statements|must start|invalid|unknown source|not configured|timed out/i.test(
-          msg,
-        )
-          ? 400
-          : 500;
-        if (status >= 500) {
+        const status = sqlConsoleErrorStatus(msg);
+        if (status === 503) {
+          this.logger.warn("SQL console refused its monitor login", { error: msg });
+        } else if (status >= 500) {
           this.logger.error("SQL console query failed", { error: msg });
         }
         res.status(status).json({ error: msg });

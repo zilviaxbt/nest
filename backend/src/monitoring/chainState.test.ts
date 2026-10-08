@@ -1002,9 +1002,9 @@ describe("deriveSourceState", () => {
   it("fallback, with when and why, and the primary's lag once the record carries heads", () => {
     const s = src({ role: "explorer", mode: "fallback", since: F0930.tripAt, lastFailoverReason: "getBlockNumber: read ECONNRESET" });
     expect(s.state).toBe("fallback");
-    expect(s.text).toBe("explorer — Dwellir (fallback since 22:15Z: getBlockNumber: read ECONNRESET)");
+    expect(s.text).toBe("explorer — public RPC (fallback since 22:15Z: getBlockNumber: read ECONNRESET)");
     const withLag = src({ mode: "fallback", since: F0930.tripAt, headLagBlocks: 5_050_782 });
-    expect(withLag.text).toBe("indexer — Dwellir (fallback since 22:15Z) · primary lagging 5,050,782");
+    expect(withLag.text).toBe("indexer — public RPC (fallback since 22:15Z) · primary lagging 5,050,782");
   });
 
   it("reset-by-restart: primary again, a wiped trip, and the node still behind", () => {

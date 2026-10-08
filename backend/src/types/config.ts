@@ -134,11 +134,23 @@ export interface RpcFallbackConfig {
   /** Consecutive healthy probes required before traffic returns to primary. */
   readonly recoveryProbes: number;
   /**
-   * A probe only counts as healthy when the primary's head is within this many
-   * blocks of the fallback's (a reachable-but-stalled node must not win traffic
-   * back). 0 disables the head comparison.
+   * Trip bound (RPC_FAILOVER_MAX_HEAD_LAG): a primary that answers but sits
+   * more than this many blocks behind the fallback's head trips the breaker
+   * after `lagTripProbes` consecutive probes, and at boot after one reading.
+   * 0 disables every lag comparison (no lag trip, no boot check, recovery on
+   * probe success alone, though never before the primary has reached every
+   * log range the fallback handed out).
    */
   readonly maxHeadLagBlocks: number;
+  /**
+   * Recovery bound (RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG): a recovery probe only
+   * counts with the primary at most this many blocks behind the fallback. At
+   * most `maxHeadLagBlocks`; the gap between the two is the hysteresis that
+   * keeps a node hovering near either bound from flapping.
+   */
+  readonly recoveryMaxHeadLagBlocks: number;
+  /** Consecutive probes beyond the trip bound that trip the breaker (RPC_FAILOVER_LAG_TRIP_PROBES). */
+  readonly lagTripProbes: number;
   /**
    * Retry budget for the PRIMARY client when a fallback exists. The standalone
    * default (8 retries, exponential backoff) makes a dead primary a minutes-long
@@ -194,6 +206,15 @@ export interface MonitorConfig {
    * Set 0 to hide the budget %.
    */
   readonly uniswapApiRpsLimit: number;
+  /**
+   * Optional Postgres URL of a SELECT-only login for the SQL console's DEX
+   * source (MONITOR_DEX_PG_URL). Unset, console statements run on a client of
+   * the writer's own pool, read-only, rolled back and destroyed afterwards.
+   * Never required, never logged.
+   */
+  readonly dexPgUrl: string | undefined;
+  /** The same for the console's explorer source (MONITOR_EXPLORER_PG_URL). */
+  readonly explorerPgUrl: string | undefined;
 }
 
 /** Treasury wallet tracking for the ops dashboard. */
@@ -227,13 +248,32 @@ export interface V4SwapReconcileConfig {
   readonly trailingBlocks: number;
 }
 
+/**
+ * DEX_POOL_PROVENANCE: what V2/V3 pool discovery does with a pool whose
+ * provenance it cannot establish (see PairService). `observe` stores the pool
+ * as before and counts it; `enforce` drops it. A pool that is proven
+ * inconsistent is dropped in both modes.
+ */
+export type PoolProvenanceMode = "observe" | "enforce";
+
 /** DEX / token addresses discovered for the chain. Never hardcoded in logic. */
 export interface DexConfig {
-  /** Uniswap-V2-compatible factory addresses to track (lowercased). */
+  /** Uniswap-V2-compatible factory addresses (lowercased). Part of {@link trustedFactories}. */
   readonly factories: string[];
-  /** Uniswap-V3-compatible factory addresses (lowercased). Informational: V3 pools
-   * are discovered from their own Swap/Mint/Burn events regardless of factory. */
+  /** Uniswap-V3-compatible factory addresses (lowercased). Part of {@link trustedFactories}. */
   readonly v3Factories: string[];
+  /**
+   * Every factory whose pool registrations discovery trusts, lowercased and
+   * de-duplicated: DEX_FACTORY_ADDRESSES, DEX_V3_FACTORY_ADDRESSES, the
+   * launchpad registry's pool factories and DEX_TRUSTED_FACTORY_ADDRESSES.
+   * A PairCreated log emitted by one of these registers a pool on its own; a
+   * pool found any other way must name one of these as its factory and be
+   * registered there before it counts as trusted (a pool with no factory()
+   * counts once one of them has registered it).
+   */
+  readonly trustedFactories: string[];
+  /** DEX_POOL_PROVENANCE (default `observe`). */
+  readonly poolProvenance: PoolProvenanceMode;
   /** How often to refresh V3 pool TVL/price from chain (ms). */
   readonly v3RefreshIntervalMs: number;
   /** Max V3 pools (most-recently-active first) to refresh each cycle. */

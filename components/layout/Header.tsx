@@ -77,9 +77,14 @@ function HeaderEggs() {
 
   useEffect(() => {
     let cancelled = false;
+    // One probe at a time (the usePoll rule): a tick or tab-return that lands
+    // while the last probe is still out is skipped, not stacked on a slow
+    // backend — this header is on every page.
+    let inFlight = false;
 
     const poll = async () => {
-      if (document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden" || inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch("/api/explorer/health");
         if (!res.ok) throw new Error(String(res.status));
@@ -90,6 +95,8 @@ function HeaderEggs() {
         setFailing(false);
       } catch {
         if (!cancelled) setFailing(true);
+      } finally {
+        inFlight = false;
       }
     };
 

@@ -209,19 +209,19 @@ describe("profile store", () => {
     await saveProfileClaimProof(address, proof);
 
     // Stamp: same avatar plus recheckedAt.
-    await patchProfileAvatar(address, { ...avatar, recheckedAt: 5_000 });
+    await patchProfileAvatar(address, { ...avatar, recheckedAt: 5_000 }, avatar);
     let loaded = await getProfile(address);
     expect(loaded?.avatar).toEqual({ ...avatar, recheckedAt: 5_000 });
     expect(loaded?.displayName).toBe("Moon Walker");
 
     // Null: the sold-avatar path.
-    await patchProfileAvatar(address, null);
+    await patchProfileAvatar(address, null, { ...avatar, recheckedAt: 5_000 });
     loaded = await getProfile(address);
     expect(loaded?.avatar).toBeNull();
     expect(await getProfileClaimProof(address)).toEqual(proof);
 
     // Unknown wallet: silent no-op, never a crash on the read path.
-    await patchProfileAvatar(randomAddress(), null);
+    await patchProfileAvatar(randomAddress(), null, { contract: randomAddress(), tokenId: "1", imageUrl: null });
   });
 
   it("claim proof: requires a saved profile, round-trips, survives edits", async () => {

@@ -19,6 +19,7 @@ import {
   type ReceiptBackfillControl,
   resolveControlsEditability,
   type RpcUsageControl,
+  sqlConsoleErrorStatus,
 } from "./MonitoringServer";
 import { OpsNotifier } from "./OpsNotifier";
 import { META_OPS_NOTIFY_CONFIG, resolveOpsNotifyConfig, resolveOpsNotifyKeys } from "./opsNotifyConfig";
@@ -74,10 +75,17 @@ function makeConfig(host: string, ingestToken: string | undefined): MonitorConfi
     ingestToken,
     boxLabel: "test box",
     uniswapApiRpsLimit: 0,
+    dexPgUrl: undefined,
+    explorerPgUrl: undefined,
   };
 }
 
-async function boot(host: string, ingestToken: string | undefined, opsNotifyOverride?: OpsNotifyControl): Promise<Harness> {
+async function boot(
+  host: string,
+  ingestToken: string | undefined,
+  opsNotifyOverride?: OpsNotifyControl,
+  sqlQueryOverride?: (sql: string) => Promise<SqlQueryResult>,
+): Promise<Harness> {
   const state = {
     receipt: true,
     prune: true,
@@ -153,6 +161,7 @@ async function boot(host: string, ingestToken: string | undefined, opsNotifyOver
     describeTable: async () => [],
     query: async (_source: unknown, sql: string): Promise<SqlQueryResult> => {
       state.sqlRuns.push(sql);
+      if (sqlQueryOverride) return sqlQueryOverride(sql);
       return { columns: ["n"], rows: [{ n: 1 }], rowCount: 1, truncated: false, elapsedMs: 0, sql };
     },
   } as unknown as SqlConsole;
@@ -386,6 +395,48 @@ describe("MonitoringServer controls auth", () => {
       expect(sql.status).toBe(200);
       expect(h.state.sqlRuns).toEqual(["SELECT 1"]);
     });
+  });
+});
+
+describe("POST /db/sql error statuses (sqlConsoleErrorStatus)", () => {
+  let h: Harness | undefined;
+  afterEach(async () => {
+    await h?.server.stop();
+    h = undefined;
+  });
+
+  const BUSY = "another SQL console query is still running on this source; try again when it finishes";
+
+  it.each<[string, number]>([
+    [BUSY, 429],
+    ["Monitor SQL login (MONITOR_DEX_PG_URL) must be distinct from the writer and have only SELECT privileges", 503],
+    ["writes are not allowed: cannot execute setval() in a read-only transaction", 400],
+    ["query timed out after 5000ms", 400],
+    ["query timed out after 1000ms waiting for a lock", 400],
+    ["side-effect functions are not allowed", 400],
+    ["only SELECT / WITH / EXPLAIN queries are allowed", 400],
+    ["Unicode escapes (U&) are not allowed", 400],
+    ["query result exceeded the console's 4 MB output budget; select fewer or narrower columns", 400],
+    ["query result exceeded the console's 8 MB output budget; select fewer or narrower columns", 400],
+    ["the SQL console cannot meter this Postgres session's output, so it does not run the query", 500],
+    ["SQLite query process failed: FATAL ERROR: Reached heap limit", 500],
+    ['relation "nope" does not exist', 500],
+  ])("%s answers %i", (message, status) => {
+    expect(sqlConsoleErrorStatus(message)).toBe(status);
+  });
+
+  it("answers a console refusal with its status and message, behind the unchanged gate", async () => {
+    h = await boot("0.0.0.0", TOKEN, undefined, async () => {
+      throw new Error(BUSY);
+    });
+    const busy = await post(h.base, "/db/sql", { source: "dex-pg", sql: "SELECT 1" }, TOKEN);
+    expect(busy.status).toBe(429);
+    expect(busy.json).toEqual({ error: BUSY });
+    expect(h.state.sqlRuns).toEqual(["SELECT 1"]);
+    // The gate still answers first: without the token the console is never asked.
+    const missing = await post(h.base, "/db/sql", { source: "dex-pg", sql: "SELECT 1" });
+    expect(missing.status).toBe(401);
+    expect(h.state.sqlRuns).toEqual(["SELECT 1"]);
   });
 });
 

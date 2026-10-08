@@ -3,7 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2 } from "lucide-react";
+import { BACKFILL_RETRY_BASE_MS, backfillRetryDelayMs } from "@/lib/explorer/backfill-retry";
 import { usePoll } from "@/lib/hooks/usePoll";
+
+/** Shown while the backfill budget is spent and the page is waiting to ask again. */
+const BACKFILL_BUSY_MESSAGE = "Historical indexing is busy right now. Trying again shortly…";
 
 export interface AddressBackfillStatus {
   status: "idle" | "pending" | "running" | "complete" | "failed" | "unavailable";
@@ -36,6 +40,9 @@ export function AddressBackfillBanner({ address, needsBackfill, initial }: Props
   const [status, setStatus] = useState<AddressBackfillStatus | null>(initial ?? null);
   const [message, setMessage] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
+  // Set while the BFF is refusing the enqueue (429): the wait before asking again.
+  const [retryInMs, setRetryInMs] = useState<number | null>(null);
+  const refusalsRef = useRef(0);
   // router.refresh() must fire exactly once — repeating it on every poll while
   // "complete" put the page in a refresh loop before.
   const refreshedRef = useRef(false);
@@ -60,31 +67,59 @@ export function AddressBackfillBanner({ address, needsBackfill, initial }: Props
     [router],
   );
 
-  // Enqueue the targeted backfill once per address, then let polling take over.
-  useEffect(() => {
-    if (!needsBackfill) return;
-    let cancelled = false;
-    (async () => {
+  const enqueue = useCallback(
+    async (isCurrent: () => boolean) => {
       try {
         const res = await fetch(`/api/explorer/addresses/${encodeURIComponent(address)}/backfill`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: "{}",
         });
+        if (!isCurrent()) return;
+        if (res.status === 429) {
+          // Nothing was queued, so polling would read "idle" forever. Say so,
+          // and ask again on the backoff instead.
+          refusalsRef.current += 1;
+          setRetryInMs(backfillRetryDelayMs(refusalsRef.current, res.headers.get("retry-after")));
+          setMessage(BACKFILL_BUSY_MESSAGE);
+          return;
+        }
+        refusalsRef.current = 0;
+        setRetryInMs(null);
+        // The busy line no longer applies; the answer's own status replaces it.
+        setMessage((current) => (current === BACKFILL_BUSY_MESSAGE ? null : current));
         if (res.ok) {
           const data = (await res.json()) as { backfill: AddressBackfillStatus; skipped?: boolean };
-          if (!cancelled) applyStatus(data.backfill);
+          if (isCurrent()) applyStatus(data.backfill);
         }
       } catch {
-        if (!cancelled) setMessage("Could not start historical indexing");
-      } finally {
-        if (!cancelled) setStarted(true);
+        if (!isCurrent()) return;
+        refusalsRef.current = 0;
+        setRetryInMs(null);
+        setMessage("Could not start historical indexing");
       }
-    })();
+      if (isCurrent()) setStarted(true);
+    },
+    [address, applyStatus],
+  );
+
+  // Enqueue the targeted backfill once per address, then let polling take over.
+  useEffect(() => {
+    if (!needsBackfill) return;
+    let cancelled = false;
+    void enqueue(() => !cancelled);
     return () => {
       cancelled = true;
     };
-  }, [address, needsBackfill, applyStatus]);
+  }, [needsBackfill, enqueue]);
+
+  // After a refusal, ask again on the backoff. usePoll pauses while the tab is
+  // hidden and never overlaps two requests.
+  usePoll(() => enqueue(() => true), {
+    intervalMs: retryInMs ?? BACKFILL_RETRY_BASE_MS,
+    immediate: false,
+    enabled: needsBackfill && retryInMs !== null,
+  });
 
   usePoll(
     async () => {

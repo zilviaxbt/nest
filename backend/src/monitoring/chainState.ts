@@ -996,7 +996,10 @@ export interface SourceRoleInput {
   priorFallback?: { since: number; reason: string | null; resetAt: number } | null;
   nodeState: NodeSyncState;
   nodeBehindTip: number | null;
-  /** Owner-ruling default: the fallback provider's display name. */
+  /**
+   * The fallback provider's display name. Defaults to the public Robinhood
+   * RPC, the only fallback since the 2026-10-01 owner ruling retired Dwellir.
+   */
   fallbackLabel?: string;
 }
 
@@ -1012,7 +1015,7 @@ const PRIMARY_LABEL: Record<"self-hosted-node" | "hosted", string> = {
  */
 export function deriveSourceState(i: SourceRoleInput): SourceRoleMetrics {
   const now = i.nowMs;
-  const fallbackLabel = i.fallbackLabel ?? "Dwellir";
+  const fallbackLabel = i.fallbackLabel ?? "public RPC";
   const primaryLabel = i.primaryKind !== null ? PRIMARY_LABEL[i.primaryKind] : "primary endpoint";
   const prior = i.priorFallback ?? null;
   let state: SourceState;

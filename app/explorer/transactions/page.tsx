@@ -7,8 +7,8 @@ export const dynamic = "force-dynamic";
 
 export default async function TransactionsPage({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {
   const { cursor } = await searchParams;
-  const cursorNum = cursor ? Number(cursor) : undefined;
-  const data = await explorerClient.listTransactions(25, Number.isFinite(cursorNum) ? cursorNum : undefined);
+  const position = cursor && /^\d{1,15}(?::\d{1,9})?$/.test(cursor) ? cursor : undefined;
+  const data = await explorerClient.listTransactions(25, position);
 
   if (!data) {
     return (
@@ -22,7 +22,7 @@ export default async function TransactionsPage({ searchParams }: { searchParams:
     <div className="page-enter">
       <SectionCard title="Transactions">
         <TransactionTable transactions={data.items} showBlock nativeSymbol={NATIVE_SYMBOL} />
-        <CursorPager basePath="/explorer/transactions" nextCursor={data.cursor} />
+        <CursorPager basePath="/explorer/transactions" nextCursor={data.nextCursor ?? data.cursor} />
       </SectionCard>
     </div>
   );
