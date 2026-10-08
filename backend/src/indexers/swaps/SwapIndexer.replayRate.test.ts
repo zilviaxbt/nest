@@ -3,15 +3,17 @@ import { resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 
+import { AnalyticsService } from "../../api/AnalyticsService";
 import type { ISwapRepository } from "../../interfaces";
 import { HistoricalNativeUsd, KNOWN_STABLECOIN_ADDRESSES, PriceService, type UnstoredTrade } from "../../pricing";
 import { CandleRollupService } from "../../services/CandleRollupService";
 import { ClampPnlRollupService } from "../../services/ClampPnlRollupService";
 import { PairService } from "../../services/PairService";
+import { TokenListingService } from "../../services/TokenListingService";
 import { TraderRollupService } from "../../services/TraderRollupService";
 import { VolumeRollupService } from "../../services/VolumeRollupService";
 import { NoopLogger, makeEnv } from "../../test/kit";
-import type { DecodedEvent, Pair } from "../../types";
+import type { DecodedEvent, DexConfig, LaunchConfig, Pair } from "../../types";
 import { createFeatureIndexers } from "..";
 import { v4SyntheticAddress } from "../v4/v4Identity";
 import { SwapIndexer } from "./SwapIndexer";
@@ -610,5 +612,122 @@ describe("SwapIndexer flush of a gap replay over v3 and v4 WETH pools (b1')", ()
       { price: 0.001, price_usd: 0.001 * WINDOW_RATE, amount_usd: 0.1 * WINDOW_RATE },
     ]);
     expect(pnl().get(`${TRADER_C}|${TOK}`)).toMatchObject({ priced_trade_count: 1 });
+  });
+});
+
+describe("A skip from the last day drained more than 15 minutes late, in the 24h figures (b1')", () => {
+  /** The default listing rules (config/env.ts), with USDG listed as well: stable bases hidden, a $50 floor per pool. */
+  const DEX: DexConfig = {
+    factories: [],
+    v3Factories: [],
+    trustedFactories: [FACTORY],
+    poolProvenance: "observe",
+    v3RefreshIntervalMs: 0,
+    v3RefreshMaxPools: 0,
+    v4PoolManagers: [],
+    v4Disabled: false,
+    v4InitPrepassEnabled: false,
+    wrappedNative: WETH,
+    stablecoins: [],
+    minLiquidityNative: 0,
+    minMarketCapLiquidityUsd: 0,
+    maxMarketCapUsd: 1e15,
+    listedQuotes: [WETH, USDG],
+    excludeStableBases: true,
+    minListingLiquidityUsd: 50,
+  };
+  const LAUNCH: LaunchConfig = { factories: [], launchpadUrl: "", graduationTargetNative: 0, lookbackBlocks: 0, synthDisabled: false };
+  /** `events`, laid out from T0, moved to a stretch the live tail skipped at `start`. */
+  const skippedAt = (start: number, events: readonly DecodedEvent[]) => events.map((e) => ({ ...e, ts: e.ts - T0 + start }));
+
+  /** The store `events` leave, with the API over it and the screener rebuilt from it. */
+  async function served(events: readonly DecodedEvent[], opts: Parameters<typeof setup>[0]) {
+    const s = await ingest(events, opts);
+    const api = new AnalyticsService(s.env.repos, s.prices, DEX, LAUNCH);
+    await new TokenListingService(s.env.repos, s.prices, DEX).refresh();
+    const screener = (await s.env.repos.tokenListings.list(10, "volume")).map(({ updatedAt: _, ...row }) => row);
+    return { s, api, screener };
+  }
+
+  it("adds its USD at its own time's rate to a WETH pool's 1h, 6h and 24h volume and its native volume to a USDG pool's, and leaves the screener's volume as b1 left it", async () => {
+    // The live tail skipped these blocks half an hour ago, and the replayer
+    // drains them now: the reference's stored state lies more than 900 s
+    // after them, so they wait for their own time's rate, 2,410.
+    const start = NOW - 1_800;
+    const pools = [REF_TODAY, TW_TODAY, { ...QUIET_BEFORE, lastTs: start - 100 }, XU_TODAY];
+    const figures = async (historical: boolean) => {
+      const { api, screener } = await served(skippedAt(start, WINDOW), { pools, historical });
+      return {
+        weth: (await api.pairStats(QUIET))!.windows,
+        wethDto: await api.pair(TW),
+        usdg: (await api.pairStats(XU))!.windows,
+        usdgDto: (await api.pair(XU))!,
+        screener,
+      };
+    };
+    const now = await figures(true);
+    const b1 = await figures(false); // b1 as deployed: the indexer without a rate source
+    // The WETH pool's pair page gains the trade's USD, where b1 adds none.
+    // Its 1h window reads the swaps; 6h is pair_hourly's 24h figure x 6/24.
+    const usd = 0.1 * WINDOW_RATE;
+    const wethUsd = (w: typeof now.weth) => [w.h1.volumeUsd, w.h1.buyVolumeUsd, w.h6.volumeUsd, w.h24.volumeUsd];
+    expect(wethUsd(now.weth)).toEqual([usd, usd, usd * (6 / 24), usd]);
+    expect(wethUsd(b1.weth)).toEqual([0, 0, 0, 0]);
+    // The USDG pool gains its native volume at that rate, and with it the
+    // pair's 24h volume, which values native volume at the live 2,500.
+    const native = 250 / WINDOW_RATE;
+    expect([now.usdg.h1.volumeNative, now.usdg.h24.volumeNative, now.usdgDto.volume24hNative]).toEqual([native, native, native]);
+    expect(now.usdgDto.volume24hUsd).toBeCloseTo(native * 2_500, 9);
+    expect([b1.usdg.h1.volumeNative, b1.usdg.h24.volumeNative, b1.usdgDto.volume24hNative, b1.usdgDto.volume24hUsd]).toEqual([0, 0, 0, 0]);
+    expect([now.usdg.h24.volumeUsd, b1.usdg.h24.volumeUsd]).toEqual([250, 250]);
+    // Unchanged: a WETH pool's native volume, which its pair DTO values at
+    // the live rate, and the screener, which counts only pools with WETH
+    // liquidity (not the USDG pool) at their native volume.
+    expect([now.weth.h24.volumeNative, b1.weth.h24.volumeNative]).toEqual([0.1, 0.1]);
+    expect(now.wethDto).toEqual(b1.wethDto);
+    expect(now.screener).toEqual(b1.screener);
+    expect(now.screener).toMatchObject([{ address: TOK, volume24hNative: 0.2, volume24hUsd: 500, txns24h: 2 }]);
+  });
+
+  it("sets a v3 WETH pool's 24h price change from the skip's prices, checked against the states its swaps report, on the pair page and the screener", async () => {
+    // The skip holds the pool's only trades of the day, at 0.001 and then
+    // 0.0011 WETH per TOK, and the row's balances are 100x off both. b1
+    // checked a replayed v3 WETH swap against the row, as the live tail
+    // checks its own: both prices are dropped and there is no 24h change.
+    // Checked against the states the swaps report, both stand: +10% on the
+    // pair page, on the pair DTO, and on the screener row of the token whose
+    // primary pool this is, the row a 24h-move alert reads.
+    const Q96 = 1n << 96n;
+    const sqrtAt = (wethPerTok: number) => BigInt(Math.floor(Math.sqrt(wethPerTok) * 2 ** 96));
+    const TW3 = "0xa000000000000000000000000000000000000009";
+    const row: Pair = { ...pool(TW3, TOK, WETH, 100_000n * E18, 1n * E18, NOW - 60), version: "v3", sqrtPriceX96: sqrtAt(0.00001).toString() };
+    /** 100 TOK bought for `weth` raw WETH, leaving the pool at `wethPerTok` with 1 WETH of virtual reserve. */
+    const v3Buy = (block: number, ts: number, wethPerTok: number, weth: bigint): DecodedEvent => {
+      const sqrtPriceX96 = sqrtAt(wethPerTok);
+      return {
+        abi: "UniswapV3Pool",
+        event: "Swap",
+        contract: TW3,
+        block,
+        ts,
+        txHash: `0x${block.toString(16).padStart(64, "0")}`,
+        logIndex: 0,
+        args: { sender: TRADER_C, recipient: TRADER_C, amount0: -100n * E18, amount1: weth, sqrtPriceX96, liquidity: (E18 * Q96) / sqrtPriceX96, tick: 0n },
+      } as unknown as DecodedEvent;
+    };
+    const day = async (start: number) => {
+      const trades = [...WINDOW.slice(0, 3), v3Buy(112, T0 + 12, 0.001, E18 / 10n), v3Buy(113, T0 + 13, 0.0011, (11n * E18) / 100n)];
+      const { s, api, screener } = await served(skippedAt(start, trades), { pools: [REF_TODAY, row] });
+      return {
+        prices: s.q(`SELECT price FROM swaps WHERE pair = '${TW3}' ORDER BY block`).map((r) => r.price),
+        page: (await api.pairStats(TW3))!.windows.h24.priceChange,
+        dto: (await api.pair(TW3))!.priceChange24h,
+        screener: screener.map((r) => [r.address, r.primaryPool, r.priceChange24h]),
+      };
+    };
+    const change = (0.0011 - 0.001) / 0.001;
+    expect(await day(NOW - 1_800)).toEqual({ prices: [0.001, 0.0011], page: change, dto: change, screener: [[TOK, TW3, change]] });
+    // The same prints on the live tail, checked against the row as b1 checked a replay's.
+    expect(await day(NOW - 42)).toEqual({ prices: [null, null], page: null, dto: null, screener: [[TOK, TW3, null]] });
   });
 });
