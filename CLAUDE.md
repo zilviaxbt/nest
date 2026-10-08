@@ -84,7 +84,7 @@ explorer | api; `ecosystem.config.cjs`). Deploy = `npm run build` then
   conventional-commit prefixes.
 - Background jobs that touch the DB or RPC must consult the DEX live-lag gate
   (`backend/src/indexer/dexLivePriority.ts` — sticky hysteresis: pause >500
-  behind, resume ≤150). The live tail always wins.
+  behind, resume ≤350 since 2026-09-23). The live tail always wins.
 - Money paths (`swap/`, `lib/liquidity/`) get extra review; `lib/liquidity`
   has NOT had the security review `swap/` has.
 
