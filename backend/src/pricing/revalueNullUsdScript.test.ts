@@ -1501,6 +1501,27 @@ describe("scripts/revalue-null-usd.mjs: runUndo()", () => {
     expect(dump(f.db)).toBe(state);
   });
 
+  it("undoes two runs' journals in either order back to where they started", async () => {
+    for (const order of ["first-then-second", "second-then-first"]) {
+      const f = await seeded();
+      const before = { swaps: JSON.stringify([...f.db.state.swaps]), archive: JSON.stringify([...f.db.state.archive]), candles: sortedCandles(f.db) };
+      // Two runs, two journals: W1's T1..T2 batch, then the rest (the replay at T_OLD).
+      const a = harness(f.db, { write: true, fromBlock: blockAt(T1 - 100), toBlock: blockAt(T2 + 100) });
+      await m.run(a.deps);
+      const b = harness(f.db, { write: true });
+      await m.run(b.deps);
+      expect([a.journal.length, b.journal.length]).toEqual([5, 1]);
+      for (const journal of order === "first-then-second" ? [a.journal, b.journal] : [b.journal, a.journal]) {
+        const u = harness(f.db, { write: true, undo: "journal.csv" });
+        u.deps.openJournal = journalSource(journal);
+        await m.runUndo(u.deps);
+      }
+      expect(JSON.stringify([...f.db.state.swaps]), order).toBe(before.swaps);
+      expect(JSON.stringify([...f.db.state.archive]), order).toBe(before.archive);
+      expect(sortedCandles(f.db), order).toBe(before.candles);
+    }
+  });
+
   it("restores an archive twin whose raw swap has been pruned since", async () => {
     const f = await seeded();
     const journal = await forward(f);

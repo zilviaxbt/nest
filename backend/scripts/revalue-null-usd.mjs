@@ -203,7 +203,9 @@
  *      buckets that start below the store floor are left as they are.
  * A swap pruned since the forward run keeps its pair_trader_stats share (the
  * trader and side come from the swap row) and its coarse buckets. A rerun
- * redoes step 2 whole. Undo the newest journal first if there are several.
+ * redoes step 2 whole. Several journals can be undone in any order: each
+ * restores and subtracts only its own swaps, and each rebuild reads the
+ * swaps as they are then.
  *
  * EXIT: 0 done; 1 usage or configuration; 2 refused (dump window at start,
  * the reference pool check, an unreadable journal); 3 stopped at the dump
