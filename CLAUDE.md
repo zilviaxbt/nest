@@ -1,5 +1,18 @@
 # CLAUDE.md — working on Nest
 
+> **Resuming after 2026-10-08? START HERE.** Read
+> [docs/HANDOFF-2026-10-08.md](docs/HANDOFF-2026-10-08.md) **first** (on the
+> `staging` branch; `master` lags far behind). The owner paused the desk
+> session and may resume on another machine, where Claude's memory does not
+> exist, so the file carries:
+> - the standing owner rules: merges, release tags, secrets, Dwellir, dump window;
+> - the live topology and the public-RPC failover (#103);
+> - PRs #118/#119: replay pricing b1' and the b2 revaluation, with deadlines ≈10-20/10-30;
+> - the calendar and the owner-ask list.
+>
+> The desk session's memory and scratch files are on the box in
+> `~/claude-handoff-20261008/`.
+>
 > **Resuming after 2026-10-01?** Read
 > [docs/HANDOFF-2026-10-01.md](docs/HANDOFF-2026-10-01.md) **first** — the
 > node's two execution stalls traced to SSD resets in the host's storage pool
