@@ -441,11 +441,11 @@ describe("PgSwapArchiveRepository.keysInBlockRange", () => {
 });
 
 describe("PgSwapRepository.priceTrail", () => {
-  it("reads two bounded pair+ts legs in one round trip and returns them ascending", async () => {
+  it("reads two bounded pair+ts legs in one round trip and returns them ascending, with their chain positions", async () => {
     const { statements, repos } = fakeReposWithRows([
-      { ts: "95", price: "0.0005", leg: 0 },
-      { ts: "90", price: "0.0004", leg: 0 },
-      { ts: "100", price: "0.0006", leg: 1 },
+      { ts: "95", price: "0.0005", block: "12", log_index: 3, leg: 0 },
+      { ts: "90", price: "0.0004", block: "11", log_index: 0, leg: 0 },
+      { ts: "100", price: "0.0006", block: "13", log_index: 1, leg: 1 },
     ]);
     const out = await repos.swaps.priceTrail(
       "0xREF",
@@ -453,12 +453,14 @@ describe("PgSwapRepository.priceTrail", () => {
       { minNative: 0.01, before: 5, limit: 1000 },
     );
     expect(out).toEqual([
-      { ts: 90, price: 0.0004 },
-      { ts: 95, price: 0.0005 },
-      { ts: 100, price: 0.0006 },
+      { ts: 90, price: 0.0004, block: 11, logIndex: 0 },
+      { ts: 95, price: 0.0005, block: 12, logIndex: 3 },
+      { ts: 100, price: 0.0006, block: 13, logIndex: 1 },
     ]);
     expect(statements).toHaveLength(1);
     const sql = statements[0].text;
+    expect(sql).toContain("SELECT ts, price, block, log_index, 0 AS leg FROM swaps");
+    expect(sql).toContain("SELECT ts, price, block, log_index, 1 AS leg FROM swaps");
     expect(sql).toContain("pair = $1 AND ts >= $2 AND ts < $3 AND price > 0 AND amount_native >= $5");
     expect(sql).toContain("ORDER BY ts DESC, block DESC, log_index DESC LIMIT $6");
     expect(sql).toContain("pair = $1 AND ts >= $3 AND ts <= $4 AND price > 0 AND amount_native >= $5");

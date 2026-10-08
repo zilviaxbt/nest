@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Pair, Token } from "../types";
-import { KNOWN_NATIVE_USD_V4_POOLS, KNOWN_STABLECOIN_ADDRESSES, PriceService } from "./PriceService";
+import { KNOWN_NATIVE_USD_V4_POOLS, KNOWN_STABLECOIN_ADDRESSES, PriceService, valuationAtRate } from "./PriceService";
 
 /**
  * Regression cover for the token-metadata memo.
@@ -995,6 +995,71 @@ describe("PriceService native/USD judged at the trade's block time (b1)", () => 
     expect(await clockHarness(trade - 2 * DAY).service.nativeUsdReferencePool(trade)).toBeNull();
   });
 
+  it("names the reference at its own latest stored trade for an older time while the whole store is more than a day behind the wall clock", async () => {
+    // The node froze, or resyncs, two days back: the live tail sits at its
+    // head, and the reference's latest stored trade with it. A replay drains
+    // a range older than that head, as it did on 09-15..09-22: the wall clock
+    // finds the reference too old, and the replayed trade's own time finds it
+    // more than 900 s ahead, so the swap waits for its own time's rate.
+    const head = NOW - 2 * DAY;
+    const h = clockHarness(head);
+    expect(await h.service.nativeUsdReferencePool()).toBeNull();
+    expect(await h.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, head - DAY)).toMatchObject({
+      amountUsd: null,
+      rateDeferred: { kind: "native", priceUsd: true },
+    });
+    expect(await h.service.nativeUsdReferencePool(head - DAY)).toBe("0xref0000000000000000000000000000000000000");
+    expect(await clockHarness(head).service.nativeUsdReferencePool(head - 901)).toBe(
+      "0xref0000000000000000000000000000000000000",
+    );
+    // The live tail at that head still finds it at its own time.
+    expect(await clockHarness(head).service.getNativeUsd(head + 5)).toBe(2500);
+  });
+
+  it("judges the reference at the store's latest state by the wall clock's liveness rule: a deep pool dead a day before it is not named", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WALL_MS);
+    const head = NOW - 2 * DAY;
+    // 400 WETH deep at 2,500, but its last trade came more than a day before the head's.
+    const deep = poolOf("0xpdeep".padEnd(42, "0"), KNOWN_USDG, WETH, 1_000_000n * E6, 400n * E18, { lastTs: head - DAY - 1 });
+    const pools = [deep, refPool({ lastTs: head })];
+    const service = new PriceService(
+      {
+        listStableCounterparties: async () => pools,
+        getMany: async (addresses: string[]) =>
+          new Map(pools.filter((p) => addresses.includes(p.address)).map((p) => [p.address, p])),
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    // A replay from before both pools' latest trades: both lie ahead of it.
+    expect(await service.nativeUsdReferencePool(head - 3 * DAY)).toBe("0xref0000000000000000000000000000000000000");
+  });
+
+  it("judges the store's latest state over the read that found it, though the live tail stores a newer reference trade meanwhile", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WALL_MS);
+    // Each read finds the reference 1,000 s of chain time further on.
+    let lastTs = NOW - 2 * DAY;
+    const read = () => {
+      const p = refPool({ lastTs });
+      lastTs += 1_000;
+      return p;
+    };
+    const service = new PriceService(
+      {
+        listStableCounterparties: async () => [read()],
+        getMany: async () => {
+          const p = read();
+          return new Map([[p.address, p]]);
+        },
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    expect(await service.nativeUsdReferencePool(NOW - 3 * DAY)).toBe("0xref0000000000000000000000000000000000000");
+  });
+
   it("keeps the wall clock's reference for a refill of an old trade, whose own time lies more than 900 s behind it", async () => {
     const h = clockHarness(NOW - 60);
     expect(await h.service.nativeUsdReferencePool(NOW - 5 * DAY)).toBe("0xref0000000000000000000000000000000000000");
@@ -1014,7 +1079,7 @@ describe("PriceService native/USD judged at the trade's block time (b1)", () => 
     expect(await h.service.getNativeUsd(NOW - 3 * DAY + 5)).toBe(2500);
   });
 
-  it("values a swap at its block time: a catch-up keeps its USD, a replay of an old range gets none", async () => {
+  it("values a swap at its block time: a catch-up keeps its USD, a replay of an old range waits for its own time's rate", async () => {
     const trade = NOW - 3 * DAY;
     const h = clockHarness(trade - 10);
     expect(await h.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, trade)).toEqual({
@@ -1032,12 +1097,15 @@ describe("PriceService native/USD judged at the trade's block time (b1)", () => 
       amountUsd: null,
     });
 
+    // A replay: no current reading is its rate, so the USD figures are left
+    // for the caller to complete at the trade's own (b1').
     const live = clockHarness(NOW - 60);
     expect(await live.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, NOW - 2 * DAY)).toEqual({
       price: 0.5,
       priceUsd: null,
       amountNative: 0.5,
       amountUsd: null,
+      rateDeferred: { kind: "native", priceUsd: true },
     });
   });
 });
@@ -1156,11 +1224,13 @@ describe("PriceService.valueSwap on a pool quoted in a stablecoin known by addre
     const replayed = Math.floor(Date.now() / 1000) - 2 * 86_400;
     // A gap replay is handed today's pool row, stored two days after the trade:
     // the 50x check has nothing from the trade's time to judge the price by.
+    // The native amount waits for the trade's own rate (b1').
     expect(await service.valueSwap(xUsdg(), ...BUY_X, undefined, replayed)).toEqual({
       price: 2.5,
       priceUsd: null,
       amountNative: null,
       amountUsd: 250,
+      rateDeferred: { kind: "stable" },
     });
     // A row stored no more than 900 s after the trade is still the pool it met.
     const storedAt = (lastTs: number) => ({ ...xUsdg(), lastTs });
@@ -1407,5 +1477,270 @@ describe("PriceService.valueSwap on a pool with neither WETH nor a stable, in a 
       amountNative: null,
       amountUsd: null,
     });
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * A gap replay of an old range: the native/USD reference's stored state lies
+ * in the trade's future, so no reading is the trade's rate. The figures that
+ * need one are left for the caller to complete at the trade's own rate
+ * (pricing design b1', section 5).
+ * ------------------------------------------------------------------------- */
+
+describe("PriceService.valueSwap on a gap replay of an old range leaves the rate to the trade's own (b1')", () => {
+  const NOW = Math.floor(Date.now() / 1000);
+  const DAY = 86_400;
+  /** Two days before the reference's latest stored trade. */
+  const REPLAYED = NOW - 2 * DAY;
+  /** 0.5 WETH in, 1 TOK out against wethPair()'s 1 WETH : 2 TOK: on the reserve ratio. */
+  const WETH_SWAP = [(5n * 10n ** 17n).toString(), "0", "0", "1000000"] as const;
+  /** 25,123.456789 USDG against 10 WETH: a rate with a long mantissa, for the parity checks. */
+  const ODD_USDG = 25_123_456_789n;
+
+  /** A service whose reference last traded at `refTs`, a minute ago by default. */
+  function service(refTs = NOW - 60, usdgRaw = ODD_USDG) {
+    const ref = refPool({ lastTs: refTs, reserve0: usdgRaw.toString() });
+    return new PriceService(
+      {
+        listStableCounterparties: async () => [ref],
+        getMany: async (addresses: string[]) =>
+          new Map(addresses.includes(ref.address) ? [[ref.address, ref] as const] : []),
+        listByToken: async () => [],
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+  }
+
+  it("leaves a replayed WETH-pool swap's USD unset, and completed at a rate it stores what the live path stores at that rate", async () => {
+    const s = service();
+    const replayed = await s.valueSwap(wethPair(), ...WETH_SWAP, undefined, REPLAYED);
+    expect(replayed).toStrictEqual({
+      price: 0.5,
+      priceUsd: null,
+      amountNative: 0.5,
+      amountUsd: null,
+      rateDeferred: { kind: "native", priceUsd: true },
+    });
+    // The live tail, 30 s behind, at the reference's own rate.
+    const rate = await s.getNativeUsd(NOW - 30);
+    expect(rate).toBeCloseTo(2_512.3456789, 9);
+    const live = await s.valueSwap(wethPair(), ...WETH_SWAP, undefined, NOW - 30);
+    const completed = valuationAtRate(replayed, rate);
+    expect(completed).toStrictEqual(live);
+    expect(completed.priceUsd).toBe(live.priceUsd);
+    expect(completed.amountUsd).toBe(live.amountUsd);
+  });
+
+  it("defers only when the reference lies ahead, never for the live tail, a catch-up or a refill", async () => {
+    const plain = { price: 0.5, priceUsd: null, amountNative: 0.5, amountUsd: null };
+    // A reference that merely aged out (a catch-up's first window after a
+    // skip-ahead past a day) keeps b1's answer: nothing deferred.
+    expect(await service(NOW - 3 * DAY).valueSwap(wethPair(), ...WETH_SWAP, undefined, NOW - 3_600)).toStrictEqual(plain);
+    // A catch-up three days behind, at the reference its own flushes keep current.
+    const catchUp = await service(REPLAYED - 10).valueSwap(wethPair(), ...WETH_SWAP, undefined, REPLAYED);
+    expect(catchUp.rateDeferred).toBeUndefined();
+    expect(catchUp.amountUsd).toBeCloseTo(1_256.17283945, 6);
+    // The live tail and the wall clock.
+    expect((await service().valueSwap(wethPair(), ...WETH_SWAP, undefined, NOW - 30)).rateDeferred).toBeUndefined();
+    expect((await service().valueSwap(wethPair(), ...WETH_SWAP)).rateDeferred).toBeUndefined();
+    // A refill brings its own rate, or its own null, whatever the reference.
+    expect(await service().valueSwap(wethPair(), ...WETH_SWAP, { ethUsd: 2_000 }, REPLAYED)).toStrictEqual({
+      price: 0.5,
+      priceUsd: 1_000,
+      amountNative: 0.5,
+      amountUsd: 1_000,
+    });
+    expect(await service().valueSwap(wethPair(), ...WETH_SWAP, { ethUsd: null }, REPLAYED)).toStrictEqual(plain);
+    // A missing or zero block time is judged at the wall clock and never waits
+    // for a trade's rate, even with the reference stored ahead of that clock.
+    const skewed = service(NOW + 2 * DAY);
+    expect(await skewed.valueSwap(wethPair(), ...WETH_SWAP, undefined, 0)).toStrictEqual(plain);
+    expect(await skewed.valueSwap(wethPair(), ...WETH_SWAP)).toStrictEqual(plain);
+  });
+
+  /** A service over several trusted WETH/USDG candidates, as the stable-anchored query finds them. */
+  function servicePools(pools: readonly Pair[]) {
+    return new PriceService(
+      {
+        listStableCounterparties: async () => pools,
+        getMany: async (addresses: string[]) =>
+          new Map(pools.filter((p) => addresses.includes(p.address)).map((p) => [p.address, p] as const)),
+        listByToken: async () => [],
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+  }
+  /** A thin trusted WETH/USDG pool: 0.5 WETH against `usdg` USDG, last stored at `lastTs`. */
+  const thinPool = (lastTs: number, usdg = 1_500n) =>
+    poolOf("0xpthin".padEnd(42, "0"), KNOWN_USDG, WETH, usdg * E6, E18 / 2n, { lastTs });
+
+  it("waits for the trade's own rate when the deepest trusted pool lies ahead, though a shallower one is fresh at its time", async () => {
+    // A thin pool quiet since before the replayed trade holds the only state
+    // fresh at the trade's time. Its last price, an hour stale or pushed
+    // anywhere in the band and left, is not the rate the trade met.
+    for (const [tradeTs, usdg] of [
+      [REPLAYED, 1_500n], // 3,000 USD per WETH, an hour before a trade two days back
+      [REPLAYED, 20_000n], // pushed to 40,000
+      [NOW - 3_600, 1_500n], // a skip the replayer drains an hour late
+    ] as const) {
+      const s = servicePools([refPool({ lastTs: NOW - 60, reserve0: ODD_USDG.toString() }), thinPool(tradeTs - 3_600, usdg)]);
+      expect(await s.getNativeUsd(tradeTs)).toBeNull();
+      expect(await s.valueSwap(wethPair(), ...WETH_SWAP, undefined, tradeTs)).toStrictEqual({
+        price: 0.5,
+        priceUsd: null,
+        amountNative: 0.5,
+        amountUsd: null,
+        rateDeferred: { kind: "native", priceUsd: true },
+      });
+      expect(await s.valueSwap(xUsdg(), ...BUY_X, undefined, tradeTs)).toMatchObject({
+        amountNative: null,
+        amountUsd: 250,
+        rateDeferred: { kind: "stable" },
+      });
+    }
+  });
+
+  it("keeps the deepest pool's reading when it is fresh at the trade's time: the live tail, a catch-up, and a replay it traded in", async () => {
+    // The live tail, the thin pool quiet for an hour: the reference's own rate.
+    const live = servicePools([refPool({ lastTs: NOW - 60, reserve0: ODD_USDG.toString() }), thinPool(NOW - 3_600)]);
+    expect(await live.getNativeUsd(NOW - 30)).toBeCloseTo(2_512.3456789, 9);
+    expect(await live.getNativeUsd()).toBeCloseTo(2_512.3456789, 9);
+    // A catch-up three days behind, at the state its own flushes keep current.
+    const t = NOW - 3 * DAY;
+    const catchUp = servicePools([refPool({ lastTs: t - 10, reserve0: ODD_USDG.toString() }), thinPool(t - 3_600)]);
+    expect((await catchUp.valueSwap(wethPair(), ...WETH_SWAP, undefined, t)).amountUsd).toBeCloseTo(1_256.17283945, 6);
+    // A replay whose deepest candidate is fresh at its time keeps that pool's
+    // state, as the live path then would have: only a deeper pool lying ahead
+    // makes the trade wait.
+    const deep = poolOf("0xpdeep".padEnd(42, "0"), KNOWN_USDG, WETH, 240_000n * E6, 100n * E18, { lastTs: REPLAYED - 3_600 });
+    expect(await servicePools([deep, refPool({ lastTs: NOW - 60 })]).valueSwap(wethPair(), ...WETH_SWAP, undefined, REPLAYED)).toStrictEqual({
+      price: 0.5,
+      priceUsd: 1_200,
+      amountNative: 0.5,
+      amountUsd: 1_200,
+    });
+    // A pool lying ahead counts only when the wall clock could elect it: one
+    // outside the band, however deep, leaves the fresh pool's reading.
+    const offBand = poolOf("0xpband".padEnd(42, "0"), KNOWN_USDG, WETH, 10n * E6, 1_000n * E18, { lastTs: NOW - 60 });
+    expect(await servicePools([offBand, thinPool(REPLAYED - 3_600)]).getNativeUsd(REPLAYED)).toBe(3_000);
+  });
+
+  it("names the deepest pool, not a shallower one fresh at the trade's time, while the whole store is more than a day behind the wall clock", async () => {
+    // The node froze two days back. A replay a day before its head finds the
+    // thin pool fresh at its time and the reference at the head, more than
+    // 900 s ahead of it.
+    const head = NOW - 2 * DAY;
+    const s = servicePools([refPool({ lastTs: head }), thinPool(head - DAY - 600)]);
+    expect(await s.nativeUsdReferencePool()).toBeNull();
+    expect(await s.nativeUsdReferencePool(head - DAY)).toBe("0xref0000000000000000000000000000000000000");
+    expect((await s.valueSwap(wethPair(), ...WETH_SWAP, undefined, head - DAY)).rateDeferred).toEqual({
+      kind: "native",
+      priceUsd: true,
+    });
+  });
+
+  it("lets a replayed price carry USD only when it was checked against the pool as the trade met it", async () => {
+    const s = service();
+    const deferredPriceUsd = async (pair: Pair, tradeState?: Pair) => {
+      const v = await s.valueSwap(pair, ...WETH_SWAP, undefined, REPLAYED, tradeState);
+      expect(v.rateDeferred?.kind).toBe("native");
+      return v.rateDeferred?.kind === "native" ? v.rateDeferred.priceUsd : undefined;
+    };
+    // A v2 row from no more than 900 s after the trade, or from before it.
+    expect(await deferredPriceUsd({ ...wethPair(), lastTs: REPLAYED + 900 })).toBe(true);
+    expect(await deferredPriceUsd({ ...wethPair(), lastTs: REPLAYED - DAY })).toBe(true);
+    // Today's row is not the pool the trade met.
+    expect(await deferredPriceUsd({ ...wethPair(), lastTs: REPLAYED + 901 })).toBe(false);
+    // A v4 swap's own post-swap state carries its time; a v4 row from today does not.
+    expect(await deferredPriceUsd({ ...wethPair(), version: "v4", lastTs: REPLAYED })).toBe(true);
+    expect(await deferredPriceUsd({ ...wethPair(), version: "v4", lastTs: NOW - 60 })).toBe(false);
+    // A v3 row's reserves are balances read at the chain head, whatever its last_ts says...
+    const v3Row: Pair = { ...wethPair(), version: "v3", lastTs: REPLAYED };
+    expect(await deferredPriceUsd(v3Row)).toBe(false);
+    // ...so a replayed v3 swap is priced only against the state it reports.
+    expect(await deferredPriceUsd(v3Row, { ...v3Row, lastBlock: 2, lastTs: REPLAYED })).toBe(true);
+    // A price the check dropped carries nothing.
+    const drained = { ...wethPair(), reserve1: (2_000_000n * 10n ** 6n).toString(), lastTs: REPLAYED };
+    const v = await s.valueSwap(drained, ...WETH_SWAP, undefined, REPLAYED);
+    expect(v.price).toBeNull();
+    expect(v.rateDeferred).toEqual({ kind: "native", priceUsd: false });
+  });
+
+  it("checks a replayed v3 swap's price against the state it reports, and a live one's against the row as before", async () => {
+    const s = service();
+    // The row holds today's balances: 1 WETH against 200 TOK, 100x below the
+    // trade's 0.5 WETH per TOK. The swap left the pool at 1 WETH : 2 TOK.
+    const row: Pair = { ...wethPair(), version: "v3", reserve1: (200n * 10n ** 6n).toString() };
+    const own: Pair = { ...wethPair(), version: "v3", lastBlock: 2, lastTs: REPLAYED };
+    expect(await s.valueSwap(row, ...WETH_SWAP, undefined, REPLAYED, own)).toMatchObject({
+      price: 0.5,
+      rateDeferred: { kind: "native", priceUsd: true },
+    });
+    // Reporting no active liquidity, it has no state of its own: the row's check, and no USD price.
+    expect(await s.valueSwap(row, ...WETH_SWAP, undefined, REPLAYED)).toMatchObject({
+      price: null,
+      rateDeferred: { kind: "native", priceUsd: false },
+    });
+    // A dust print near the row's ratio but 100x off the state the swap reports is dropped.
+    const dustOwn: Pair = { ...own, reserve1: (200n * 10n ** 6n).toString() };
+    expect((await s.valueSwap(wethPair(), ...WETH_SWAP, undefined, REPLAYED, dustOwn)).price).toBeNull();
+    // The live tail keeps the row's check, with or without the state.
+    expect((await s.valueSwap(row, ...WETH_SWAP, undefined, NOW - 30, own)).price).toBeNull();
+    expect((await s.valueSwap(wethPair(), ...WETH_SWAP, undefined, NOW - 30, dustOwn)).price).toBe(0.5);
+  });
+
+  it("leaves a replayed stable-quoted swap's native amount to the trade's own rate, and its USD as it was", async () => {
+    const s = service();
+    const replayed = await s.valueSwap(xUsdg(), ...BUY_X, undefined, REPLAYED);
+    expect(replayed).toStrictEqual({
+      price: 2.5,
+      priceUsd: null,
+      amountNative: null,
+      amountUsd: 250,
+      rateDeferred: { kind: "stable" },
+    });
+    const rate = await s.getNativeUsd(NOW - 30);
+    const live = await s.valueSwap(xUsdg(), ...BUY_X, undefined, NOW - 30);
+    const completed = valuationAtRate(replayed, rate);
+    expect(completed.amountNative).toBe(live.amountNative);
+    expect(completed).toStrictEqual({ price: 2.5, priceUsd: null, amountNative: 250 / rate!, amountUsd: 250 });
+    // An unindexed stable has no leg to divide.
+    const unindexed = poolOf("0xpxs0000000000000000000000000000000000000", XTOK, S18, 10_000n * E18, 25_000n * E18);
+    const ref = refPool({ lastTs: NOW - 60 });
+    const configured = new PriceService(
+      {
+        listStableCounterparties: async () => [ref],
+        getMany: async () => new Map([[ref.address, ref] as const]),
+        listByToken: async () => [],
+      } as never,
+      { get: async (address: string) => (address === S18 ? undefined : suiteToken(address)) } as never,
+      { wrappedNative: WETH, stablecoins: [S18], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    const v = await configured.valueSwap(unindexed, ...BUY_X, undefined, REPLAYED);
+    expect(v).toMatchObject({ priceUsd: null, amountNative: null, amountUsd: null });
+    expect("rateDeferred" in v).toBe(false);
+  });
+
+  it("defers nothing on a pool with neither WETH nor a stable, whose figures would need today's route walk", async () => {
+    const xy = poolOf("0xpxy0000000000000000000000000000000000000", XTOK, YTOK, 1_000n * E18, 1_000n * E18);
+    const v = await service().valueSwap(xy, "0", (10n * E18).toString(), (10n * E18).toString(), "0", undefined, REPLAYED);
+    expect(v).toStrictEqual({ price: 1, priceUsd: null, amountNative: null, amountUsd: null });
+  });
+
+  it("completes nothing without a rate, and leaves a valuation that deferred nothing as it was", async () => {
+    const deferred = await service().valueSwap(wethPair(), ...WETH_SWAP, undefined, REPLAYED);
+    expect(valuationAtRate(deferred, null)).toStrictEqual({ price: 0.5, priceUsd: null, amountNative: 0.5, amountUsd: null });
+    const live = { price: 0.5, priceUsd: 1_250, amountNative: 0.5, amountUsd: 1_250 };
+    expect(valuationAtRate(live, 9_999)).toStrictEqual(live);
+    // A price the check could not vouch for gets no USD price, but its USD.
+    expect(
+      valuationAtRate({ ...deferred, rateDeferred: { kind: "native", priceUsd: false } }, 2_000),
+    ).toStrictEqual({ price: 0.5, priceUsd: null, amountNative: 0.5, amountUsd: 1_000 });
+    // A stable leg's native amount is the leg over the rate.
+    expect(
+      valuationAtRate({ price: 2.5, priceUsd: 2.5, amountNative: null, amountUsd: 250, rateDeferred: { kind: "stable" } }, 2_000),
+    ).toStrictEqual({ price: 2.5, priceUsd: 2.5, amountNative: 0.125, amountUsd: 250 });
   });
 });

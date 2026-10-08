@@ -470,6 +470,14 @@ export class Application {
     // Verified-PnL clamp rollup — the Top Traders backbone (owner mandate
     // 2026-08-23). Stateless service; rides SwapIndexer's transaction.
     const clampPnl = new ClampPnlRollupService();
+    // The native/USD rate at past moments, read from the live reference
+    // pool's own stored trades. SwapIndexer values a gap replay of an old
+    // range at its own time's rate from it (counting the replay's own
+    // reference trades), and V4SwapReconciler its refills. Stateless.
+    const historicalRates = new HistoricalNativeUsd({
+      referencePool: (atTs) => priceService.nativeUsdReferencePool(atTs),
+      swaps: this.repositories.swaps,
+    });
 
     // 6. Event routing + feature indexers (handlers that persist data).
     const dispatcher = new EventDispatcher(this.logger);
@@ -483,6 +491,7 @@ export class Application {
       wrappedNative: config.dex.wrappedNative,
       v4PoolManagers: v4Enabled ? config.dex.v4PoolManagers : [],
       clampPnl,
+      historicalRates,
       metrics,
       logger: this.logger,
     });
@@ -628,10 +637,7 @@ export class Application {
             decoder,
             sink: swapIndexer,
             archive: this.repositories.swapArchive,
-            rates: new HistoricalNativeUsd({
-              referencePool: (atTs) => priceService.nativeUsdReferencePool(atTs),
-              swaps: this.repositories.swaps,
-            }),
+            rates: historicalRates,
             pairs: pairService,
             gaps: this.repositories.ingestGaps,
             meta: this.repositories.meta,

@@ -306,9 +306,9 @@ describe("scripts/repair-nft-usdg-prices.mjs: the math it mirrors", () => {
   it("takes the rate HistoricalNativeUsd takes from the same sample", async () => {
     // A trail of seven trades; at T1 the app's sample is the latest five within 900 s.
     const trail = [
-      { ts: T1 - 1_000, price: 0.0005 }, // older than 900 s: never sampled
-      { ts: T1 - 100, price: 0.0004 },
-      ...SAMPLE_PRICES.map((price, i) => ({ ts: T1 - 50 + i * 10, price })),
+      { ts: T1 - 1_000, price: 0.0005, block: 1, logIndex: 0 }, // older than 900 s: never sampled
+      { ts: T1 - 100, price: 0.0004, block: 2, logIndex: 0 },
+      ...SAMPLE_PRICES.map((price, i) => ({ ts: T1 - 50 + i * 10, price, block: 3 + i, logIndex: 0 })),
     ];
     const app = new HistoricalNativeUsd({
       referencePool: async () => POOL,

@@ -448,10 +448,10 @@ describe("repository reads the reconciler leans on (SQLite)", () => {
       { minNative: 0.01, before: 2, limit: 10 },
     );
     expect(out).toEqual([
-      { ts: 80, price: 0.5 },
-      { ts: 90, price: 0.6 },
-      { ts: 100, price: 0.7 },
-      { ts: 150, price: 0.8 },
+      { ts: 80, price: 0.5, block: 5, logIndex: 0 },
+      { ts: 90, price: 0.6, block: 6, logIndex: 0 },
+      { ts: 100, price: 0.7, block: 7, logIndex: 0 },
+      { ts: 150, price: 0.8, block: 8, logIndex: 0 },
     ]);
   });
 

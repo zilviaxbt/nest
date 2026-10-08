@@ -456,7 +456,10 @@ export class LogPoller implements ILifecycle {
   /**
    * History backfill: walk backward from the head across the configured window so
    * recent (high-value) activity is indexed first. One-shot; floor progress is
-   * persisted so a restart resumes rather than re-scanning.
+   * persisted so a restart resumes rather than re-scanning. Each chunk is
+   * flushed before the chunk below it, so a swap valued at its own time's
+   * ETH/USD rate is valued from its own chunk's reference trades alone
+   * (SwapIndexer.valueAtTradeRate).
    */
   private async backfillLoop(head: number): Promise<void> {
     const targetFloor = Math.max(0, head - this.config.indexer.backfillBlocks);

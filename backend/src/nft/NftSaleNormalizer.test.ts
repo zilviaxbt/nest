@@ -1033,7 +1033,7 @@ describe("NftSaleNormalizer sale valuation", () => {
 
   /** The reference pool's trades as the DEX has stored them, read through the real HistoricalNativeUsd. */
   function dexStore() {
-    const stored: { ts: number; price: number }[] = [];
+    const stored: { ts: number; price: number; block: number; logIndex: number }[] = [];
     const rates = new HistoricalNativeUsd({
       referencePool: async () => "0xbac3aa3b91584a53a579b3c999a56756e954e592",
       swaps: {
@@ -1045,7 +1045,7 @@ describe("NftSaleNormalizer sale valuation", () => {
     });
     /** A trade every 10 s over [fromTs, toTs] at `usd` per ETH. */
     const store = (fromTs: number, toTs: number, usd: number) => {
-      for (let ts = fromTs; ts <= toTs; ts += 10) stored.push({ ts, price: 1 / usd });
+      for (let ts = fromTs; ts <= toTs; ts += 10) stored.push({ ts, price: 1 / usd, block: ts / 10, logIndex: 0 });
     };
     return { rates, store };
   }

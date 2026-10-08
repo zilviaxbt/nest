@@ -155,9 +155,12 @@ const MAX_REFERENCE_AGE_SEC = 86_400;
  * ...and no more than this many seconds after it. The reference state is the
  * pool after its latest stored trade; a state that far in a trade's future
  * (a gap replay of an old range) is not the rate that trade executed at, so
- * the trade is left unpriced in USD. HistoricalNativeUsd allows the same 900 s.
- * The same bound decides whether a stable-quoted swap's pool row is still the
- * pool the trade met (valueStableQuoted).
+ * valueSwap leaves the figures that need a rate to its caller, who completes
+ * them at the trade's own rate (DeferredRate). The bound is the deepest
+ * qualifying candidate's: a shallower pool fresh at the trade does not stand
+ * in for it (computeNativeUsd). HistoricalNativeUsd allows the same 900 s.
+ * The same bound decides whether a pool row is still the pool the trade met
+ * (valueStableQuoted, stateMetTrade).
  */
 const MAX_REFERENCE_LEAD_SEC = 900;
 
@@ -184,9 +187,11 @@ interface NativeUsdReading {
   /**
    * A trusted candidate's stored state lay more than MAX_REFERENCE_LEAD_SEC
    * past the clock. Stored state only moves forward, so a null reading with
-   * this set (a gap replay of an old range) stays null at that clock and is
-   * kept like a value. A null without it (every candidate too old) ends with
-   * the reference's next stored trade; see nativeUsdAt.
+   * this set (a gap replay of an old range: no candidate was fresh, or the
+   * deepest lay ahead of a shallower fresh one; see computeNativeUsd) stays
+   * null at that clock and is kept like a value. A null without it (every
+   * candidate too old) ends with the reference's next stored trade; see
+   * nativeUsdAt.
    */
   readonly ahead: boolean;
 }
@@ -223,6 +228,54 @@ export interface SwapValuation {
   priceUsd: number | null;
   amountNative: number | null;
   amountUsd: number | null;
+  /** Set only when the figures that need a rate are left to the caller (see DeferredRate). */
+  rateDeferred?: DeferredRate;
+}
+
+/**
+ * Why a valuation left the figures that need a native/USD rate unset for its
+ * caller: the reference's stored state lay more than MAX_REFERENCE_LEAD_SEC
+ * after the trade (a gap replay of an old range), so no reading is the rate
+ * the trade executed at. The caller completes it with valuationAtRate, at the
+ * trade's own rate (SwapIndexer at flush, from HistoricalNativeUsd over the
+ * stored reference trades and the flush's own). Live trades and catch-ups
+ * never carry one.
+ *  - "native": a WETH pool. amountUsd is amountNative at the rate. priceUsd
+ *    is price at the rate only when `priceUsd` is true: the price was checked
+ *    against the pool as the trade met it (stateMetTrade).
+ *  - "stable": a pool quoted in a stablecoin known by address. Its USD needs
+ *    no rate (valueStableQuoted); amountNative is amountUsd over the rate.
+ */
+export type DeferredRate =
+  | { readonly kind: "native"; readonly priceUsd: boolean }
+  | { readonly kind: "stable" };
+
+/**
+ * A valuation whose rate was deferred (SwapValuation.rateDeferred), completed
+ * at `ethUsd`, the native/USD rate in force at the trade; null leaves the
+ * figures that need a rate unpriced. Each figure is valueSwap's own product,
+ * with its operands in its order, so a swap completed here at a rate stores
+ * exactly what valueSwap stores for it when that rate is the live one. The
+ * result carries no rateDeferred; a valuation without one comes back as it was.
+ */
+export function valuationAtRate(v: SwapValuation, ethUsd: number | null): SwapValuation {
+  const { price, priceUsd, amountNative, amountUsd } = v;
+  const deferred = v.rateDeferred;
+  if (!deferred || ethUsd === null) return { price, priceUsd, amountNative, amountUsd };
+  if (deferred.kind === "native") {
+    return {
+      price,
+      priceUsd: deferred.priceUsd && price !== null ? price * ethUsd : null,
+      amountNative,
+      amountUsd: amountNative !== null ? amountNative * ethUsd : null,
+    };
+  }
+  return {
+    price,
+    priceUsd,
+    amountNative: ethUsd > 0 && amountUsd !== null ? amountUsd / ethUsd : null,
+    amountUsd,
+  };
 }
 
 export interface Liquidity {
@@ -569,8 +622,9 @@ export class PriceService {
    * clock: a catch-up running days behind still finds the reference its own
    * flushes keep current (on 09-15..09-19 the wall-clock rule found none and
    * 14.5M swaps were stored without USD), and a gap replay of an old range
-   * finds none instead of today's rate. Omitted, as the API omits it, the clock
-   * is the wall clock and nothing changes.
+   * finds none instead of today's rate, nor a shallower pool's last price when
+   * the deepest lies ahead (computeNativeUsd). Omitted, as the API omits it,
+   * the clock is the wall clock and nothing changes.
    */
   public async getNativeUsd(atTs?: number): Promise<number | null> {
     return (await this.nativeUsdAt(clockOf(atTs), !isTradeTime(atTs))).ethUsd;
@@ -613,7 +667,21 @@ export class PriceService {
     return entry.reading;
   }
 
-  private async computeNativeUsd(clock: number): Promise<NativeUsdReading> {
+  /**
+   * The reading at `clock`, over `candidates` when the caller has read them
+   * (else referencePools()). The reference is the deepest trusted candidate
+   * that meets the depth floor and the plausibility band and last traded no
+   * more than a day before the clock. When that one's stored state lies more
+   * than MAX_REFERENCE_LEAD_SEC past the clock (a gap replay of an old range),
+   * the reading is null, though a shallower candidate is fresh there: that
+   * pool's state is the one its last trade left, which can be hours old or pushed
+   * anywhere in the band and left (in the week to 2026-10-08 the box's three
+   * thinnest trusted WETH/USDG pools each went more than an hour without a
+   * trade 40 to 51 times), and the rate the trade met is the reference's at
+   * its time (DeferredRate). A candidate lying ahead that the depth or band
+   * rule rejects counts for nothing here, as at the wall clock.
+   */
+  private async computeNativeUsd(clock: number, candidates?: readonly Pair[]): Promise<NativeUsdReading> {
     // Reject scam "USDC" pools that invent absurd ETH/USD (we've seen ~$635M/ETH).
     const MIN_ETH_USD = 50;
     const MAX_ETH_USD = 50_000;
@@ -621,13 +689,13 @@ export class PriceService {
 
     let best: { ethUsd: number; depth: number; pool: string } | null = null;
     let ahead = false;
-    for (const pair of await this.referencePools()) {
+    /** WETH depth of the deepest qualifying candidate lying ahead of the clock (0: none). */
+    let aheadDepth = 0;
+    for (const pair of candidates ?? (await this.referencePools())) {
       // Freshness, both ways, against the clock (see the two constants).
       if (clock - pair.lastTs > MAX_REFERENCE_AGE_SEC) continue;
-      if (pair.lastTs - clock > MAX_REFERENCE_LEAD_SEC) {
-        ahead = true;
-        continue;
-      }
+      const liesAhead = pair.lastTs - clock > MAX_REFERENCE_LEAD_SEC;
+      if (liesAhead) ahead = true;
       if (!this.isReferenceCandidate(pair)) continue;
       const stable = this.otherSide(pair, this.wnative);
 
@@ -645,8 +713,11 @@ export class PriceService {
       if (ethUsd === null || !Number.isFinite(ethUsd) || ethUsd < MIN_ETH_USD || ethUsd > MAX_ETH_USD) {
         continue;
       }
-      if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve, pool: pair.address };
+      if (liesAhead) aheadDepth = Math.max(aheadDepth, wethReserve);
+      else if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve, pool: pair.address };
     }
+    // The reference lies ahead: no shallower pool's state is the trade's rate.
+    if (best && aheadDepth > best.depth) best = null;
     return { ethUsd: best?.ethUsd ?? null, pool: best?.pool.toLowerCase() ?? null, ahead };
   }
 
@@ -715,11 +786,39 @@ export class PriceService {
    * time (its stored trades there are the catch-up's). It is never the first
    * judge, because a refill of a days-old swap lies more than 900 s behind the
    * reference's latest trade and would find no pool at all.
+   *
+   * When neither finds one and a trusted candidate's stored state lies more
+   * than 900 s after `atTs`, no reference has traded in the day before the
+   * wall clock, yet `atTs` is older than the store's latest reference trade:
+   * a gap replay or a refill drained while the whole store is more than a
+   * day behind the wall clock (a frozen or resyncing node, the live tail at
+   * its head), as the replays of 09-15..09-22 and 09-25..09-30 were. The
+   * reference is then the pool the wall clock would name were the store
+   * current, judged at the newest stored state among the candidates
+   * (referencePoolAtStoredHead).
    */
   public async nativeUsdReferencePool(atTs?: number): Promise<string | null> {
     const pool = (await this.nativeUsdAt(clockOf(), true)).pool;
     if (pool !== null || !isTradeTime(atTs)) return pool;
-    return (await this.nativeUsdAt(clockOf(atTs), false)).pool;
+    const atTrade = await this.nativeUsdAt(clockOf(atTs), false);
+    if (atTrade.pool !== null || !atTrade.ahead) return atTrade.pool;
+    return this.referencePoolAtStoredHead();
+  }
+
+  /**
+   * The reference judged at the newest last_ts among the trusted candidates,
+   * the time the store itself has reached, by the depth, band and one-day
+   * liveness rules the wall clock applies: a deep pool that stopped trading
+   * more than a day before the store's newest reference trade is not named.
+   * One read of the candidates serves both the clock and the judging, so a
+   * flush that stores a newer reference trade in between cannot leave the
+   * newest candidate more than 900 s ahead of the clock it set.
+   */
+  private async referencePoolAtStoredHead(): Promise<string | null> {
+    const candidates = (await this.referencePools()).filter((p) => this.isReferenceCandidate(p));
+    if (candidates.length === 0) return null;
+    const head = candidates.reduce((newest, p) => Math.max(newest, p.lastTs), candidates[0].lastTs);
+    return (await this.computeNativeUsd(head, candidates)).pool;
   }
 
   public async tokenPriceUsd(token: string): Promise<number | null> {
@@ -825,9 +924,11 @@ export class PriceService {
    * moves anywhere near that in 5 seconds. The check targets 100x+ artifacts.
    * A v4 swap brings the pool as that swap left it instead (SwapIndexer), since
    * the cached v4 row never expires, and so does a v3 swap on a pool without
-   * WETH, since a v3 row's balances are read at the chain head. A gap replay
-   * is handed today's row; the stable-quoted branch then stores no price
-   * rather than check one against it (valueStableQuoted).
+   * WETH, since a v3 row's balances are read at the chain head; a replayed v3
+   * swap on a WETH pool is checked against that state too (valueSwap). A gap
+   * replay is handed today's row; the stable-quoted branch then stores no
+   * price rather than check one against it (valueStableQuoted), and a WETH
+   * pool's replayed price gets no USD from it (stateMetTrade).
    */
   private async priceNearReserveRatio(pair: Pair, quoteToken: string, price: number): Promise<boolean> {
     const FACTOR = 50;
@@ -857,6 +958,14 @@ export class PriceService {
    * amount, because routing it would walk today's pool graph. A stablecoin
    * leg needs no routing, so a stable-quoted pair is valued from it on both
    * paths (valueStableQuoted).
+   *
+   * Without `at`, a trade whose reference state lies more than 900 s in its
+   * future (a gap replay of an old range) has no current rate. Its WETH-pool
+   * or stable-quoted valuation then carries `rateDeferred`, and the figures
+   * that need a rate stay null for the caller to complete at the trade's own
+   * rate (valuationAtRate). Such a WETH-pool price is checked against
+   * `tradeState`, the pool as the swap left it, when the caller has it while
+   * `pair` is the stored row (a v3 swap); everywhere else `tradeState` is unused.
    */
   public async valueSwap(
     pair: Pair,
@@ -866,8 +975,17 @@ export class PriceService {
     amount1Out: string,
     at?: HistoricalValuation,
     tradeTs?: number,
+    tradeState?: Pair,
   ): Promise<SwapValuation> {
-    const ethUsd = at ? at.ethUsd : await this.getNativeUsd(tradeTs);
+    let ethUsd: number | null;
+    let deferredAt: number | undefined;
+    if (at) {
+      ethUsd = at.ethUsd;
+    } else {
+      const reading = await this.nativeUsdAt(clockOf(tradeTs), !isTradeTime(tradeTs));
+      ethUsd = reading.ethUsd;
+      if (ethUsd === null && reading.ahead && isTradeTime(tradeTs)) deferredAt = tradeTs;
+    }
     const wethIsToken0 = pair.token0 === this.wnative;
     const wethIsToken1 = pair.token1 === this.wnative;
 
@@ -883,23 +1001,44 @@ export class PriceService {
       const tokenAdj = rawToNumber(tokenRaw, tokenDec);
 
       let price = tokenAdj > 0 ? wethAdj / tokenAdj : null;
+      // A replayed swap that reported its own post-swap state is checked
+      // against that, not against the row: a replayed pool's row is today's,
+      // and a v3 row's reserves are token balances read at the chain head.
+      // The live tail's v3 WETH swaps keep the row's check.
+      const basis = deferredAt !== undefined && tradeState ? tradeState : pair;
       // Reject dust/rounding trades whose execution price is wildly off the
       // pool's reserve ratio (e.g. 1e-6 WETH swaps). They otherwise poison the
       // OHLC candles and the 24h open/close used for % change.
-      if (price !== null && !await this.priceNearReserveRatio(pair, this.wnative, price)) {
+      if (price !== null && !await this.priceNearReserveRatio(basis, this.wnative, price)) {
         price = null;
       }
-      return {
+      const valuation: SwapValuation = {
         price,
         priceUsd: price !== null && ethUsd !== null ? price * ethUsd : null,
         amountNative: wethAdj,
         amountUsd: ethUsd !== null ? wethAdj * ethUsd : null,
       };
+      if (deferredAt !== undefined) {
+        valuation.rateDeferred = {
+          kind: "native",
+          priceUsd: price !== null && (basis === tradeState || stateMetTrade(basis, deferredAt)),
+        };
+      }
+      return valuation;
     }
 
     // Non-native pair quoted in a stablecoin known by address: valued from its leg.
     if (this.referenceStables.has(pair.token1) || this.referenceStables.has(pair.token0)) {
-      return this.valueStableQuoted(pair, amount0In, amount1In, amount0Out, amount1Out, ethUsd, tradeTs);
+      return this.valueStableQuoted(
+        pair,
+        amount0In,
+        amount1In,
+        amount0Out,
+        amount1Out,
+        ethUsd,
+        tradeTs,
+        deferredAt !== undefined,
+      );
     }
 
     // Any other non-native pair: value via the other side's native price when available.
@@ -952,7 +1091,9 @@ export class PriceService {
    *  - amountUsd is the stable leg at $1 a unit. It needs no native/USD rate,
    *    so these pools keep their USD through a catch-up that has none.
    *  - amountNative is that leg over `ethUsd` (the live rate, or the trade's
-   *    own on a refill); null without one.
+   *    own on a refill); null without one. A gap replay of an old range has
+   *    no current rate (`deferRate`): its amountNative is left to the caller,
+   *    who divides the leg by the trade's own rate (valuationAtRate).
    *  - priceUsd is stable per base, and only where the stable is token1:
    *    every reader of price_usd takes a non-native pool's base to be token0
    *    (SwapIndexer.baseIsToken0, the trader seed, the alerts). Where the
@@ -985,6 +1126,7 @@ export class PriceService {
     amount1Out: string,
     ethUsd: number | null,
     tradeTs?: number,
+    deferRate = false,
   ): Promise<SwapValuation> {
     const t0Adj = rawToNumber(net(amount0In, amount0Out), await this.decimals(pair.token0));
     const t1Adj = rawToNumber(net(amount1In, amount1Out), await this.decimals(pair.token1));
@@ -999,13 +1141,29 @@ export class PriceService {
     const rowTooNew = isTradeTime(tradeTs) && pair.lastTs - tradeTs > MAX_REFERENCE_LEAD_SEC;
     if (priceUsd !== null && rowTooNew) priceUsd = null;
     if (priceUsd !== null && !(await this.priceNearReserveRatio(pair, stable, priceUsd))) priceUsd = null;
-    return {
+    const valuation: SwapValuation = {
       price,
       priceUsd,
       amountNative: ethUsd !== null && ethUsd > 0 ? stableAdj / ethUsd : null,
       amountUsd: stableAdj,
     };
+    if (deferRate) valuation.rateDeferred = { kind: "stable" };
+    return valuation;
   }
+}
+
+/**
+ * Is `state`, the pool a WETH-pool swap's price was checked against, the pool
+ * as a trade at `tradeTs` met it? A stored row is when it is from no more than
+ * MAX_REFERENCE_LEAD_SEC after the trade, the rule a stable-quoted price
+ * follows, and a v4 swap's own post-swap state carries the trade's time. A v3
+ * row never is: its reserves are token balances read at the chain head, under
+ * a last_ts that follows its swaps (valueStableQuoted). A v2 row a gap replay
+ * first stores holds the head's reserves under the window's time and passes;
+ * that is the same gap the stable-quoted branch has.
+ */
+function stateMetTrade(state: Pair, tradeTs: number): boolean {
+  return state.version !== "v3" && state.lastTs - tradeTs <= MAX_REFERENCE_LEAD_SEC;
 }
 
 /** Sum two non-negative integer decimal strings, returning a decimal string. */

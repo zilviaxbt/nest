@@ -29,6 +29,7 @@ import type {
   IRepositories,
   PairHourlyDelta,
   PairWindowStats,
+  PriceTrailRow,
   TokenListingRebuildParams,
   TokenListingRebuildResult,
   TokenListingRow,
@@ -796,16 +797,22 @@ class PgSwapRepository {
     pair: string,
     span: { readonly lookbackFromTs: number; readonly fromTs: number; readonly toTs: number },
     opts: { readonly minNative: number; readonly before: number; readonly limit: number },
-  ): Promise<Array<{ ts: number; price: number }>> {
+  ): Promise<PriceTrailRow[]> {
     // Two bounded legs on idx_swaps_pair_ts: the latest qualifying rows just
     // below the span (a backward scan that stops at `before` hits or at the
     // lookback floor), then the span itself.
-    const { rows } = await this.exec.query<{ ts: string | number; price: string | number; leg: number }>(
-      `(SELECT ts, price, 0 AS leg FROM swaps
+    const { rows } = await this.exec.query<{
+      ts: string | number;
+      price: string | number;
+      block: string | number;
+      log_index: string | number;
+      leg: number;
+    }>(
+      `(SELECT ts, price, block, log_index, 0 AS leg FROM swaps
          WHERE pair = $1 AND ts >= $2 AND ts < $3 AND price > 0 AND amount_native >= $5
          ORDER BY ts DESC, block DESC, log_index DESC LIMIT $6)
        UNION ALL
-       (SELECT ts, price, 1 AS leg FROM swaps
+       (SELECT ts, price, block, log_index, 1 AS leg FROM swaps
          WHERE pair = $1 AND ts >= $3 AND ts <= $4 AND price > 0 AND amount_native >= $5
          ORDER BY ts ASC, block ASC, log_index ASC LIMIT $7)`,
       [
@@ -820,7 +827,12 @@ class PgSwapRepository {
     );
     const before = rows.filter((r) => Number(r.leg) === 0).reverse();
     const inSpan = rows.filter((r) => Number(r.leg) === 1);
-    return [...before, ...inSpan].map((r) => ({ ts: Number(r.ts), price: Number(r.price) }));
+    return [...before, ...inSpan].map((r) => ({
+      ts: Number(r.ts),
+      price: Number(r.price),
+      block: Number(r.block),
+      logIndex: Number(r.log_index),
+    }));
   }
   async candles(
     pair: string,
