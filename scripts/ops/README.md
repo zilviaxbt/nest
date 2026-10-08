@@ -13,6 +13,7 @@ comment of each script.
 | `backup-postgres-mini.sh` | `/usr/local/sbin/nest-pg-minidump` (root:root 0755) | Optional hourly dump of the un-rederivable tables (alerts, labels, meta, gap ledgers) |
 | `systemd/nest-pg-dump.service` | `/etc/systemd/system/nest-pg-dump.service` | Oneshot unit (replaces the v1 unit); `TimeoutStopSec=120` so the script's trap can stop the dump container before systemd's SIGKILL |
 | `systemd/nest-pg-dump.timer` | `/etc/systemd/system/nest-pg-dump.timer` | 02:00Z UTC timer (replaces the v1 22:30 America/New_York timer) |
+| `plan-a-guard.sh` | `~/plan-a-guard.sh` (the dev user, 0755) | Explorer Plan A deploy guard: refuses a commit without PR-1 to PR-3 while an explorer history table is partitioned or carries a cutover CHECK. Called by `~/deploy-backend.sh`, `~/deploy-indexer-nodebox.sh` and `~/nest/.git/hooks/post-merge`; install, wiring and tests in `docs/runbooks/explorer-partitioning.md` §7 |
 
 ## Why the nightly dump was restructured
 
