@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Request, Response } from "express";
 
@@ -7,7 +8,7 @@ import type { IChainClient, ILogger, ITokenRepository, LogMeta } from "../interf
 import type { AppConfig, Token } from "../types";
 import { DexscreenerLogoService } from "../services/DexscreenerLogoService";
 import { LogoEnrichmentService } from "../services/LogoEnrichmentService";
-import { makeEnv, NoopLogger } from "../test/kit";
+import { keepAliveLoad, makeEnv, NoopLogger, RecordingLogger as LevelLogger, settlesWithin } from "../test/kit";
 import type { ExplorerService } from "../services/ExplorerService";
 import {
   apiAuthAllowed,
@@ -1130,5 +1131,80 @@ describe("normalizeListedTokenSort", () => {
     for (const s of [undefined, "", "Liquidity", "price", ["liquidity", "mcap"]]) {
       expect(normalizeListedTokenSort(s)).toBe("volume");
     }
+  });
+});
+
+describe("ApiServer shutdown", () => {
+  /**
+   * stop() waited on server.close(), which the web app's kept-alive fetch
+   * sockets never let call back under load: the drain spent its whole budget,
+   * then the pools closed under requests still being served, each one a 500
+   * and a "Request failed" ERROR line (review, 2026-10-07).
+   */
+  const POOL_CLOSED = "Cannot use a pool after calling end on the pool";
+  let env: ReturnType<typeof makeEnv> | undefined;
+  let server: ApiServer | undefined;
+  let load: ReturnType<typeof keepAliveLoad> | undefined;
+
+  afterEach(async () => {
+    load?.stop();
+    load = undefined;
+    // A stop() that never called back still holds the port: drop its sockets.
+    (server as unknown as { server?: Server } | undefined)?.server?.closeAllConnections();
+    await server?.stop().catch(() => {});
+    server = undefined;
+    env?.db.close();
+    env = undefined;
+  });
+
+  /** A real server whose GET /api/launchpad-status runs `launchpadStatus`. */
+  async function boot(launchpadStatus: () => Promise<unknown>, logger: ILogger = new NoopLogger()): Promise<string> {
+    env = makeEnv();
+    const logos = new LogoEnrichmentService(
+      env.repos.tokens,
+      new DexscreenerLogoService("robinhood", false, logger),
+      logger,
+    );
+    server = await makeServer(logos, logger, { launchpadStatus } as unknown as AnalyticsService);
+    await server.start();
+    const address = (server as unknown as { server: { address(): AddressInfo } }).server.address();
+    return `http://127.0.0.1:${address.port}`;
+  }
+
+  it("stops while a client keeps reusing its kept-alive sockets", async () => {
+    const base = await boot(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { ok: true };
+    });
+    load = keepAliveLoad(`${base}/api/launchpad-status`, { sockets: 4 });
+    await load.served(8); // every socket has been reused at least once
+
+    expect(await settlesWithin(server!.stop(), 2_000)).toBe("settled");
+  });
+
+  it("logs a request that meets the closed pools while stopping as a quiet stop, not an error", async () => {
+    const logger = new LevelLogger();
+    let fail!: () => void;
+    let entered!: () => void;
+    const inFlight = new Promise<void>((resolve) => (entered = resolve));
+    const base = await boot(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = () => reject(new Error(POOL_CLOSED));
+          entered();
+        }),
+      logger,
+    );
+    const response = fetch(`${base}/api/launchpad-status`);
+    await inFlight;
+
+    const stopping = server!.stop();
+    fail(); // the request outlived the drain, and the pools closed under it
+    expect((await response).status).toBe(500);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.meta?.stopping === true).map((l) => l.message)).toEqual([
+      "Request failed",
+    ]);
+    expect(await settlesWithin(stopping, 1_000)).toBe("settled");
   });
 });

@@ -10,6 +10,7 @@ import { RecordingLogger } from "../test/kit";
 import { BackgroundWork } from "./BackgroundWork";
 import {
   isShutdownError,
+  planShutdown,
   runShutdown,
   SHUTDOWN_CLOSE_MS,
   SHUTDOWN_DRAIN_MS,
@@ -228,6 +229,55 @@ describe("runShutdown", () => {
     );
     expect(result.unclosed).toEqual(["PgDatabase"]);
     expect(logger.at("warn").map((l) => l.meta?.stillClosing)).toEqual([["PgDatabase"]]);
+  });
+});
+
+describe("planShutdown", () => {
+  /** A startable whose stop() takes `ms` and records when it was signalled and when it finished. */
+  class Job implements ILifecycle {
+    constructor(
+      private readonly label: string,
+      private readonly ms: number,
+      private readonly order: string[],
+    ) {}
+    public async start(): Promise<void> {}
+    public async stop(): Promise<void> {
+      this.order.push(`${this.label}:signalled`);
+      await new Promise((resolve) => setTimeout(resolve, this.ms));
+      this.order.push(`${this.label}:stopped`);
+    }
+  }
+
+  it("stops the sinks only once every other startable has stopped, each group newest first", async () => {
+    // Application's plan: the feature indexers flush what the poller and the
+    // gap replayer handed them, so they must not stop while those still run.
+    const order: string[] = [];
+    const reporter = new Job("reporter", 1, order);
+    const swapIndexer = new Job("swapIndexer", 1, order);
+    const v4Indexer = new Job("v4Indexer", 1, order);
+    const poller = new Job("poller", 30, order);
+    const replayer = new Job("replayer", 20, order);
+    const plan = planShutdown([reporter, swapIndexer, v4Indexer, poller, replayer], [swapIndexer, v4Indexer], {
+      components: [{ name: "LogoSweep", stop: () => void order.push("logoSweep:signalled") }],
+      sinks: [{ name: "Synthesis", stop: () => void order.push("synthesis:signalled") }],
+      close: [{ name: "PgDatabase", stop: () => void order.push("pool:closed") }],
+    });
+
+    await runShutdown(plan, new RecordingLogger());
+
+    const signalled = order.filter((e) => e.endsWith(":signalled"));
+    expect(signalled).toEqual([
+      "replayer:signalled",
+      "poller:signalled",
+      "reporter:signalled",
+      "logoSweep:signalled",
+      "v4Indexer:signalled",
+      "swapIndexer:signalled",
+      "synthesis:signalled",
+    ]);
+    expect(order.indexOf("v4Indexer:signalled")).toBeGreaterThan(order.indexOf("poller:stopped"));
+    expect(order.indexOf("v4Indexer:signalled")).toBeGreaterThan(order.indexOf("replayer:stopped"));
+    expect(order.at(-1)).toBe("pool:closed");
   });
 });
 

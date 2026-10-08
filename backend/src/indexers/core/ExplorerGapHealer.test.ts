@@ -739,4 +739,91 @@ describe("ExplorerGapHealer — shutdown", () => {
     expect(stopped).toBe(true);
     await stopping;
   });
+
+  /**
+   * runShutdown stops the healer and CoreIndexer in the same tick, and from
+   * then on CoreIndexer.healRange refuses every window (prepareWindow returns
+   * null once it is not running). The pools stay open for the drain, so a
+   * refusal booked as a node failure used to land in explorer_blocked_blocks
+   * (review, 2026-10-07).
+   */
+  function refusingOnceStopped(serves: (from: number, to: number, via?: IChainClient) => boolean) {
+    const state = { running: true };
+    const healRange = vi.fn(async (from: number, to: number, via?: IChainClient) =>
+      state.running ? serves(from, to, via) : false,
+    );
+    return { indexer: { healRange } as unknown as CoreIndexer, healRange, state };
+  }
+
+  /** A head read the test holds open, the way the gate's getBlockNumber is in flight when the signal lands. */
+  function heldHead() {
+    const asked = gate();
+    let held: ReturnType<typeof gate> | undefined;
+    return {
+      client: {
+        getBlockNumber: async () => {
+          if (held) {
+            asked.open();
+            await held.promise;
+          }
+          return 5_010;
+        },
+      } as unknown as IChainClient,
+      hold: () => (held = gate()),
+      asked: asked.promise,
+      release: () => held?.open(),
+    };
+  }
+
+  it("a blocked-block retry that stop() overtakes leaves the row, its attempts and its reason as they were", async () => {
+    const { repos, blocked } = makeRepos([], 5_000);
+    await repos.gaps.recordBlocked(42, "block body not found", Date.now() - 10 * 60 * 60_000); // due
+    const { indexer, healRange, state } = refusingOnceStopped(() => true); // the node serves it now
+    const head = heldHead();
+    const healer = new ExplorerGapHealer(repos, indexer, head.client, new RecordingLogger());
+    await healer.start();
+    head.hold();
+    await vi.advanceTimersByTimeAsync(15_000); // nothing owed: drainBlocked's gate waits on the head
+    await head.asked;
+
+    const stopping = healer.stop();
+    state.running = false; // CoreIndexer.stop(), same tick
+    head.release();
+    await stopping;
+
+    expect(healRange).toHaveBeenCalledWith(42, 42, undefined); // the refused retry
+    expect(blocked).toEqual([
+      expect.objectContaining({ blockNumber: 42, attempts: 1, reason: "block body not found" }),
+    ]);
+    expect(repos.gaps.recordBlocked).toHaveBeenCalledTimes(1); // the seeding call above
+  });
+
+  it("a block-by-block walk that stop() overtakes sets nothing aside and leaves the chunk owed", async () => {
+    const { repos, book, blocked } = makeRepos([{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }], 5_000);
+    const head = heldHead();
+    const { indexer, healRange, state } = refusingOnceStopped((from, to) => {
+      if (from === 1_000 && to === 1_063) throw new Error("block body not found");
+      if (from === 1_000 && to === 1_000) head.hold(); // the gate check for block 1_001 is in flight at the signal
+      return true;
+    });
+    const fallback = { getBlockNumber: async () => 5_010 } as unknown as IChainClient;
+    const healer = new ExplorerGapHealer(repos, indexer, head.client, new RecordingLogger(), fallback);
+    for (let attempt = 1; attempt < CHUNK_MAX_ATTEMPTS; attempt++) await healer.healOnce();
+    const pass = healer.healOnce(); // the last allowed failure starts the walk
+    await head.asked;
+
+    const stopping = healer.stop();
+    state.running = false; // CoreIndexer.stop(), same tick
+    head.release();
+    await pass;
+    await stopping;
+
+    expect(healRange.mock.calls.filter(([f, t]) => f === t)).toEqual([
+      [1_000, 1_000],
+      [1_001, 1_001], // refused: the fallback is not tried for it
+    ]);
+    expect(blocked).toEqual([]);
+    expect(repos.gaps.recordBlocked).not.toHaveBeenCalled();
+    expect(book).toEqual([{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }]);
+  });
 });

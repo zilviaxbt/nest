@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { BackfillUpdate, IBackfillTracker, IngestGap } from "../interfaces";
+import type { BackfillUpdate, IBackfillTracker, ILogger, IngestGap } from "../interfaces";
 import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../indexer/dexLivePriority";
 import type { ExplorerLagGateStatus } from "../indexer/explorerLagGate";
 import type { ReplayStatusMetrics } from "../monitoring/types";
+import { RecordingLogger } from "../test/kit";
 import type { AppConfig } from "../types";
 import { GapReplayer, MAX_CHUNK_ATTEMPTS, newestGap } from "./GapReplayer";
 
@@ -126,6 +127,8 @@ function harness(opts: {
   onHead?: (call: number) => void;
   /** Error message thrown by failAlways chunks. */
   failMessage?: string;
+  /** Receives the replayer's log lines (silent when absent). */
+  logger?: ILogger;
 }) {
   const store = gapStore(opts.gaps);
   const ranges: Array<[number, number]> = [];
@@ -164,7 +167,7 @@ function harness(opts: {
     } as never,
     { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? 1_000 : undefined) } as never,
     { indexer: { logChunkSize: CHUNK * 8, gapReplayChunkSize: CHUNK, pollIntervalMs: 5 } } as AppConfig,
-    { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never,
+    opts.logger ?? ({ child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never),
     opts.tracker,
     opts.explorerAllows === undefined
       ? undefined
@@ -678,6 +681,34 @@ describe("GapReplayer — a poison chunk in the middle of a range parks alone", 
     ]);
     expect(h.store.rows).toEqual([
       { fromBlock: 1_000, toBlock: 1_000 + CHUNK - 1, createdTs: 1_700_000_000, status: "parked" },
+    ]);
+  });
+});
+
+describe("GapReplayer — shutdown", () => {
+  it("a chunk that stop() cuts off on its last allowed attempt is neither parked nor counted", async () => {
+    // A restart is no verdict on the range. The row stays pending, so the next
+    // boot replays the chunk; parking it would wait on an operator's un-park.
+    const logger = new RecordingLogger();
+    let attempts = 0;
+    const h = harness({
+      gaps: [gap(1_000, 1_099)],
+      failAlways: new Set([1_000]),
+      onIngest: () => {
+        attempts += 1;
+        // The signal lands during the attempt that would have parked the row.
+        if (attempts === MAX_CHUNK_ATTEMPTS) void h.replayer.stop();
+      },
+      logger,
+    });
+    await h.run();
+
+    expect(h.attemptsByFrom.get(1_000)).toBe(MAX_CHUNK_ATTEMPTS);
+    expect(h.store.parks).toEqual([]);
+    expect(h.store.rows).toEqual([{ fromBlock: 1_000, toBlock: 1_099, createdTs: 1_700_000_000, status: "pending" }]);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.meta?.stopping === true).map((l) => l.message)).toEqual([
+      "Gap replay chunk interrupted by shutdown",
     ]);
   });
 });

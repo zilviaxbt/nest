@@ -1,9 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RpcBlock, RpcReceipt } from "../../types";
 import { fakeClient, makeEnv } from "../../test/kit";
 import type { BlockscoutTxRow } from "../../services/BlockscoutClient";
-import { AddressBackfiller } from "./AddressBackfiller";
+import { AddressBackfiller, META_ADDR_BACKFILL_QUEUE, type AddressBackfillerConfig } from "./AddressBackfiller";
 import { CoreIndexer, META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { META_REL_BLOCK, RelationshipAggregator } from "./RelationshipAggregator";
 
@@ -68,6 +68,16 @@ interface BackfillerSeam {
   };
 }
 
+const BACKFILL_CONFIG: AddressBackfillerConfig = {
+  enabled: true,
+  explorerApiUrl: "http://blockscout.test",
+  explorerApiKey: undefined,
+  maxTxs: 100,
+  maxBlocks: 50,
+  concurrency: 2,
+  pollIntervalMs: 1000,
+};
+
 function makeFixture(blockNumbers: number[], discovered: number[]) {
   const env = makeEnv();
   const blocks: Record<number, RpcBlock> = {};
@@ -106,22 +116,7 @@ function makeFixture(blockNumbers: number[], discovered: number[]) {
     { intervalMs: 1000, chunkBlocks: 500 },
     env.logger,
   );
-  const backfiller = new AddressBackfiller(
-    indexer,
-    aggregator,
-    env.explorer.meta,
-    client,
-    {
-      enabled: true,
-      explorerApiUrl: "http://blockscout.test",
-      explorerApiKey: undefined,
-      maxTxs: 100,
-      maxBlocks: 50,
-      concurrency: 2,
-      pollIntervalMs: 1000,
-    },
-    env.logger,
-  );
+  const backfiller = new AddressBackfiller(indexer, aggregator, env.explorer.meta, client, BACKFILL_CONFIG, env.logger);
   const seam = backfiller as unknown as BackfillerSeam;
   seam.blockscout = {
     available: true,
@@ -272,5 +267,65 @@ describe("AddressBackfiller exactly-once aggregation", () => {
     expect(requested).not.toContain(130);
     expect((await backfiller.getStatus(WALLET_A)).status).toBe("failed");
     expect(await env.explorer.blocks.count()).toBe(0);
+  });
+});
+
+describe("AddressBackfiller — shutdown", () => {
+  beforeEach(() => {
+    // Only the timers: the worker's 1.5 s first sleep is skipped by hand.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("stop() takes no new blocks, counts the committed ones and re-queues the address before it resolves", async () => {
+    // Before, the job ran on into the closing pools and its status stayed
+    // "running" until the address page was opened again an hour later.
+    const { env, indexer, aggregator, backfiller, seam, client } = makeFixture(
+      [100, 110, 120, 130],
+      [100, 110, 120, 130],
+    );
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 150); // the sweep passed all four while they were absent
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    const requested: number[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let bothHeld!: () => void;
+    const inFlight = new Promise<void>((resolve) => (bothHeld = resolve));
+    const fetchBlock = client.getBlockWithTransactions.bind(client);
+    vi.spyOn(client, "getBlockWithTransactions").mockImplementation(async (n: number) => {
+      requested.push(n);
+      if (requested.length === 2) bothHeld(); // one block per worker in flight
+      await held;
+      return fetchBlock(n);
+    });
+
+    await backfiller.enqueue(WALLET_A);
+    await backfiller.start();
+    await vi.advanceTimersByTimeAsync(1_500);
+    await inFlight;
+
+    let stopped = false;
+    const stopping = backfiller.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false); // waits for the blocks in flight
+    release();
+    await stopping;
+
+    expect([...requested].sort((x, y) => x - y)).toEqual([100, 110]); // 120 and 130 never started
+    expect(await env.explorer.blocks.count()).toBe(2);
+    expect(await txCountAtoB(env)).toBe(2); // the committed blocks are counted now: never novel again
+    expect(await backfiller.getStatus(WALLET_A)).toMatchObject({ status: "pending", blocksDone: 2, blocksTotal: 4 });
+    expect(JSON.parse((await env.explorer.meta.get(META_ADDR_BACKFILL_QUEUE)) ?? "[]")).toEqual([WALLET_A]);
+
+    // The next boot finishes the job; every block's edges are counted once.
+    vi.useRealTimers();
+    const next = new AddressBackfiller(indexer, aggregator, env.explorer.meta, client, BACKFILL_CONFIG, env.logger);
+    (next as unknown as BackfillerSeam).blockscout = seam.blockscout;
+    await (next as unknown as BackfillerSeam).runOne(WALLET_A);
+    expect(await env.explorer.blocks.count()).toBe(4);
+    expect(await txCountAtoB(env)).toBe(4);
+    expect((await next.getStatus(WALLET_A)).status).toBe("complete");
   });
 });

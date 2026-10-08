@@ -1,4 +1,4 @@
-import type { ILogger } from "../interfaces";
+import type { ILifecycle, ILogger } from "../interfaces";
 
 /**
  * How long a stopping process waits for work already in flight (both groups
@@ -36,6 +36,34 @@ export interface ShutdownPlan {
   readonly sinks: readonly ShutdownStep[];
   /** Run last, once both groups have settled or the drain budget is spent: the database pools. */
   readonly close: readonly ShutdownStep[];
+}
+
+/**
+ * Application's plan: every startable that is not a sink is a component, and
+ * the sinks stop after them. Within each group the stop signals go out newest
+ * first (the reverse of the start order), and `extra` steps that are not
+ * startables come after the startables of their group.
+ */
+export function planShutdown(
+  startables: readonly ILifecycle[],
+  sinks: readonly ILifecycle[],
+  extra: {
+    readonly components?: readonly ShutdownStep[];
+    readonly sinks?: readonly ShutdownStep[];
+    readonly close: readonly ShutdownStep[];
+  },
+): ShutdownPlan {
+  const sinkSet = new Set<ILifecycle>(sinks);
+  const newestFirst = [...startables].reverse();
+  const step = (component: ILifecycle): ShutdownStep => ({
+    name: component.constructor.name,
+    stop: () => component.stop(),
+  });
+  return {
+    components: [...newestFirst.filter((c) => !sinkSet.has(c)).map(step), ...(extra.components ?? [])],
+    sinks: [...newestFirst.filter((c) => sinkSet.has(c)).map(step), ...(extra.sinks ?? [])],
+    close: extra.close,
+  };
 }
 
 export interface ShutdownBudget {

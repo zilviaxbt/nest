@@ -319,16 +319,10 @@ export class ExplorerGapHealer implements ILifecycle {
     let viaFallback = 0;
     for (let n = from; n <= to; n++) {
       if (this.stopped || !(await this.permitted())) {
-        this.logger.info("Block-by-block healing interrupted; the chunk stays owed", {
-          from,
-          to,
-          at: n,
-          stopped: this.stopped,
-        });
-        await this.refreshLedger();
+        await this.walkInterrupted(from, to, n);
         return;
       }
-      let outcome: "node" | "fallback" | "blocked";
+      let outcome: "node" | "fallback" | "blocked" | "stopped";
       try {
         outcome = await this.healBlock(n);
       } catch (err) {
@@ -342,6 +336,10 @@ export class ExplorerGapHealer implements ILifecycle {
           error: err.message,
         });
         await this.refreshLedger();
+        return;
+      }
+      if (outcome === "stopped") {
+        await this.walkInterrupted(from, to, n);
         return;
       }
       if (outcome === "blocked") blocked.push(n);
@@ -375,8 +373,24 @@ export class ExplorerGapHealer implements ILifecycle {
     }
   }
 
-  /** One block: the node first, the fallback second, the blocked ledger last. */
-  private async healBlock(n: number): Promise<"node" | "fallback" | "blocked"> {
+  /** The walk ends without advancing; the next pass walks the chunk again. */
+  private async walkInterrupted(from: number, to: number, at: number): Promise<void> {
+    this.logger.info("Block-by-block healing interrupted; the chunk stays owed", {
+      from,
+      to,
+      at,
+      stopped: this.stopped,
+    });
+    await this.refreshLedger();
+  }
+
+  /**
+   * One block: the node first, the fallback second, the blocked ledger last.
+   * "stopped" when stop() began before the node healed the block: CoreIndexer
+   * refuses every window from then on, which says nothing about the block, so
+   * the fallback is not tried and nothing is set aside for it.
+   */
+  private async healBlock(n: number): Promise<"node" | "fallback" | "blocked" | "stopped"> {
     let reason: string;
     try {
       if (await this.indexer.healRange(n, n)) return "node";
@@ -385,6 +399,7 @@ export class ExplorerGapHealer implements ILifecycle {
       if (isPartitionGateError(err)) throw err;
       reason = describe(err);
     }
+    if (this.stopped) return "stopped";
     if (this.fallback) {
       try {
         if (await this.indexer.healRange(n, n, this.fallback)) {
@@ -454,6 +469,9 @@ export class ExplorerGapHealer implements ILifecycle {
         }
         reason = `${source}: ${describe(err)}`;
       }
+      // Once stop() has begun CoreIndexer refuses every window, which is no
+      // verdict on the block: its row, attempts and reason stay as they were.
+      if (this.stopped) break;
       await this.repos.gaps.recordBlocked(b.blockNumber, reason.slice(0, REASON_MAX_CHARS), Date.now());
     }
     await this.refreshLedger();

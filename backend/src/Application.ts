@@ -72,7 +72,7 @@ import {
 import type { IChainClient, ILifecycle, ILogger, IMetrics, IRepositories } from "./interfaces";
 import { LaunchSynthesizer } from "./launchpads";
 import { bySlug } from "./launchpads/registry";
-import { isShutdownError, runShutdown, SHUTDOWN_DRAIN_MS, type ShutdownStep } from "./lifecycle/shutdown";
+import { isShutdownError, planShutdown, runShutdown, SHUTDOWN_DRAIN_MS, type ShutdownStep } from "./lifecycle/shutdown";
 import {
   BackfillTracker,
   Metrics,
@@ -1636,33 +1636,21 @@ export class Application {
   private async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.logger.info("Shutting down", { drainBudgetMs: SHUTDOWN_DRAIN_MS });
-    const sinkSet = new Set<ILifecycle>(this.featureIndexers);
-    const newestFirst = [...this.startables].reverse();
-    const step = (component: ILifecycle): ShutdownStep => ({
-      name: component.constructor.name,
-      stop: () => component.stop(),
-    });
     const pools = [this.pgDatabase, this.pgDexDatabase, ...this.monitorSqlDatabases].filter(
       (pool): pool is PgDatabase => pool !== undefined,
     );
     const result = await runShutdown(
-      {
-        components: [
-          ...newestFirst.filter((c) => !sinkSet.has(c)).map(step),
-          { name: "LogoEnrichmentService", stop: () => this.logoEnrichment.stopBackgroundBackfill() },
-        ],
-        sinks: [
-          ...newestFirst.filter((c) => sinkSet.has(c)).map(step),
-          // Synthesis tasks fired by pairs the producers discovered; they write launches rows.
-          { name: "LaunchSynthesizer", stop: () => this.launchSynthesizer.whenIdle() },
-        ],
+      planShutdown(this.startables, this.featureIndexers, {
+        components: [{ name: "LogoEnrichmentService", stop: () => this.logoEnrichment.stopBackgroundBackfill() }],
+        // Synthesis tasks fired by pairs the producers discovered; they write launches rows.
+        sinks: [{ name: "LaunchSynthesizer", stop: () => this.launchSynthesizer.whenIdle() }],
         close: [
           // Not a startable (it starts before them and its stop is synchronous):
           // its probes served the drain, and nothing needs them any more.
           { name: "FailoverChainClient", stop: () => this.failoverClient?.stop() },
           ...pools.map((pool): ShutdownStep => ({ name: "PgDatabase", stop: () => pool.close() })),
         ],
-      },
+      }),
       this.logger,
     );
     this.database.close();

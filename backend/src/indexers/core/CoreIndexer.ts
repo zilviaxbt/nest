@@ -791,8 +791,13 @@ export class CoreIndexer implements ILifecycle {
     }
     const tokenMeta = await this.getTokenMetaForWindow(perBlock.map((b) => b.receipts));
 
+    // Every block of the window, even once stop() has begun. The history walk
+    // and the heals commit [winFrom, winTo] as walked or healed, so a window
+    // cut short here committed its first blocks as if it held all of them: the
+    // floor, or the healer's ledger, moved past blocks never written. Decoding
+    // does no I/O and is bounded by the window, and stop() waits for it.
     const decoded: DecodedBlock[] = [];
-    for (let i = 0; i < perBlock.length && this.running; i++) {
+    for (let i = 0; i < perBlock.length; i++) {
       decoded.push(await this.decodeBlock(perBlock[i].block, perBlock[i].receipts, tokenMeta));
       if (i % 16 === 15) {
         await new Promise<void>((r) => setImmediate(r));
