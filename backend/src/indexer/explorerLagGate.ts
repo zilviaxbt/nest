@@ -156,9 +156,14 @@ export class ExplorerLagGate implements IExplorerLagGate {
     let announced = false;
     while (isRunning()) {
       const lag = await this.lagBlocks(logger);
+      if (lag !== null) {
+        if (lag > EXPLORER_LAG_YIELD_BLOCKS) this.suppressed = true;
+        else if (lag <= EXPLORER_LAG_RESUME_BLOCKS) this.suppressed = false;
+      }
+      // A stop() that landed during the probe ends the wait here, so the
+      // caller starts no further work (the reading above still counts).
+      if (!isRunning()) return false;
       if (lag === null) return true;
-      if (lag > EXPLORER_LAG_YIELD_BLOCKS) this.suppressed = true;
-      else if (lag <= EXPLORER_LAG_RESUME_BLOCKS) this.suppressed = false;
       if (!this.suppressed) {
         if (announced) {
           logger.info(`${label} resuming — explorer lag within budget`, { explorerLag: lag });

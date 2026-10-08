@@ -748,6 +748,33 @@ describe("waitWhileDexLiveLagHigh sticky hysteresis", () => {
     expect(ok).toBe(true);
     expect(calls()).toBe(1);
   });
+
+  it("a stop that lands during the probe ends the wait, even on a lag that would let the caller through", async () => {
+    // The probe is a dex_meta read and then a head read. A stop() landing in
+    // it used to meet a passing lag and return true, so the caller started
+    // one more chunk, batch or window during the shutdown drain.
+    resetLiveLagGateForTests();
+    let running = true;
+    const stopsMidRead = {
+      getBlockNumber: async () => {
+        running = false;
+        return 1000 + 100;
+      },
+    } as never;
+    expect(await waitWhileDexLiveLagHigh(() => running, stopsMidRead, meta, logger, 1, "t")).toBe(false);
+    // The reading still feeds the gate every other job shares.
+    expect(dexLiveLagGateStatus()).toMatchObject({ suppressed: false, lastLag: 100 });
+
+    // Same with no watermark yet, where the probe is the meta read alone.
+    running = true;
+    const noWatermark = {
+      getNumber: async () => {
+        running = false;
+        return undefined;
+      },
+    } as never;
+    expect(await waitWhileDexLiveLagHigh(() => running, stopsMidRead, noWatermark, logger, 1, "t")).toBe(false);
+  });
 });
 
 describe("dexLiveLagGateStatus", () => {

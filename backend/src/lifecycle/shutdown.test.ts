@@ -5,8 +5,11 @@ import Sqlite from "better-sqlite3";
 import { Pool } from "pg";
 import { describe, expect, it } from "vitest";
 
+import { EventDispatcher } from "../indexer/EventDispatcher";
+import { LiquidityIndexer } from "../indexers/liquidity/LiquidityIndexer";
 import type { ILifecycle } from "../interfaces";
 import { RecordingLogger } from "../test/kit";
+import type { DecodedEvent } from "../types";
 import { BackgroundWork } from "./BackgroundWork";
 import {
   isShutdownError,
@@ -176,18 +179,47 @@ describe("runShutdown", () => {
     expect(logger.at("info").map((l) => [l.message, l.meta?.stopping])).toEqual([["tick failed", true]]);
   });
 
-  it("gives the sinks their floor even when the components spent the whole budget", async () => {
+  it("gives the sinks their floor when the components finished just inside the budget", async () => {
     const logger = new RecordingLogger();
     let flushed = false;
     const result = await runShutdown(
       {
-        components: [{ name: "Stuck", stop: () => new Promise<void>(() => {}) }],
+        components: [{ name: "LogPoller", stop: () => new Promise<void>((resolve) => setTimeout(resolve, 40)) }],
         sinks: [
           {
             name: "SwapIndexer",
             stop: async () => {
-              await new Promise((resolve) => setTimeout(resolve, 20));
+              await new Promise((resolve) => setTimeout(resolve, 60));
               flushed = true;
+            },
+          },
+        ],
+        close: [],
+      },
+      logger,
+      { drainMs: 50, sinkMinMs: 500, closeMs: 10 },
+    );
+    expect(flushed).toBe(true);
+    expect(result.unfinished).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+  });
+
+  it("after an overrun leaves the sinks unflushed and still waits for the detached work", async () => {
+    // A component still running at the deadline may be mid-window. What the
+    // sinks hold then belongs to a window whose watermark has not moved, so it
+    // replays, and a stop-flush would split that window across two commits.
+    const logger = new RecordingLogger();
+    const stopped: string[] = [];
+    const result = await runShutdown(
+      {
+        components: [{ name: "LogPoller", stop: () => new Promise<void>(() => {}) }],
+        sinks: [{ name: "SwapIndexer", stop: () => void stopped.push("SwapIndexer") }],
+        detached: [
+          {
+            name: "LaunchSynthesizer",
+            stop: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              stopped.push("LaunchSynthesizer");
             },
           },
         ],
@@ -196,8 +228,91 @@ describe("runShutdown", () => {
       logger,
       { drainMs: 10, sinkMinMs: 500, closeMs: 10 },
     );
-    expect(flushed).toBe(true);
-    expect(result.unfinished).toEqual(["Stuck"]);
+    expect(stopped).toEqual(["LaunchSynthesizer"]);
+    expect(result.unfinished).toEqual(["LogPoller"]);
+    expect(result.skippedSinks).toEqual(["SwapIndexer"]);
+    expect(logger.at("warn").map((l) => [l.meta?.stillRunning, l.meta?.skippedSinks])).toEqual([
+      [["LogPoller"], ["SwapIndexer"]],
+    ]);
+  });
+
+  it("after an overrun no stop-flush races the straggler, so its watermark never lands ahead of its reserves", async () => {
+    // The indexer role on a slow day: the live window W is still dispatching
+    // when the drain budget runs out. LiquidityIndexer's stop-flush used to
+    // take the reserves W had buffered so far and write them a pool at a
+    // time. W then found the buffer empty at its own flush and wrote its
+    // watermark past W, and the close cut the stop-flush: those pools kept
+    // their pre-W reserves, which feed pricing, and nothing would replay W.
+    const logger = new RecordingLogger();
+    const pools = Array.from({ length: 400 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, "0")}`);
+    const db = {
+      closed: false,
+      reserves: new Set<string>(),
+      watermark: undefined as number | undefined,
+      missingAtWatermark: [] as string[],
+    };
+    /** A write on a slow disk. One still waiting when the pools close fails as pg-pool does. */
+    const write = async (apply: () => void): Promise<void> => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (db.closed) throw new Error(POOL_CLOSED);
+      apply();
+    };
+    const liquidity = new LiquidityIndexer(
+      { ensure: async (address: string) => ({ address }) } as never,
+      { updateReserves: (address: string) => write(() => db.reserves.add(address)) } as never,
+      logger,
+    );
+    const dispatcher = new EventDispatcher(logger);
+    dispatcher.register(liquidity);
+
+    // W: one Sync per pool, then a slow stretch (the node, or a dense
+    // dispatch) that outlives the drain budget.
+    const dispatched = gate();
+    const resume = gate();
+    const window = (async () => {
+      for (const [i, pool] of pools.entries()) {
+        await dispatcher.dispatch({
+          event: "Sync",
+          contract: pool,
+          block: 100 + i,
+          logIndex: 0,
+          ts: 0,
+          txHash: "0xtx",
+          abi: "UniswapV2Pair",
+          args: { reserve0: "1", reserve1: "2" },
+        } as unknown as DecodedEvent);
+      }
+      dispatched.open();
+      await resume.promise;
+      await dispatcher.flush();
+      // LogPoller.liveLoop: the watermark moves only after the window's own flush.
+      await write(() => {
+        db.missingAtWatermark = pools.filter((pool) => !db.reserves.has(pool));
+        db.watermark = 100 + pools.length - 1;
+      });
+    })().catch(() => undefined); // cut by the close: the window replays on the next boot
+    await dispatched.promise;
+
+    const budget = { drainMs: 20, sinkMinMs: 300, closeMs: 50 };
+    // W finishes just after the deadline, inside what used to be the sinks' floor.
+    setTimeout(resume.open, budget.drainMs + 20);
+    const result = await runShutdown(
+      {
+        components: [{ name: "LogPoller", stop: () => window }],
+        sinks: [{ name: "LiquidityIndexer", stop: () => liquidity.stop() }],
+        close: [{ name: "PgDatabase", stop: () => void (db.closed = true) }],
+      },
+      logger,
+      budget,
+    );
+    await window;
+
+    expect(db.missingAtWatermark).toEqual([]);
+    // W replays whole on the next boot: neither its watermark nor any of its reserves landed.
+    expect(db.watermark).toBeUndefined();
+    expect(db.reserves.size).toBe(0);
+    expect(result.unfinished).toEqual(["LogPoller"]);
+    expect(logger.at("error")).toEqual([]);
   });
 
   it("logs a step that throws and goes on; a closed-store failure is not an error", async () => {
@@ -259,7 +374,7 @@ describe("planShutdown", () => {
     const replayer = new Job("replayer", 20, order);
     const plan = planShutdown([reporter, swapIndexer, v4Indexer, poller, replayer], [swapIndexer, v4Indexer], {
       components: [{ name: "LogoSweep", stop: () => void order.push("logoSweep:signalled") }],
-      sinks: [{ name: "Synthesis", stop: () => void order.push("synthesis:signalled") }],
+      detached: [{ name: "Synthesis", stop: () => void order.push("synthesis:signalled") }],
       close: [{ name: "PgDatabase", stop: () => void order.push("pool:closed") }],
     });
 

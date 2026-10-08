@@ -60,7 +60,10 @@ describe("ExplorerLagGate", () => {
       logger, 1, "Gap replay",
     );
     expect(proceeded).toBe(true);
-    expect(polls).toBe(4);
+    // Three probes: above the yield line pauses, one above the resume line
+    // still holds, the resume line releases. (The gate asks isRunning twice a
+    // probe, before it and after it, so polls is not the probe count.)
+    expect(h.metaReads).toBe(3);
   });
 
   it("caches the probe so per-chunk consultation is nearly free", async () => {
@@ -83,6 +86,27 @@ describe("ExplorerLagGate", () => {
     // Same watermark 10+ minutes later: the explorer is down, not behind.
     h.tick(EXPLORER_WATERMARK_FROZEN_MS + EXPLORER_LAG_PROBE_TTL_MS);
     expect(await h.wait()).toBe(true);
+  });
+
+  it("a stop that lands during the probe ends the wait, even when the explorer is caught up", async () => {
+    // A stop() landing in the probe used to meet a passing lag and return
+    // true, so gap replay started one more chunk during the shutdown drain.
+    let running = true;
+    const caughtUp = new ExplorerLagGate(
+      { getBlockNumber: async () => { running = false; return 10_000; } } as never,
+      { getNumber: async () => 10_000 },
+      () => 0,
+    );
+    expect(await caughtUp.waitWhileBehind(() => running, logger, 1, "Gap replay")).toBe(false);
+
+    // Same when no explorer has ever written a watermark (the gate passes everything then).
+    running = true;
+    const noExplorer = new ExplorerLagGate(
+      { getBlockNumber: async () => 10_000 } as never,
+      { getNumber: async () => { running = false; return undefined; } },
+      () => 0,
+    );
+    expect(await noExplorer.waitWhileBehind(() => running, logger, 1, "Gap replay")).toBe(false);
   });
 
   it("fails open when the probe errors with no cached picture", async () => {
@@ -109,7 +133,8 @@ describe("ExplorerLagGate", () => {
     const done = await gate.waitWhileBehind(() => {
       polls++;
       if (polls === 2) { fail = true; clock += EXPLORER_LAG_PROBE_TTL_MS; }
-      return polls < 4;
+      // Still running after the blip's probe: an open gate would return true there.
+      return polls < 6;
     }, logger, 1, "Gap replay");
     expect(done).toBe(false); // still gated — the blip did not open the gate
   });

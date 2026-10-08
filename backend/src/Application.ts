@@ -1631,7 +1631,8 @@ export class Application {
    * every stop() resolves once its in-flight work is done (BackgroundWork),
    * and runShutdown closes the pools after them, within pm2's kill_timeout.
    * The feature indexers are the sinks: their stop() flushes buffered rows,
-   * so they stop after the producers that feed them have finished.
+   * so they stop after the producers that feed them have finished, and not
+   * at all when a component overran the budget (what they hold replays).
    */
   private async shutdown(): Promise<void> {
     this.shuttingDown = true;
@@ -1642,8 +1643,9 @@ export class Application {
     const result = await runShutdown(
       planShutdown(this.startables, this.featureIndexers, {
         components: [{ name: "LogoEnrichmentService", stop: () => this.logoEnrichment.stopBackgroundBackfill() }],
-        // Synthesis tasks fired by pairs the producers discovered; they write launches rows.
-        sinks: [{ name: "LaunchSynthesizer", stop: () => this.launchSynthesizer.whenIdle() }],
+        // Synthesis tasks fired by pairs the producers discovered; they write
+        // launches rows, and a replay never fires them again for a known pair.
+        detached: [{ name: "LaunchSynthesizer", stop: () => this.launchSynthesizer.whenIdle() }],
         close: [
           // Not a startable (it starts before them and its stop is synchronous):
           // its probes served the drain, and nothing needs them any more.

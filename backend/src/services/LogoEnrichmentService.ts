@@ -137,7 +137,7 @@ export class LogoEnrichmentService {
     this.kick = setTimeout(() => this.background.run(() => this.runBackgroundBackfill()), 30_000);
   }
 
-  /** Signal the sweep to end at its next batch boundary. */
+  /** Signal the sweep to end before its next DexScreener sub-batch. */
   public stop(): void {
     this.running = false;
     if (this.kick) {
@@ -146,7 +146,7 @@ export class LogoEnrichmentService {
     }
   }
 
-  /** stop(), then wait for the batch in flight to finish (Application's shutdown). */
+  /** stop(), then wait for the sweep to write what it fetched (Application's shutdown). */
   public async stopBackgroundBackfill(): Promise<void> {
     this.stop();
     await this.background.settle();
@@ -183,9 +183,13 @@ export class LogoEnrichmentService {
         this.tracker?.start("logo-dexscreener", null, "Fetching DexScreener logos");
       }
 
+      // A batch is 25 paced sub-batches (~48 s), so a stop ends it at the
+      // sub-batch in flight; what was answered is still written below, and
+      // the rest stays eligible.
       const { found, definitiveMisses } = await this.dexscreener.fetchLogosDetailed(
         batch.map((t) => t.address),
         8,
+        { stopped: () => !this.running, sleep: (ms) => this.background.sleep(ms) },
       );
       scanned += batch.length;
 
@@ -199,7 +203,9 @@ export class LogoEnrichmentService {
           filled++;
         } else if (definitiveMisses.has(key)) {
           checked.push(key);
-        } else {
+        } else if (this.running) {
+          // Once stopping, an unanswered token was most likely never asked;
+          // the pass ends here either way, and the next boot asks it.
           transient.add(key);
         }
       }

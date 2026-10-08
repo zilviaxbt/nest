@@ -119,8 +119,12 @@ export async function waitWhileDexLiveLagHigh(
     const lag = await dexLiveLagBlocks(client, meta);
     lastGateLag = lag;
     lastGateAt = Date.now();
+    if (lag !== null) observeLiveLag(lag);
+    // A stop() that landed during the probe (a meta read, then a head read)
+    // ends the wait here, so the caller starts no further work. The reading
+    // above still counts for every other gated job.
+    if (!isRunning()) return false;
     if (lag === null) return true; // no watermark yet — nothing to protect
-    observeLiveLag(lag);
     if (!liveLagSuppressed) {
       if (announced) {
         logger.info(`${label} resuming — live lag within budget`, { lag });

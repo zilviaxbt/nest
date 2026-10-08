@@ -711,6 +711,24 @@ describe("GapReplayer — shutdown", () => {
       "Gap replay chunk interrupted by shutdown",
     ]);
   });
+
+  it("a stop that lands during the lag gate's probe starts no new chunk", async () => {
+    // The probe is a dex_meta read plus a head read, over WireGuard on the
+    // node VM. A stop() landing in it met a passing lag, and the drain went on
+    // to replay one more chunk while the process was stopping.
+    const h = harness({
+      gaps: [gap(1_000, 1_299)],
+      onHead: (call) => {
+        // The head read of the gate in front of the second chunk.
+        if (call === 2) void h.replayer.stop();
+      },
+    });
+    await h.run();
+
+    expect(h.ranges).toEqual([[1_000, 1_099]]);
+    // The rest stays owed, from the row's advanced lower bound.
+    expect(h.store.rows).toEqual([{ fromBlock: 1_100, toBlock: 1_299, createdTs: 1_700_000_000, status: "pending" }]);
+  });
 });
 
 describe("newestGap — replay order (owner ruling 2026-10-07: newest first)", () => {

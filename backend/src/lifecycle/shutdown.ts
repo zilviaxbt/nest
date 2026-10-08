@@ -7,7 +7,10 @@ import type { ILifecycle, ILogger } from "../interfaces";
  * after it; shutdown.test.ts holds the file to that.
  */
 export const SHUTDOWN_DRAIN_MS = 12_000;
-/** The sinks' floor when the producers used up the drain budget: they flush what was handed to them. */
+/**
+ * The least time the sinks and the detached work get once the components have
+ * settled, however much of the drain budget the components used.
+ */
 export const SHUTDOWN_SINK_MIN_MS = 1_000;
 /** After the drain, how long closing the pools may wait for clients still checked out. */
 export const SHUTDOWN_CLOSE_MS = 3_000;
@@ -31,25 +34,32 @@ export interface ShutdownPlan {
    * Stopped once `components` have settled: event handlers whose stop()
    * flushes what the producers (the poller, the gap replayer, the v4
    * reconciler) handed them. Stopping them after the producers means no flush
-   * runs while a producer is still dispatching a window.
+   * runs while a producer is still dispatching a window. Not stopped at all
+   * when a component is still running at the drain deadline (see runShutdown).
    */
   readonly sinks: readonly ShutdownStep[];
-  /** Run last, once both groups have settled or the drain budget is spent: the database pools. */
+  /**
+   * Awaited once `components` have settled, after an overrun as well: work
+   * the producers fired and did not wait for, which no replay starts again
+   * (launch synthesis runs only for a pair seen for the first time).
+   */
+  readonly detached?: readonly ShutdownStep[];
+  /** Run last, once the groups above have settled or the drain budget is spent: the database pools. */
   readonly close: readonly ShutdownStep[];
 }
 
 /**
  * Application's plan: every startable that is not a sink is a component, and
  * the sinks stop after them. Within each group the stop signals go out newest
- * first (the reverse of the start order), and `extra` steps that are not
- * startables come after the startables of their group.
+ * first (the reverse of the start order), and `extra` components that are not
+ * startables come after the startables.
  */
 export function planShutdown(
   startables: readonly ILifecycle[],
   sinks: readonly ILifecycle[],
   extra: {
     readonly components?: readonly ShutdownStep[];
-    readonly sinks?: readonly ShutdownStep[];
+    readonly detached?: readonly ShutdownStep[];
     readonly close: readonly ShutdownStep[];
   },
 ): ShutdownPlan {
@@ -61,7 +71,8 @@ export function planShutdown(
   });
   return {
     components: [...newestFirst.filter((c) => !sinkSet.has(c)).map(step), ...(extra.components ?? [])],
-    sinks: [...newestFirst.filter((c) => sinkSet.has(c)).map(step), ...(extra.sinks ?? [])],
+    sinks: newestFirst.filter((c) => sinkSet.has(c)).map(step),
+    detached: extra.detached ?? [],
     close: extra.close,
   };
 }
@@ -79,8 +90,10 @@ export const DEFAULT_SHUTDOWN_BUDGET: ShutdownBudget = {
 };
 
 export interface ShutdownResult {
-  /** Components and sinks still running when the drain budget ran out (none on a clean stop). */
+  /** Components, sinks and detached work still running when the drain budget ran out (none on a clean stop). */
   readonly unfinished: string[];
+  /** Sinks left unflushed because a component overran the drain budget (what they held replays). */
+  readonly skippedSinks: string[];
   /** Close steps still pending when their budget ran out. */
   readonly unclosed: string[];
   readonly elapsedMs: number;
@@ -103,11 +116,12 @@ export function isShutdownError(err: unknown): boolean {
 }
 
 /**
- * Stop a process in order: every component, then the sinks, then the pools.
- * The pools close only after the work that uses them has finished, or once
- * the drain budget is spent; what is still running then is named in one warn
- * line, and the close itself is bounded too, so the process always exits
- * before pm2's kill_timeout. A step that throws is logged and the rest go on.
+ * Stop a process in order: every component, then the sinks and the detached
+ * work, then the pools. The pools close only after the work that uses them
+ * has finished, or once the drain budget is spent; what is still running then
+ * is named in one warn line, and the close itself is bounded too, so the
+ * process always exits before pm2's kill_timeout. A step that throws is
+ * logged and the rest go on.
  */
 export async function runShutdown(
   plan: ShutdownPlan,
@@ -118,13 +132,25 @@ export async function runShutdown(
   const started = now();
   const deadline = started + budget.drainMs;
   const components = await settleWithin(plan.components, budget.drainMs, logger, "Error while stopping component");
+  // Every producer moves its watermark only after its own flush, so what the
+  // sinks hold always belongs to a window that replays. A component still
+  // running may be in the middle of such a window. A stop-flush then commits
+  // the part dispatched so far, and the producer's own flush may still land
+  // the rest: the window is split across two commits, and trader_pnl gets its
+  // fills out of order. LiquidityIndexer clears its buffer before it writes,
+  // so the close can also cut its stop-flush after the producer has moved its
+  // watermark past the reserves that flush took. After an overrun the sinks
+  // are therefore left alone, and only the detached work is awaited.
+  const skippedSinks = components.length > 0 ? plan.sinks.map((step) => step.name) : [];
+  const after = [...(components.length > 0 ? [] : plan.sinks), ...(plan.detached ?? [])];
   const sinkBudget = Math.max(budget.sinkMinMs, deadline - now());
-  const sinks = await settleWithin(plan.sinks, sinkBudget, logger, "Error while stopping component");
+  const sinks = await settleWithin(after, sinkBudget, logger, "Error while stopping component");
   const unfinished = [...components, ...sinks];
   if (unfinished.length > 0) {
     logger.warn("Shutdown drain budget spent; closing the pools under work still running", {
       budgetMs: budget.drainMs,
       stillRunning: unfinished,
+      ...(skippedSinks.length > 0 ? { skippedSinks } : {}),
     });
   }
   const unclosed = await settleWithin(plan.close, budget.closeMs, logger, "Error while closing Postgres pool");
@@ -134,7 +160,7 @@ export async function runShutdown(
       stillClosing: unclosed,
     });
   }
-  return { unfinished, unclosed, elapsedMs: now() - started };
+  return { unfinished, skippedSinks, unclosed, elapsedMs: now() - started };
 }
 
 /**
