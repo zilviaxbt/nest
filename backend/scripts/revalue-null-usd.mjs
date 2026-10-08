@@ -31,10 +31,11 @@
  *   - value: the WETH branch of PriceService.valueSwap, src/pricing/
  *     PriceService.ts, with ethUsd = the trade's rate. amount_usd =
  *     amount_native * rate (the stored WETH leg, wethAdj there) and price_usd
- *     = price * rate where the stored `price` (WETH per token, already
- *     dust-checked at ingest) is set, else NULL. Same operands in the same
- *     order, so a revalued row equals, to the bit, the row ingest would have
- *     written at that rate.
+ *     = price * rate where the stored `price` (WETH per token) is set AND was
+ *     dust-checked against the pool its trade met (PRICE BASIS), else NULL.
+ *     Same operands in the same order, so a revalued row equals, to the bit,
+ *     the row the live tail would have written at that rate; a replayed row
+ *     whose price was checked against a later pool gets its USD only.
  *   - rate at a moment: HistoricalNativeUsd.ratesAt, src/pricing/
  *     HistoricalNativeUsd.ts, over the trail PgSwapRepository.priceTrail
  *     reads (src/database/repositories/PgDexRepositories.ts): the median of
@@ -65,7 +66,10 @@
  *         (block, log_index) guards settle open and close against whatever
  *         the bucket already holds. Fine buckets (1m/5m/15m) older than
  *         CANDLE_FINE_RETENTION_DAYS (30 on the box) are skipped, since
- *         CandlePruner deletes them; coarse buckets are kept forever.
+ *         CandlePruner deletes them; coarse buckets are kept forever. The
+ *         cut is taken at each transaction, not once per run: a run held
+ *         past CandlePruner's hourly pass would otherwise recreate a deleted
+ *         bucket holding only the revalued swaps.
  *     trader_pnl is not touched: the #96 reseed replays the revalued archive.
  *   - DEX live-lag gate, src/indexer/dexLivePriority.ts: lag is head minus
  *     dex_meta lastProcessedBlock; sticky, holding above 500 and resuming at
@@ -111,11 +115,38 @@
  * elapsed time and the server's WAL over it: run a bounded --from-block /
  * --to-block pilot first and extrapolate.
  *
+ * PRICE BASIS (priceCheckedAtTrade; review b2r1l2-1). Ingest nulls a WETH
+ * swap's `price` when it lies more than 50x off the ratio of the pool row it
+ * is handed (priceNearReserveRatio), so a stored price is only as good as
+ * that row. A gap replay is handed the row as the replay finds it, days after
+ * the trade: the replays of 2026-09-13 nulled 69.8% of their v2 prices, most
+ * of them honest (that day's live v2 swaps: 0.6%), and kept dust prints the
+ * trade's pool would have refused (2.25e-12 WETH per token in an hour whose
+ * median was 1.46e-6). #115 gives a stable-quoted replay no USD price (its
+ * 900 s rule), and its follow-up 4 says a replayed WETH price needs that rule
+ * or a trade-time state before it carries USD. So price_usd is written only
+ * where the price was checked against the pool the trade met:
+ *   - W1 (blocks 63,924,933-66,641,529, design 3.3), stored by the live tail
+ *     itself, against the pool row as the catch-up had it, like every live
+ *     swap of the time (its v2 prices nulled 0.6-2.0%, as live);
+ *   - a v4 swap from block 71,826,487 (W2's first) on. The live tail stored
+ *     W2's first hours more than a day behind, like W1 (to block 72,085,236,
+ *     below the ingest gap it recorded on 09-30 22:15Z), and every other v4
+ *     target there is a gap replay since #115, which SwapIndexer checks
+ *     against the pool as that swap left it (W2's replays: 0.1% nulled, as
+ *     live, and none of 215,685 is 50x off both its neighbours). A replay
+ *     before #115 valued W2 at the then-live rate, so none is a target.
+ * Every other target (the replays of 08-24..09-15 and 09-19..09-25 on any
+ * version, and v2 and v3 replays since #115) gets its amount_usd but no
+ * price_usd, so no candle. It keeps its price, and amount_usd set with price
+ * set and price_usd NULL is a state ingest never writes on a WETH pool, so a
+ * later pass with a trade-time basis can find it.
+ *
  * WHAT A ROW BECOMES (decideRow). The targets are the swaps of pools that
  * have WETH, by address, on one side, with amount_usd NULL, read by block
  * range from `swaps`, and each one's swap_archive twin (same block,
  * log_index, tx_hash and pair, amount_usd NULL, same amount_native):
- *   - a rate at its ts: "rated", valued as above;
+ *   - a rate at its ts: "rated", valued as above (price_usd per PRICE BASIS);
  *   - no rate: "norate", left NULL. The reference pool has no stored trades
  *     from 2026-08-26 to 09-04, so the ~1.0M replayed rows of 08-24..09-04
  *     stay NULL;
@@ -190,7 +221,11 @@
  * from backend/.env. Connection strings are never printed, and of RPC_URL only
  * the host.
  *
- * UNDO (--undo <journal>, dry-run unless --write) streams a journal back:
+ * UNDO (--undo <journal>, dry-run unless --write) first reads the whole
+ * journal and refuses it, with nothing written, if any line cannot be read
+ * (review b2r1l1-3). A torn LAST line is a crash while the forward run
+ * appended a slice, whose transaction never ran (the journal is written
+ * first), so that line can be removed and the undo rerun. Then:
  *   1. per --tx-rows lines, in one transaction: each swap still holding the
  *      journaled new values gets its old ones back, the archive twin likewise
  *      (also when the raw swap has since been pruned), and pair_hourly and
@@ -199,19 +234,28 @@
  *   2. then every bucket the journal touches is rebuilt from `swaps` with the
  *      USD-only candle SQL of PgSwapRepository.candles (plus the rollup's
  *      price > 0 rule) as an authoritative replace, and deleted where no
- *      priced swap is left; fine buckets past their retention and coarse
- *      buckets that start below the store floor are left as they are.
+ *      priced swap is left. Fine buckets past their retention are left as
+ *      they are, and so is a bucket that starts below the store floor or
+ *      less than FLOOR_MARGIN_SEC above it, the hour the pruner may be
+ *      deleting in. The floor is read again before each statement pair that
+ *      rebuilds (REBUILD_KEYS_PER_STATEMENT buckets), and the retention
+ *      before each transaction, after the gates, since both move while a run
+ *      is held (review b2r1l1-1).
  * A swap pruned since the forward run keeps its pair_trader_stats share (the
  * trader and side come from the swap row) and its coarse buckets. A rerun
  * redoes step 2 whole. Several journals can be undone in any order: each
  * restores and subtracts only its own swaps, and each rebuild reads the
- * swaps as they are then.
+ * swaps as they are then. An undo that stops or aborts after step 1 has
+ * begun must be rerun before any forward run: a forward run would fold the
+ * restored swaps again into candles step 2 has not rebuilt. Like a forward
+ * run, do not undo while the pruner drains a backlog (THE STORE FLOOR).
  *
- * EXIT: 0 done; 1 usage or configuration; 2 refused (dump window at start,
- * the reference pool check, an unreadable journal); 3 stopped at the dump
- * window mid-run (rerun with the printed --from-block, or rerun the --undo);
- * 4 aborted (gates unmeasurable, database error); 5 stopped at the store floor
- * (rerun with the printed --from-block).
+ * EXIT: 0 done; 1 usage or configuration; 2 refused, nothing written (dump
+ * window at start, the reference pool check, an unreadable journal); 3
+ * stopped at the dump window mid-run (rerun with the printed --from-block, or
+ * rerun the --undo); 4 aborted (gates unmeasurable, database error; an undo:
+ * rerun it); 5 stopped at the store floor (rerun with the printed
+ * --from-block).
  */
 
 import {
@@ -265,6 +309,11 @@ export const HIGH_MARGIN_BLOCKS = 2_000;
 export const FINE_RETENTION_MARGIN_SEC = 3_600;
 /** A swap this close above an ingest gap waits for the gap (900 s is ~9,000 blocks at ~10/s). */
 export const GAP_GUARD_BLOCKS = 30_000;
+/** W1, the live catch-up (design 3.3): its prices were checked by the live tail itself (PRICE BASIS). */
+export const W1_FIRST_BLOCK = 63_924_933;
+export const W1_LAST_BLOCK = 66_641_529;
+/** W2's first block (design 3.3): from here on a v4 target's price was checked against the pool its trade met. */
+export const V4_TRADE_STATE_FROM_BLOCK = 71_826_487;
 /** Bounds of --tx-rows: swaps per transaction. */
 export const MIN_TX_ROWS = 1_000;
 export const MAX_TX_ROWS = 5_000;
@@ -352,11 +401,23 @@ export function ratesFromTrail(trail, wantedTs) {
 }
 
 /**
+ * Was this target's stored price dust-checked against the pool its trade met
+ * (PRICE BASIS in the header)? W1's were, by the live tail, and so were the
+ * v4 targets' from W2's first block on; every other target is a replay
+ * checked against a later pool row. `row` is { block, version }.
+ */
+export function priceCheckedAtTrade(row) {
+  if (row.block >= W1_FIRST_BLOCK && row.block <= W1_LAST_BLOCK) return true;
+  return row.version === "v4" && row.block >= V4_TRADE_STATE_FROM_BLOCK;
+}
+
+/**
  * What one WETH-pool swap stored without USD becomes at `rate` (null = no
  * rate at its ts). The WETH branch of PriceService.valueSwap with ethUsd =
  * rate: amountUsd = wethAdj * ethUsd and priceUsd = price * ethUsd where the
  * price is set, wethAdj being the stored amount_native and price the stored
- * (dust-checked) ratio.
+ * (dust-checked) ratio. A price checked against a later pool than the
+ * trade's (priceCheckedAtTrade) gets no priceUsd: the row keeps its USD only.
  * @returns {{ action: "rated" | "norate" | "nonative", amountUsd: number | null, priceUsd: number | null }}
  */
 export function decideRow(row, rate) {
@@ -367,7 +428,7 @@ export function decideRow(row, rate) {
   return {
     action: "rated",
     amountUsd: row.amountNative * rate,
-    priceUsd: row.price !== null ? row.price * rate : null,
+    priceUsd: row.price !== null && priceCheckedAtTrade(row) ? row.price * rate : null,
   };
 }
 
@@ -510,6 +571,11 @@ export function foldRollups(rows, fineFromTs) {
 export function fineFromTsAt(nowSec, fineCandleDays) {
   if (fineCandleDays <= 0) return Number.NEGATIVE_INFINITY;
   return nowSec - fineCandleDays * 86_400 + FINE_RETENTION_MARGIN_SEC;
+}
+
+/** fineFromTsAt for the clock now: CandlePruner prunes hourly, so the cut moves while a run is held. */
+function fineFromNow(deps) {
+  return fineFromTsAt(Math.floor(deps.now().getTime() / 1000), deps.opts.fineCandleDays);
 }
 
 /** Does an ingest gap ({ from, to }) lie less than GAP_GUARD_BLOCKS below `block`? */
@@ -659,7 +725,7 @@ const SQL_FIRST_BLOCK_AT = "SELECT min(block) AS block FROM swaps WHERE ts = (SE
 
 /** One batch's targets: swaps of pools with WETH on one side, stored without USD (idx_swaps_block). */
 const SQL_TARGETS = `SELECT s.id, s.pair, s.block, s.ts, s.tx_hash, s.log_index, s.sender, s.recipient,
-       s.amount0_out, s.amount1_out, s.price, s.price_usd, s.amount_native, p.token0, p.token1
+       s.amount0_out, s.amount1_out, s.price, s.price_usd, s.amount_native, p.token0, p.token1, p.version
   FROM swaps s
   JOIN pairs p ON p.address = s.pair
  WHERE s.block >= $1 AND s.block <= $2
@@ -988,7 +1054,7 @@ async function measured(deps, summary, body) {
 }
 
 function emptyDay() {
-  return { rated: 0, norate: 0, nonative: 0, inconsistent: 0, deferred: 0, usd: 0 };
+  return { rated: 0, norate: 0, nonative: 0, inconsistent: 0, deferred: 0, usd: 0, withheld: 0 };
 }
 
 function emptySummary(opts) {
@@ -1002,8 +1068,10 @@ function emptySummary(opts) {
     batches: 0,
     targets: 0,
     actions: { rated: 0, norate: 0, nonative: 0, inconsistent: 0, deferred: 0 },
-    /** Rated rows that also get a price_usd (their stored price is set). */
+    /** Rated rows that also get a price_usd (their stored price is set and was checked at the trade). */
     pricedRows: 0,
+    /** Rated rows with a stored price that get no price_usd: it was checked against a later pool (PRICE BASIS). */
+    priceWithheld: 0,
     /** Sum of the planned amount_usd. */
     plannedUsd: 0,
     written: { swaps: 0, archive: 0 },
@@ -1075,6 +1143,7 @@ function toTarget(r) {
     amountNative: num(r.amount_native),
     token0: String(r.token0).toLowerCase(),
     token1: String(r.token1).toLowerCase(),
+    version: String(r.version ?? "").toLowerCase(),
   };
 }
 
@@ -1237,7 +1306,6 @@ async function forwardRun(deps, weth, summary) {
   );
 
   const gates = newGateState();
-  const ctx = { weth, fineFromTs: fineFromTsAt(Math.floor(deps.now().getTime() / 1000), opts.fineCandleDays) };
 
   for (let a = from; a <= to; a += opts.batchBlocks) {
     const b = Math.min(to, a + opts.batchBlocks - 1);
@@ -1309,6 +1377,10 @@ async function forwardRun(deps, weth, summary) {
       widen(summary.ratesUsed, rate);
       summary.plannedUsd += d.amountUsd;
       if (d.priceUsd !== null) summary.pricedRows += 1;
+      else if (row.price !== null) {
+        summary.priceWithheld += 1;
+        summary.byDay.get(utcDay(row.ts)).withheld += 1;
+      }
       changes.push({ row, amountUsd: d.amountUsd, priceUsd: d.priceUsd });
     }
     summary.targets += rows.length;
@@ -1332,7 +1404,7 @@ async function forwardRun(deps, weth, summary) {
       const slice = changes.slice(i, i + opts.txRows);
       if (!opts.write) {
         // The plan folds the slices the write would, so it counts the writes the write would make.
-        addFolded(foldRollups(slice.map((c) => rollupInput(c, weth)), ctx.fineFromTs));
+        addFolded(foldRollups(slice.map((c) => rollupInput(c, weth)), fineFromNow(deps)));
         continue;
       }
       if (i > 0 && (await waitForGates(deps, gates)) === "window") {
@@ -1342,7 +1414,8 @@ async function forwardRun(deps, weth, summary) {
       }
       // Journal first: a change is never applied before its old value is on disk.
       await deps.journal(slice.map((c) => journalLine(c.row, c)));
-      const res = await inTransaction(deps, deps.dex, () => applySlice(deps, slice, ctx));
+      // The fine retention as it is at this transaction, after any hold (review b2r1l1-2).
+      const res = await inTransaction(deps, deps.dex, () => applySlice(deps, slice, { weth, fineFromTs: fineFromNow(deps) }));
       written += res.swaps;
       archived += res.archive;
       summary.casSkipped.swaps += slice.length - res.swaps;
@@ -1466,7 +1539,8 @@ async function undoChunk(deps, chunk, ctx) {
       buy: isBuy(row, ctx.weth),
     };
   });
-  const folded = foldRollups(deltas, ctx.fineFromTs);
+  // No candle deltas (priceUsd is null): step 2 rebuilds the candles.
+  const folded = foldRollups(deltas, Number.NEGATIVE_INFINITY);
   if (folded.hourly.length > 0) {
     const res = await db.query(SQL_UPDATE_HOURLY, [
       folded.hourly.map((h) => h.pair),
@@ -1490,9 +1564,10 @@ async function undoChunk(deps, chunk, ctx) {
 /**
  * The (interval, pair, bucket) keys a journal chunk's swaps sit in that step 2
  * has not met yet and may touch. `seen` maps a bucket start to the keys met
- * there, so forgetting old buckets walks bucket times, not keys.
+ * there, so forgetting old buckets walks bucket times, not keys. The store
+ * floor is applied later, just before each rebuild (rebuildable).
  */
-function chunkBuckets(chunk, fineFromTs, floor, seen, summary) {
+function chunkBuckets(chunk, fineFromTs, seen, summary) {
   const byInterval = new Map(PERSISTED_CANDLE_INTERVALS.map((i) => [i, new Map()]));
   for (const l of chunk) {
     for (const intervalSec of PERSISTED_CANDLE_INTERVALS) {
@@ -1510,15 +1585,25 @@ function chunkBuckets(chunk, fineFromTs, floor, seen, summary) {
         summary.fineSkipped += 1;
         continue;
       }
-      // A bucket that starts below the store floor has lost swaps: a rebuild would drop them.
-      if (floor === null || time < floor) {
-        summary.leftBelowFloor += 1;
-        continue;
-      }
       byInterval.get(intervalSec).set(key, { pair: l.pair, time });
     }
   }
   return byInterval;
+}
+
+/**
+ * Can a bucket starting at `time` be rebuilt from `swaps`? Only if it starts
+ * FLOOR_MARGIN_SEC or more above the store floor: below it the bucket has lost
+ * swaps, and within that hour the pruner may be deleting them now, in no
+ * particular order. A rebuild would drop them from a candle kept forever.
+ */
+function rebuildable(time, floor) {
+  return floor !== null && time >= floor + FLOOR_MARGIN_SEC;
+}
+
+async function readFloor(deps) {
+  const { rows } = await deps.dex.query(SQL_FLOOR);
+  return num(rows[0]?.floor);
 }
 
 /**
@@ -1540,8 +1625,22 @@ export async function runUndo(deps) {
 async function undoRun(deps, weth, summary) {
   const { opts, log } = deps;
   const gates = newGateState();
-  const ctx = { weth, fineFromTs: fineFromTsAt(Math.floor(deps.now().getTime() / 1000), opts.fineCandleDays) };
+  const ctx = { weth };
   log(`${summary.mode}: undo of the journal ${opts.undo ?? "(injected)"}, ${opts.txRows} lines per transaction`);
+
+  // Every line is read before anything is written: one it cannot read must not
+  // stop the undo between its two steps (review b2r1l1-3).
+  let total = 0;
+  try {
+    for await (const chunk of journalChunks(deps, opts.txRows)) total += chunk.length;
+  } catch (err) {
+    if (!(err instanceof RefusedError)) throw err;
+    throw new RefusedError(
+      `${err.message}; nothing was written. A torn last line is a slice the forward run never applied ` +
+        "(it journals each slice before its transaction): remove that line and rerun",
+    );
+  }
+  log(`journal read: ${total} lines`);
 
   // Step 1: the swaps, their archive twins, pair_hourly and pair_trader_stats.
   for await (const chunk of journalChunks(deps, opts.txRows)) {
@@ -1574,9 +1673,6 @@ async function undoRun(deps, weth, summary) {
   }
 
   // Step 2: every bucket the journal touches, rebuilt from the swaps as they are now.
-  const { rows: floorRows } = await deps.dex.query(SQL_FLOOR);
-  const floor = num(floorRows[0]?.floor);
-  summary.storeFloorTs = floor;
   const seen = new Map();
   let lowWater = Number.NEGATIVE_INFINITY;
   for await (const chunk of journalChunks(deps, opts.txRows)) {
@@ -1586,20 +1682,33 @@ async function undoRun(deps, weth, summary) {
     const chunkMinTs = chunk.reduce((m, l) => Math.min(m, l.ts), Number.POSITIVE_INFINITY);
     lowWater = Math.max(lowWater, chunkMinTs - 2 * 86_400);
     for (const time of seen.keys()) if (time < lowWater) seen.delete(time);
-    const byInterval = chunkBuckets(chunk, ctx.fineFromTs, floor, seen, summary);
-    if (!opts.write) continue;
-    if ((await waitForGates(deps, gates)) === "window") {
+    if (opts.write && (await waitForGates(deps, gates)) === "window") {
       summary.stopped = true;
       log("stopping at the dump window: rerun the same --undo (step 1 skips restored rows, step 2 redoes its rebuild)");
       return summary;
     }
+    // After the gates: both pruners move on while a run is held (review b2r1l1-1).
+    const byInterval = chunkBuckets(chunk, fineFromNow(deps), seen, summary);
+    if (!opts.write) {
+      const floor = await readFloor(deps);
+      summary.storeFloorTs = floor;
+      for (const keys of byInterval.values()) {
+        for (const k of keys.values()) if (!rebuildable(k.time, floor)) summary.leftBelowFloor += 1;
+      }
+      continue;
+    }
     const done = await inTransaction(deps, deps.dex, async () => {
-      const n = { deleted: 0, rebuilt: 0 };
+      const n = { deleted: 0, rebuilt: 0, left: 0, floor: undefined };
       for (const [intervalSec, keys] of byInterval) {
         const list = [...keys.values()];
         // A coarse bucket reads a pair's whole day of swaps: few keys per statement.
         for (let i = 0; i < list.length; i += REBUILD_KEYS_PER_STATEMENT) {
-          const part = list.slice(i, i + REBUILD_KEYS_PER_STATEMENT);
+          // The floor just before the statements that rebuild from the swaps above it.
+          n.floor = await readFloor(deps);
+          const batch = list.slice(i, i + REBUILD_KEYS_PER_STATEMENT);
+          const part = batch.filter((k) => rebuildable(k.time, n.floor));
+          n.left += batch.length - part.length;
+          if (part.length === 0) continue;
           const pairs = part.map((k) => k.pair);
           const times = part.map((k) => k.time);
           const del = await deps.dex.query(SQL_REBUILD_DELETE, [pairs, times, intervalSec]);
@@ -1612,6 +1721,8 @@ async function undoRun(deps, weth, summary) {
     });
     summary.deleted += done.deleted;
     summary.rebuilt += done.rebuilt;
+    summary.leftBelowFloor += done.left;
+    if (done.floor !== undefined) summary.storeFloorTs = done.floor;
     if (opts.pauseMs > 0) await deps.sleep(opts.pauseMs);
   }
   return summary;
@@ -1636,7 +1747,8 @@ export function formatSummary(s) {
         ? ` STOPPED (${s.stopReason}) before ${s.stoppedAtBlock ?? "n/a"}`
         : "") +
       ` batches=${s.batches} targets=${s.targets}`,
-    `  rated=${s.actions.rated} (price_usd too: ${s.pricedRows}; amount_usd ${usd(s.plannedUsd)}) ` +
+    `  rated=${s.actions.rated} (price_usd too: ${s.pricedRows}; price_usd withheld (stored price not checked ` +
+      `against the trade's pool): ${s.priceWithheld}; amount_usd ${usd(s.plannedUsd)}) ` +
       `norate=${s.actions.norate} deferred=${s.actions.deferred} nonative=${s.actions.nonative} ` +
       `inconsistent=${s.actions.inconsistent}`,
   ];
@@ -1661,11 +1773,13 @@ export function formatSummary(s) {
       s.storeFloorTs === null ? "none" : new Date(s.storeFloorTs * 1000).toISOString()
     }`,
     costLine(s),
-    "  per UTC day (of the swap's ts): rated / norate / deferred / nonative / inconsistent, amount_usd",
+    "  per UTC day (of the swap's ts): rated / norate / deferred / nonative / inconsistent, amount_usd, " +
+      "rated rows whose price_usd is withheld",
   );
   for (const [day, d] of [...s.byDay].sort(([x], [y]) => (x < y ? -1 : 1))) {
     lines.push(
-      `    ${day}  ${d.rated} / ${d.norate} / ${d.deferred} / ${d.nonative} / ${d.inconsistent}  ${usd(d.usd)}`,
+      `    ${day}  ${d.rated} / ${d.norate} / ${d.deferred} / ${d.nonative} / ${d.inconsistent}  ${usd(d.usd)}` +
+        `  withheld ${d.withheld}`,
     );
   }
   return lines.join("\n");
@@ -1681,7 +1795,8 @@ export function formatUndoSummary(s) {
       : `  restorable now: swaps=${s.swaps} archive=${s.archive}`,
     `  candle buckets touched=${s.buckets}` +
       (s.mode === "WRITE" ? ` rebuilt=${s.rebuilt} deleted=${s.deleted}` : "") +
-      ` left (start below the store floor)=${s.leftBelowFloor} fine past retention=${s.fineSkipped}`,
+      ` left (start below the store floor or within an hour above it)=${s.leftBelowFloor}` +
+      ` fine past retention=${s.fineSkipped}`,
     costLine(s),
   ].join("\n");
 }
@@ -1829,6 +1944,11 @@ async function main() {
     code = exitCodeFor({ summary });
   } catch (err) {
     console.error(`${err instanceof RefusedError ? "REFUSED" : "ABORTED"}: ${err instanceof Error ? err.message : String(err)}`);
+    // Every refusal comes before the first write. An undo aborted later may have
+    // restored swaps whose candles step 2 has not rebuilt yet.
+    if (opts.undo !== null && !(err instanceof RefusedError)) {
+      console.error("Rerun the same --undo before any forward run: a forward run would fold the restored swaps into those candles again.");
+    }
     code = exitCodeFor({ error: err });
   } finally {
     await dex.end().catch(() => {});

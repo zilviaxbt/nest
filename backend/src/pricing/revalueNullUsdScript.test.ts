@@ -75,7 +75,12 @@ const T1 = sec("2026-09-16T12:00:00Z");
 const T2 = T1 + 3 * 3_600;
 /** W1, a day on: no reference trade within 900 s. */
 const T3 = T1 + 86_400;
-const BLOCK0 = 44_000_000;
+/**
+ * The block at FLOOR_TS, placed so the fixture's blocks sit where the chain's
+ * do: W1's first block (63,924,933) falls at 09-15 20:07Z, so T1..T3 lie in W1
+ * and T_OLD (a 09-05 replay) below it.
+ */
+const BLOCK0 = 44_574_423;
 /** ~10 blocks a second, like the chain. */
 const blockAt = (ts: number, k = 0) => BLOCK0 + (ts - FLOOR_TS) * 10 + k;
 const HEAD = blockAt(sec(NOW_ISO));
@@ -237,7 +242,7 @@ class FakeDb {
       if (s.block < lo || s.block > hi || s.amount_usd !== null) continue;
       const p = this.state.pairs.get(s.pair);
       if (!p || (p.token0 !== weth && p.token1 !== weth)) continue;
-      rows.push({ ...s, block: String(s.block), ts: String(s.ts), token0: p.token0, token1: p.token1 });
+      rows.push({ ...s, block: String(s.block), ts: String(s.ts), token0: p.token0, token1: p.token1, version: p.version });
     }
     // Postgres promises no order: hand them back reversed.
     return { rows: rows.reverse(), rowCount: rows.length };
@@ -498,6 +503,8 @@ interface Fixture {
   db: FakeDb;
   /** The targets that get a rate, by name. */
   t: Record<string, SwapRow>;
+  /** The rated targets whose stored price was checked against a later pool: USD, but no USD price. */
+  withheld: Set<string>;
   /** The targets left as they are. */
   left: { norate: SwapRow; inconsistent: SwapRow; nonative: SwapRow };
   /** A swap priced at ingest, already in candles, in the same buckets as two targets. */
@@ -510,8 +517,9 @@ const isFine = (interval: number) => (FINE_CANDLE_INTERVALS as readonly number[]
 
 /**
  * A box-shaped store. W1 targets at T1 (rated 2,400..2,440, median 2,420) and
- * T2 (2,500..2,540), a replay at T_OLD (2,300..2,340, past the fine-candle
- * retention), a W1 swap at T3 with no reference trade near it, and the
+ * T2 (2,500..2,540), a 09-05 replay at T_OLD (2,300..2,340, past the
+ * fine-candle retention, its price checked against the pool as the replay
+ * found it), a W1 swap at T3 with no reference trade near it, and the
  * set-asides: an inconsistent row, one with no native amount, one above an
  * ingest gap, a priced swap, and a pool without WETH.
  */
@@ -541,7 +549,7 @@ async function seeded(): Promise<Fixture> {
   t.ref = addSwap(db, { pair: POOL, ts: T1 + 20, amount0_in: "1000", amount1_out: "2420", amount_native: 1, price: 1 / 2_420 }, { k: 5, archive: true });
   // No trader address: rated, but no archive twin and no pair_trader_stats share.
   t.anon = addSwap(db, { pair: P_XW, ts: T2, sender: "", recipient: "", amount0_out: "10", amount_native: 0.25, price: 0.0002 }, { k: 3 });
-  // A replay older than 30 days: coarse candles only.
+  // A 09-05 replay, older than 30 days: USD, but no USD price and so no candle.
   t.old = addSwap(db, { pair: P_WY, ts: T_OLD, amount1_out: "7", amount_native: 3, price: 0.0005 }, { k: 3, archive: true });
   // Not rated.
   const norate = addSwap(db, { pair: P_XW, ts: T3, amount0_out: "1", amount_native: 1, price: 0.001 }, { k: 3, archive: true });
@@ -561,9 +569,15 @@ async function seeded(): Promise<Fixture> {
   }
   // The candles of every priced swap, as the app's rollup folds them at
   // ingest, minus the fine buckets CandlePruner has deleted since.
+  await foldIntoCandles(db, [...db.state.swaps.values()].filter((r) => r.price_usd !== null));
+  // The 09-05 replay's price was checked against the pool row as the replay found it.
+  return { db, t, withheld: new Set([t.old.id]), left: { norate, inconsistent, nonative }, s0 };
+}
+
+/** Priced swaps folded into candles as the app's rollup folds them at ingest, less the fine buckets past FINE_FROM. */
+async function foldIntoCandles(db: FakeDb, rows: SwapRow[]): Promise<void> {
   let deltas: CandleBucketDelta[] = [];
-  const priced = [...db.state.swaps.values()].filter((r) => r.price_usd !== null).map(toSwap);
-  await new CandleRollupService({} as never).applyMany(priced, { touchMany: async (d: CandleBucketDelta[]) => void (deltas = d) } as never);
+  await new CandleRollupService({} as never).applyMany(rows.map(toSwap), { touchMany: async (d: CandleBucketDelta[]) => void (deltas = d) } as never);
   const kept = deltas.filter((d) => !isFine(d.intervalSec) || d.time >= FINE_FROM);
   db.on_UPSERT_CANDLES([
     kept.map((d) => d.pair),
@@ -579,7 +593,6 @@ async function seeded(): Promise<Fixture> {
     kept.map((d) => d.closeBlock),
     kept.map((d) => d.closeLogIndex),
   ]);
-  return { db, t, left: { norate, inconsistent, nonative }, s0 };
 }
 
 function harness(db: FakeDb, opts: Record<string, unknown> = {}, startIso = NOW_ISO) {
@@ -780,8 +793,12 @@ describe("scripts/revalue-null-usd.mjs: the math, against the app's own code", (
       expect(stored.amountUsd).toBeNull();
       expect(stored.priceUsd).toBeNull();
       expect(stored.amountNative).not.toBeNull();
-      const d = m.decideRow({ amountNative: stored.amountNative, price: stored.price }, rate);
+      // A W1 row: its price was checked by the live tail, as valueSwap checks it.
+      const d = m.decideRow({ amountNative: stored.amountNative, price: stored.price, block: 65_000_000, version: "v2" }, rate);
       expect(d).toEqual({ action: "rated", amountUsd: atRate.amountUsd, priceUsd: atRate.priceUsd });
+      // The same row from a replay checked against a later pool: the same USD, no USD price.
+      const replayed = m.decideRow({ amountNative: stored.amountNative, price: stored.price, block: 60_000_000, version: "v2" }, rate);
+      expect(replayed).toEqual({ action: "rated", amountUsd: atRate.amountUsd, priceUsd: null });
     }
     // The dust case really is the one with no price.
     const dust = await valued(cases[3][0], cases[3][1], cases[3][2], 2_400);
@@ -968,6 +985,16 @@ describe("scripts/revalue-null-usd.mjs: small pieces", () => {
     expect([501, 400, 351, 350, 400, 500, 501].map((lag) => dex.observe(lag))).toEqual([true, true, true, false, false, false, true]);
   });
 
+  it("trusts a stored price only from W1's live tail, or on a v4 pool from W2's first block on (design 3.3)", () => {
+    const ok = (block: number, version: string) => m.priceCheckedAtTrade({ block, version });
+    for (const v of ["v2", "v3", "v4"]) {
+      expect([ok(63_924_933, v), ok(66_641_529, v)], v).toEqual([true, true]);
+      expect([ok(63_924_932, v), ok(66_641_530, v)], v).toEqual([false, false]);
+    }
+    expect([ok(71_826_487, "v4"), ok(80_000_000, "v4"), ok(71_826_486, "v4")]).toEqual([true, true, false]);
+    expect([ok(71_826_487, "v2"), ok(80_000_000, "v3")]).toEqual([false, false]);
+  });
+
   it("defers a swap less than 30,000 blocks above an ingest gap, and no other", () => {
     const gaps = [{ from: 1_000_000, to: 1_100_000 }];
     expect(m.nearIngestGap(1_100_001, gaps)).toBe(true);
@@ -1039,7 +1066,8 @@ describe("scripts/revalue-null-usd.mjs: run()", () => {
     const out = new Map<string, { amountUsd: number; priceUsd: number | null }>();
     for (const row of Object.values(f.t)) {
       const rate = await rateAt(f.db, row.ts);
-      out.set(row.id, { amountUsd: (row.amount_native as number) * rate, priceUsd: row.price === null ? null : row.price * rate });
+      const priceUsd = row.price === null || f.withheld.has(row.id) ? null : row.price * rate;
+      out.set(row.id, { amountUsd: (row.amount_native as number) * rate, priceUsd });
     }
     return out;
   }
@@ -1060,7 +1088,8 @@ describe("scripts/revalue-null-usd.mjs: run()", () => {
       mode: "DRY-RUN",
       targets: 9,
       actions: { rated: 6, norate: 1, nonative: 1, inconsistent: 1, deferred: 0 },
-      pricedRows: 5,
+      pricedRows: 4,
+      priceWithheld: 1,
       written: { swaps: 0, archive: 0 },
     });
     const exp = await expectedValues(f);
@@ -1069,6 +1098,7 @@ describe("scripts/revalue-null-usd.mjs: run()", () => {
     const report = m.formatSummary(s);
     expect(report).toContain("2026-09-16  5 / 0 / 0 / 1 / 1");
     expect(report).toContain("2026-09-17  0 / 1 / 0 / 0 / 0");
+    expect(report).toMatch(/2026-09-05 {2}1 \/ 0 \/ 0 \/ 0 \/ 0 {2}\$[\d,]+ {2}withheld 1/);
 
     // The span's cost, for extrapolating a pilot run: the fake's server wrote 1 MB between the reads.
     expect(s.walBytes).toBe(0x100000);
@@ -1167,13 +1197,13 @@ describe("scripts/revalue-null-usd.mjs: run()", () => {
       }
     }
     expect(compared).toBeGreaterThan(20);
-    // The dust-checked swap has USD but no candle; the replay older than 30 days has coarse candles only.
+    // The dust-checked swap has USD but no candle, and so has the 09-05 replay, whose price was not checked at its trade.
     const minute = (ts: number) => ts - (ts % 60);
     expect(f.db.state.candles.has(candleKey(P_WY, 60, minute(f.t.dusty.ts)))).toBe(false);
     const oldBuckets = [...f.db.state.candles.values()].filter(
       (c) => c.pair === P_WY && c.time <= T_OLD && c.time + c.interval_sec > T_OLD,
     );
-    expect(oldBuckets.map((c) => c.interval_sec).sort((a, b) => a - b)).toEqual([3_600, 14_400, 86_400]);
+    expect(oldBuckets).toEqual([]);
   });
 
   it("journals every change's old and new values before the transaction that applies it", async () => {
@@ -1451,6 +1481,94 @@ describe("scripts/revalue-null-usd.mjs: run()", () => {
     expect(h.lines.filter((l) => l.includes("lag unmeasurable (ECONNREFUSED)"))).toHaveLength(5);
     expect(f.db.names).not.toContain("TARGETS");
   });
+
+  it("gives a USD price only where the stored price was checked against the pool the trade met: W1, and v4 swaps from W2 on (review b2r1l2-1)", async () => {
+    const f = await seeded();
+    const P_V4 = "0xa000000000000000000000000000000000000004";
+    f.db.state.pairs.set(P_V4, { version: "v4", token0: WETH, token1: Y });
+    // W2, replayed since #115: the v4 swap was checked against the pool as it left it, the v2 one against today's row.
+    const T_W2 = sec("2026-09-27T12:00:00Z");
+    addReferenceTrades(f.db, T_W2, [2_600, 2_610, 2_620, 2_630, 2_640]);
+    const w2v4 = addSwap(f.db, { pair: P_V4, ts: T_W2, amount1_out: "9", amount_native: 0.8, price: 0.0004 }, { k: 3, archive: true });
+    const w2v2 = addSwap(f.db, { pair: P_XW, ts: T_W2 + 5, amount0_out: "9", amount_native: 0.6, price: 0.0003 }, { k: 3, archive: true });
+    // 09-05 replays, before #115: a v4 swap checked against getKnown's cached row, and a dust print that passed
+    // against the pool row as the replay found it, 645,000x below the hour a live-priced swap opened.
+    const oldV4 = addSwap(f.db, { pair: P_V4, ts: T_OLD + 30, amount1_out: "9", amount_native: 0.7, price: 0.0005 }, { k: 4, archive: true });
+    const live = addSwap(f.db, { pair: P_XW, ts: T_OLD + 60, amount0_out: "10", amount_native: 1, price: 0.0015, amount_usd: 2_320, price_usd: 3.48 }, { k: 5, archive: true });
+    await foldIntoCandles(f.db, [live]);
+    const dust = addSwap(f.db, { pair: P_XW, ts: T_OLD + 90, amount0_out: "1331700", amount_native: 3e-6, price: 2.3e-12 }, { k: 6, archive: true });
+    const oldHour = candleKey(P_XW, 3_600, hourOf(T_OLD));
+    const oldHourBefore = JSON.stringify(f.db.state.candles.get(oldHour));
+
+    const s = await m.run(harness(f.db, { write: true }).deps);
+    const got = (r: SwapRow) => {
+      const a = f.db.state.archive.get(archiveKey(r.tx_hash, r.log_index))!;
+      const row = f.db.state.swaps.get(r.id)!;
+      return [row.amount_usd, row.price_usd, a.amount_usd, a.price_usd];
+    };
+    // W1, stored by the live tail itself, and the v4 replay: USD and a USD price, as ingest gives them.
+    for (const r of [f.t.buy, f.t.sell, f.t.ref, w2v4]) {
+      const rate = await rateAt(f.db, r.ts);
+      const want = [(r.amount_native as number) * rate, (r.price as number) * rate];
+      expect(got(r), r.id).toEqual([...want, ...want]);
+    }
+    // Every other replay: its USD, but no USD price, so no candle.
+    for (const r of [w2v2, oldV4, dust, f.t.old]) {
+      const usd = (r.amount_native as number) * (await rateAt(f.db, r.ts));
+      expect(got(r), r.id).toEqual([usd, null, usd, null]);
+    }
+    expect(f.db.state.candles.has(candleKey(P_V4, 3_600, hourOf(T_W2)))).toBe(true);
+    expect(f.db.state.candles.has(candleKey(P_XW, 3_600, hourOf(T_W2)))).toBe(false);
+    expect(f.db.state.candles.has(candleKey(P_V4, 3_600, hourOf(T_OLD)))).toBe(false);
+    // The dust print is neither the low nor the close of the hour the live swap opened.
+    expect(JSON.stringify(f.db.state.candles.get(oldHour))).toBe(oldHourBefore);
+    expect(s).toMatchObject({ written: { swaps: 10, archive: 9 }, pricedRows: 5, priceWithheld: 4 });
+    expect(m.formatSummary(s)).toContain("price_usd too: 5; price_usd withheld (stored price not checked against the trade's pool): 4");
+  });
+
+  it("judges the fine-candle retention at each transaction, so a held run does not recreate a bucket CandlePruner deleted (review b2r1l1-2)", async () => {
+    const f = await seeded();
+    // A live trade on the reference pool in ref's minute, priced and folded at ingest (after ref: no rate moves).
+    const live = addSwap(f.db, { pair: POOL, ts: T1 + 30, price: 1 / 2_420, amount_native: 2, amount_usd: 4_840, price_usd: 1 }, { k: 9 });
+    await foldIntoCandles(f.db, [live]);
+    const minute = (ts: number) => ts - (ts % 60);
+    expect(f.db.state.candles.get(candleKey(POOL, 60, minute(T1)))).toMatchObject({ volume: 4_840 });
+    // Started 10-16 11:00Z, when T1's fine buckets (09-16 12:00Z) are still kept. Transactions of two swaps:
+    // [buy, sell], [anon, dusty], [ref]. After the first, the DEX gate holds the run two hours.
+    const startIso = "2026-10-16T11:00:00Z";
+    const t0 = Date.parse(startIso);
+    const h = harness(f.db, { write: true, txRows: 2, ...W1_RANGE }, startIso);
+    let held = false;
+    f.db.before = (name) => {
+      if (name !== "UPSERT_CANDLES" || held) return;
+      held = true;
+      h.advance(11_000);
+    };
+    h.deps.headBlock = async () => (held && h.deps.now().getTime() < t0 + 2 * 3_600_000 ? HEAD + 1_000 : HEAD);
+    // CandlePruner's hourly pass: every fine bucket older than 30 days, no margin.
+    let lastPass = t0;
+    const sleep = h.deps.sleep;
+    h.deps.sleep = async (ms: number) => {
+      await sleep(ms);
+      const now = h.deps.now().getTime();
+      if (now - lastPass < 3_600_000) return;
+      lastPass = now;
+      const cutoff = Math.floor(now / 1000) - 30 * 86_400;
+      for (const [k, c] of f.db.state.candles) if (isFine(c.interval_sec) && c.time < cutoff) f.db.state.candles.delete(k);
+    };
+    const s = await m.run(h.deps);
+    expect(s.written.swaps).toBe(5);
+    // The pruner deleted T1's fine buckets during the hold, the live trade's included; ref's fold leaves them deleted.
+    for (const interval of [60, 300, 900]) {
+      expect(f.db.state.candles.has(candleKey(POOL, interval, T1 - (T1 % interval))), `${interval}`).toBe(false);
+      expect(f.db.state.candles.has(candleKey(P_XW, interval, T1 - (T1 % interval))), `${interval}`).toBe(false);
+    }
+    // T2's are still inside the retention: anon's fold made them.
+    expect(f.db.state.candles.get(candleKey(P_XW, 60, minute(T2)))).toMatchObject({ volume: f.db.state.swaps.get(f.t.anon.id)!.amount_usd });
+    // Coarse buckets are kept forever and take the fold.
+    expect(f.db.state.candles.get(candleKey(POOL, 3_600, hourOf(T1)))!.volume).toBeGreaterThan(4_840);
+    expect(s.rollups.fineSkipped).toBe(3);
+  });
 });
 
 describe("scripts/revalue-null-usd.mjs: runUndo()", () => {
@@ -1536,18 +1654,76 @@ describe("scripts/revalue-null-usd.mjs: runUndo()", () => {
     });
   });
 
-  it("leaves a coarse bucket that starts below the store floor as it is", async () => {
+  it("leaves a bucket that starts below the store floor, or less than an hour above it, as it is", async () => {
     const f = await seeded();
     const journal = await forward(f);
-    // The pruner reaches into T_OLD's day: its 1d bucket can no longer be rebuilt whole.
-    for (const [id, r] of f.db.state.swaps) if (r.ts < T_OLD - 3_600) f.db.state.swaps.delete(id);
-    const day = T_OLD - (T_OLD % 86_400);
-    const kept = JSON.stringify(f.db.state.candles.get(candleKey(P_WY, 86_400, day)));
+    // The pruner reaches T1's morning: the floor is T1's first reference trade, 90 s before T1's hour.
+    for (const [id, r] of f.db.state.swaps) if (r.ts < T1 - 120) f.db.state.swaps.delete(id);
+    const folded = (pair: string, interval: number, ts: number) => JSON.stringify(f.db.state.candles.get(candleKey(pair, interval, ts - (ts % interval))));
+    const day = folded(P_XW, 86_400, T1);
+    const hour = folded(P_XW, 3_600, T1);
+    expect(f.db.state.candles.has(candleKey(P_XW, 3_600, hourOf(T2)))).toBe(true); // anon's, from the run
     const h = harness(f.db, { write: true, undo: "journal.csv" });
     h.deps.openJournal = journalSource(journal);
     const s = await m.runUndo(h.deps);
-    expect(s.leftBelowFloor).toBe(1);
-    expect(JSON.stringify(f.db.state.candles.get(candleKey(P_WY, 86_400, day)))).toBe(kept);
+    // T1's day starts below the floor; its hour starts above it, but inside the margin the pruner may be deleting in.
+    expect(folded(P_XW, 86_400, T1)).toBe(day);
+    expect(folded(P_XW, 3_600, T1)).toBe(hour);
+    // T2's hour starts more than an hour above the floor: rebuilt from the swaps, where anon reads NULL again.
+    expect(f.db.state.candles.has(candleKey(P_XW, 3_600, hourOf(T2)))).toBe(false);
+    // buy/sell, dusty and ref: all six buckets each; the replay: its three coarse ones (its fine ones are past retention).
+    expect(s).toMatchObject({ buckets: 28, leftBelowFloor: 21, fineSkipped: 3, storeFloorTs: T1 - 90 });
+  });
+
+  it("reads the store floor again after a hold, so step 2 leaves a bucket the pruner passed meanwhile (review b2r1l1-1)", async () => {
+    const f = await seeded();
+    const journal = await forward(f);
+    const t1Hour = candleKey(P_XW, 3_600, hourOf(T1));
+    const folded = JSON.stringify(f.db.state.candles.get(t1Hour)); // s0 from ingest, buy and sell from the run
+    expect(f.db.state.candles.has(candleKey(P_XW, 3_600, hourOf(T2)))).toBe(true); // anon's, from the run
+    const u = harness(f.db, { write: true, undo: "journal.csv" });
+    u.deps.openJournal = journalSource(journal);
+    // Step 1 takes 11 s, then the DEX gate holds step 2 for two hours, and half an hour in, SwapPruner passes T1's minute.
+    const t0 = u.deps.now().getTime();
+    let step1Done = false;
+    f.db.before = (name) => {
+      if (name !== "UNDO_ARCHIVE" || step1Done) return;
+      step1Done = true;
+      u.advance(11_000);
+    };
+    u.deps.headBlock = async () => (step1Done && u.deps.now().getTime() < t0 + 2 * 3_600_000 ? HEAD + 1_000 : HEAD);
+    let pruned = false;
+    const sleep = u.deps.sleep;
+    u.deps.sleep = async (ms: number) => {
+      await sleep(ms);
+      if (pruned || u.deps.now().getTime() < t0 + 1_800_000) return;
+      pruned = true;
+      for (const [id, r] of f.db.state.swaps) if (r.ts < T1 + 60) f.db.state.swaps.delete(id);
+    };
+    const s = await m.runUndo(u.deps);
+    expect(pruned).toBe(true);
+    expect(s.swaps).toBe(6);
+    // T1's buckets start below the floor now: left as they were, s0's live-priced USD included.
+    expect(JSON.stringify(f.db.state.candles.get(t1Hour))).toBe(folded);
+    // T2's start more than an hour above it: rebuilt, so anon's (NULL again) is gone.
+    expect(f.db.state.candles.has(candleKey(P_XW, 3_600, hourOf(T2)))).toBe(false);
+    expect(s.storeFloorTs).toBe(T1 + 60);
+  });
+
+  it("reads its whole journal before writing, so an unreadable line refuses the undo with nothing written (review b2r1l1-3)", async () => {
+    const f = await seeded();
+    const journal = await forward(f);
+    const state = dump(f.db);
+    const mark = f.db.names.length;
+    // A crash mid-append leaves the journal ending in a torn line, after three full chunks of two.
+    const h = harness(f.db, { write: true, undo: "journal.csv", txRows: 2 });
+    h.deps.openJournal = journalSource([...journal, journal[0].slice(0, 23)]);
+    const err = await m.runUndo(h.deps).catch((e: unknown) => e);
+    expect(f.db.names.slice(mark)).not.toContain("BEGIN");
+    expect(dump(f.db)).toBe(state);
+    expect(err).toBeInstanceOf(m.RefusedError);
+    expect((err as Error).message).toMatch(/^journal line 8: expected 7 fields, found 2; nothing was written/);
+    expect(m.exitCodeFor({ error: err })).toBe(2);
   });
 
   it("plans an undo in a read-only session and writes nothing in a dry run", async () => {
