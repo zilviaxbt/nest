@@ -14,6 +14,8 @@ import type { ExplorerService } from "../services/ExplorerService";
 import type { AddressBackfiller } from "../indexers/core/AddressBackfiller";
 import { createAlertsRouter, type AlertsApiDeps } from "./alertsRoutes";
 import { createExplorerRouter } from "./explorerRoutes";
+import { parseConfirmedQuery } from "./pairReserveGate";
+import { parsePairVersionsQuery } from "./pairVersions";
 import { secretsMatch } from "../shared/secretsMatch";
 import { SingleFlightTtlCache } from "../utils/singleFlightTtlCache";
 
@@ -31,7 +33,7 @@ import { SingleFlightTtlCache } from "../utils/singleFlightTtlCache";
  *   GET /tokens/:address/trades?limit
  *   POST /tokens/candle-closes  (body: { tokens: [{ address, spotUsd? }] })
  *   GET /trades?limit&sinceHours
- *   GET /pairs?limit&sort=volume|liquidity|recent
+ *   GET /pairs?limit&sort=volume|liquidity|recent&versions=v2,v3&confirmed=1  (both optional; both filter before the limit)
  *   GET /listed-tokens?limit&sort=volume|liquidity|mcap|recent
  *   GET /pairs/:address
  *   GET /pairs/:address/stats  (multi-window m5/h1/h6/h24: vol, txns, buys/sells, makers, price change)
@@ -484,10 +486,22 @@ export class ApiServer implements ILifecycle {
     r.get(
       "/pairs",
       this.wrap(async (req, res) => {
+        // Optional AMM-family filter, e.g. versions=v2,v3 for the DeFi LP surface.
+        // Absent = every version, exactly as before the parameter existed.
+        const versions = parsePairVersionsQuery(req.query.versions);
+        if (versions === null) {
+          return res.status(400).json({ error: "versions may name only v2, v3 and v4" });
+        }
+        // Optional reserve gate (confirmed=1), also for the DeFi LP surface: only
+        // pools whose stored reserves the DB can stand behind (pairReserveGate.ts).
+        const confirmed = parseConfirmedQuery(req.query.confirmed);
+        if (confirmed === null) {
+          return res.status(400).json({ error: "confirmed may be only 1 or 0" });
+        }
         const sort = (String(req.query.sort ?? "volume") as "volume" | "liquidity" | "recent");
-        const pairs = await this.analytics.pairs(this.limit(req, 100, 1000), sort);
+        const pairs = await this.analytics.pairs(this.limit(req, 100, 1000), sort, versions, confirmed);
         await this.refreshLogosOnPairs(pairs);
-        res.json(pairs);
+        return res.json(pairs);
       }),
     );
 

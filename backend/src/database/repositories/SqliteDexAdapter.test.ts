@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { PairWindowStats, TokenListingRow } from "../../interfaces";
 import { makeEnv } from "../../test/kit";
-import type { Swap } from "../../types";
+import type { Pair, Swap } from "../../types";
 
 /**
  * Contract tests over the real SQLite backend (in-memory, through the same
@@ -289,6 +289,49 @@ describe("swaps.pairWindowStats open/close unit purity (SQLite)", () => {
     const { windows } = await repos.swaps.pairWindowStats(PAIR, [900, 900, 900, 900], true);
     expect(windows[0].openPrice).toBeNull();
     expect(windows[0].closePrice).toBeNull();
+  });
+});
+
+describe("pairs.listDeepestByQuote (SQLite)", () => {
+  // V3StateRefresher's second pool choice: the deepest stored pools by their
+  // WETH side, which is what the liquidity ranking reads for a WETH pair.
+  const WETH = "0x000000000000000000000000000000000000beef";
+  const OTHER = "0x00000000000000000000000000000000000000aa";
+  const STABLE = "0x00000000000000000000000000000000000000bb";
+  const at = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  function pair(address: string, version: Pair["version"], token0: string, token1: string, reserve0: string, reserve1: string): Pair {
+    return {
+      address,
+      token0,
+      token1,
+      factory: at(0xfac),
+      createdBlock: 1,
+      reserve0,
+      reserve1,
+      version,
+      sqrtPriceX96: "1",
+      feeTier: 3000,
+      lastBlock: 1,
+      lastTs: 1,
+    };
+  }
+
+  it("ranks one version's pairs in the quote by that side's reserve as a number, on either side", async () => {
+    const { repos } = makeEnv();
+    // WETH reserves 9, 100, 10, 300 and 200; as text, "9" would rank first.
+    await repos.pairs.upsert(pair(at(1), "v3", OTHER, WETH, "5", "9"));
+    await repos.pairs.upsert(pair(at(2), "v3", WETH, OTHER, "100", "5"));
+    await repos.pairs.upsert(pair(at(3), "v3", OTHER, WETH, "99999", "10"));
+    await repos.pairs.upsert(pair(at(6), "v3", WETH, OTHER, "300", "2"));
+    await repos.pairs.upsert(pair(at(7), "v3", OTHER, WETH, "9", "200"));
+    // Another version, and a pool without the quote, however deep.
+    await repos.pairs.upsert(pair(at(4), "v2", OTHER, WETH, "1", "1000"));
+    await repos.pairs.upsert(pair(at(5), "v3", OTHER, STABLE, "100000", "100000"));
+
+    const deepest = async (limit: number) =>
+      (await repos.pairs.listDeepestByQuote("v3", WETH.toUpperCase().replace("0X", "0x"), limit)).map((p) => p.address);
+    expect(await deepest(10)).toEqual([at(6), at(7), at(2), at(3), at(1)]);
+    expect(await deepest(2)).toEqual([at(6), at(7)]);
   });
 });
 

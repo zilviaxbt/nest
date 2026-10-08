@@ -550,6 +550,26 @@ class PgPairRepository {
     );
     return rows.map(toPair);
   }
+  async listRecentlyActive(version: PairVersion, limit: number): Promise<Pair[]> {
+    const { rows } = await this.exec.query<PairRow>(
+      `SELECT * FROM pairs WHERE version = $1 ORDER BY last_ts DESC LIMIT $2`,
+      [version, limit],
+    );
+    return rows.map(toPair);
+  }
+  async listDeepestByQuote(version: PairVersion, quote: string, limit: number): Promise<Pair[]> {
+    // Reserves are decimal TEXT without leading zeros, so ordering by length
+    // and then bytewise ("C") is numeric order, with no numeric cast of every
+    // v3 row; the SQLite twin orders the same way.
+    const { rows } = await this.exec.query<PairRow>(
+      `SELECT * FROM pairs WHERE version = $1 AND (token0 = $2 OR token1 = $2)
+       ORDER BY length(CASE WHEN token0 = $2 THEN reserve0 ELSE reserve1 END) DESC,
+         (CASE WHEN token0 = $2 THEN reserve0 ELSE reserve1 END) COLLATE "C" DESC
+       LIMIT $3`,
+      [version, quote.toLowerCase(), limit],
+    );
+    return rows.map(toPair);
+  }
   /**
    * In-flight pairs-by-token fetches, so concurrent misses for one token share
    * ONE query. WHY (2026-10-05, read off the cache's own counters after #68):

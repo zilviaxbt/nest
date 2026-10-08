@@ -6,6 +6,7 @@ import type {
   ILogger,
   IMetaRepository,
   IngestGap,
+  IngestGapSummary,
 } from "../interfaces";
 import {
   DEX_LIVE_LAG_RESUME_BLOCKS,
@@ -20,6 +21,7 @@ import {
 } from "../indexer/explorerLagGate";
 import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { ReplayGateMetrics, ReplayStatusMetrics } from "../monitoring/types";
+import { BeyondHeadError } from "../rpc/FailoverChainClient";
 import type { AppConfig } from "../types";
 
 /**
@@ -43,7 +45,9 @@ const IDLE_POLL_MS = 60_000;
  * every gap behind it silently stops replaying. Only the failing chunk is
  * sidelined (2026-10-06): seven blocks the restored node cannot serve sit
  * inside a 5M-block range, and parking the row's whole remainder would have
- * sidelined ~346k healthy blocks behind them. Exported for the parking test.
+ * sidelined ~346k healthy blocks behind them. A block past the endpoint's head
+ * is not a failure and is never counted (see drain()). Exported for the
+ * parking test.
  */
 export const MAX_CHUNK_ATTEMPTS = 10;
 
@@ -54,8 +58,9 @@ export const MAX_CHUNK_ATTEMPTS = 10;
  * RPC around Oct 1, each morning's node-crawl skips), while the month-old ranges
  * keep their place in the ledger and drain whenever nothing newer is owed.
  * Within a range, chunks still go upward from from_block: the row is keyed by
- * its lower bound (see drain()), and recent ranges are small. Exported for the
- * ordering tests.
+ * its lower bound (see drain()), and recent ranges are small. A range recorded
+ * while an older one is in hand goes first within a few chunks (drain() sets
+ * the older one aside). Exported for the ordering tests.
  */
 export function newestGap(owed: readonly IngestGap[]): IngestGap | undefined {
   let best: IngestGap | undefined;
@@ -292,15 +297,19 @@ export class GapReplayer implements ILifecycle {
 
   /** Drain every pending gap once. Public so it can be driven directly under test. */
   public async runOnce(): Promise<void> {
+    // Ranges the endpoint in use has not reached yet, by top block: drain()
+    // sets one aside at the first block it is refused, and it waits out the
+    // rest of this pass while older ranges drain. The next pass tries it again.
+    const unreached = new Set<number>();
     while (this.running) {
       // Re-list each round: drain() re-keys its row as it advances, and new
       // gaps recorded mid-pass should be picked up before going idle. A parked
       // gap drops out of list(), so the loop moves on to the next range.
       await this.reportBacklog();
-      const gap = newestGap(await this.gaps.list());
+      const gap = newestGap((await this.gaps.list()).filter((g) => !unreached.has(g.toBlock)));
       if (!gap) return;
       try {
-        await this.drain(gap);
+        await this.drain(gap, unreached);
       } finally {
         this.replay.rangeEnded();
       }
@@ -308,20 +317,22 @@ export class GapReplayer implements ILifecycle {
   }
 
   /**
-   * Publish the backlog picture to the ops dashboard's campaign list. One
-   * cheap aggregate query per call; failures are swallowed — reporting must
-   * never interfere with draining.
+   * Read the backlog picture, publish it to the ops dashboard's campaign list
+   * when a tracker is wired (production always wires one), and return it for
+   * drain()'s newer-range check; undefined when the read failed. One cheap
+   * aggregate query per call; failures are swallowed — reporting must never
+   * interfere with draining.
    */
-  private async reportBacklog(): Promise<void> {
-    if (!this.tracker) return;
+  private async reportBacklog(): Promise<IngestGapSummary | undefined> {
     try {
       const s = await this.gaps.summary();
       this.replay.backlogReported(s.pending, s.pendingBlocks, s.parked);
+      if (!this.tracker) return s;
 
       const parkedNote = s.parked > 0 ? ` · ${s.parked.toLocaleString("en-US")} parked` : "";
       if (s.pending === 0) {
         this.tracker.complete("gap-backlog", `backlog clear${parkedNote}`);
-        return;
+        return s;
       }
 
       // progressPercent/current/total stay null: anything measured in this
@@ -337,15 +348,20 @@ export class GapReplayer implements ILifecycle {
           `${s.pending.toLocaleString("en-US")} ranges · ` +
           `${s.pendingBlocks.toLocaleString("en-US")} blocks owed${parkedNote}`,
       });
+      return s;
     } catch (err) {
       this.logger.debug("Backlog report skipped", {
         error: err instanceof Error ? err.message : String(err),
       });
+      return undefined;
     }
   }
 
-  /** Replay one gap chunk-by-chunk, persisting progress after every chunk. */
-  private async drain(gap: IngestGap): Promise<void> {
+  /**
+   * Replay one gap chunk-by-chunk, persisting progress after every chunk. A
+   * range the endpoint has not reached goes into `unreached` (see runOnce()).
+   */
+  private async drain(gap: IngestGap, unreached: Set<number>): Promise<void> {
     // The REPLAY chunk, not the live one. Using logChunkSize here meant any
     // gap smaller than a chunk got a single gate check and then no yield point
     // for its entire range — see gapReplayChunkSize in config/env.ts for the
@@ -423,6 +439,21 @@ export class GapReplayer implements ILifecycle {
           });
           return;
         }
+        // A block the endpoint has not reached: FailoverChainClient refuses it
+        // rather than answer an empty log list. Nothing is wrong with the
+        // range; the head is behind it, as on a lagging node the breaker went
+        // back to while the fallback was failing. Counted as a failure, ten of
+        // these parked it, a fresh skip-ahead included, and a parked range
+        // waits for an operator while the DeFi list's reserve gate counts it.
+        if (err instanceof BeyondHeadError) {
+          unreached.add(gap.toBlock);
+          this.logger.info("Skipped range lies past the chain head; set aside until the head reaches it", {
+            from,
+            to: gap.toBlock,
+            head: err.head,
+          });
+          return;
+        }
         attempts += 1;
         if (attempts >= MAX_CHUNK_ATTEMPTS) {
           const error = err instanceof Error ? err.message : String(err);
@@ -495,8 +526,45 @@ export class GapReplayer implements ILifecycle {
       chunksSinceReport += 1;
       if (chunksSinceReport >= 5) {
         chunksSinceReport = 0;
-        await this.reportBacklog();
+        const backlog = await this.reportBacklog();
+        // The same read says whether a range newer than this one was recorded
+        // meanwhile (a skip-ahead while a long range is in hand). It goes first
+        // now, not once this range is done, which for the 5M-block range is
+        // about eight days; this range's remainder stays owed under its
+        // advanced key. The DeFi list's reserve gate counts a skip once it is
+        // two hours old, so a skip left waiting gated every pool not traded
+        // since.
+        if (
+          from <= gap.toBlock &&
+          backlog?.newestPendingTo != null &&
+          backlog.newestPendingTo > gap.toBlock &&
+          (await this.headReached(backlog.newestPendingTo))
+        ) {
+          this.logger.info("Newer skipped range owed; replaying it before the rest of this one", {
+            from,
+            to: gap.toBlock,
+            newestPendingTo: backlog.newestPendingTo,
+          });
+          // If it was set aside earlier in this pass, the head has reached it now.
+          unreached.delete(backlog.newestPendingTo);
+          return;
+        }
       }
+    }
+  }
+
+  /**
+   * Whether the endpoint in use has reached `block`, which a newer range must
+   * have before this one is set aside for it. A range past that head (a
+   * lagging node the breaker went back to) would be refused at its first
+   * chunk, so the range in hand keeps going instead. False when the head read
+   * fails.
+   */
+  private async headReached(block: number): Promise<boolean> {
+    try {
+      return (await this.client.getBlockNumber()) >= block;
+    } catch {
+      return false;
     }
   }
 

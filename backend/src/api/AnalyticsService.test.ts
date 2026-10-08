@@ -2,9 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { IRepositories, TokenListingRow } from "../interfaces";
 import { makeEnv } from "../test/kit";
-import type { DexConfig, LaunchConfig, Pair, Token } from "../types";
+import type { DexConfig, LaunchConfig, Pair, PairVersion, Token } from "../types";
 import type { PriceService } from "../pricing";
-import { AnalyticsService } from "./AnalyticsService";
+import { AnalyticsService, type PairDTO } from "./AnalyticsService";
+import { ROUTINE_SKIP_MAX_AGE_SECONDS, ROUTINE_SKIP_MAX_BLOCKS } from "./pairReserveGate";
 
 /**
  * Read-path behavior over the real SQLite adapter:
@@ -67,11 +68,19 @@ function listing(
   };
 }
 
-function makeService(repos: IRepositories, dexOver: Partial<DexConfig> = {}): AnalyticsService {
-  const price = {
+/** The rollup paths' price calls, and nothing else (see the file header). */
+function rollupPrice(): PriceService {
+  return {
     getNativeUsd: async () => 2_000,
     spotPriceNativeFromPair: async () => 0.001,
   } as unknown as PriceService;
+}
+
+function makeService(
+  repos: IRepositories,
+  dexOver: Partial<DexConfig> = {},
+  price: PriceService = rollupPrice(),
+): AnalyticsService {
   const dex: DexConfig = {
     factories: [],
     v3Factories: [],
@@ -284,5 +293,386 @@ describe("AnalyticsService.tokenCandleCloses (sparkline advance fix)", () => {
     expect(series[series.length - 1].t).toBe(base + 599 * HOUR); // newest bucket present
     // Still ascending for chart consumers.
     expect(series[1].t - series[0].t).toBe(HOUR);
+  });
+});
+
+describe("AnalyticsService.pairs version filter", () => {
+  /** n as a 20-byte address, clear of the fixed addresses above. */
+  const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  const weth = (n: number) => (BigInt(n) * 10n ** 18n).toString();
+
+  // More v4 pools than the 200-DTO slice computePairs builds for a small limit
+  // (max(limit × 4, 200)), all deeper than any v2/v3 pool — production's shape
+  // on 2026-10-07, where the 200 deepest pools were all v4. A filter applied
+  // after that slice finds nothing here.
+  const V4_POOLS = 210;
+  const V2_DEEP = addr(0x9001);
+  const V3_MID = addr(0x9002);
+  const V2_SHALLOW = addr(0x9003);
+
+  function versionedPair(address: string, base: string, version: PairVersion, wethReserve: string, createdBlock: number): Pair {
+    return { ...pair(address, base), version, reserve1: wethReserve, createdBlock };
+  }
+
+  async function seedVersions(repos: IRepositories): Promise<void> {
+    await repos.tokens.upsert(token(WETH, "WETH"));
+    for (let i = 0; i < V4_POOLS; i++) {
+      const base = addr(0x1000 + i);
+      await repos.tokens.upsert(token(base, `V4T${i}`));
+      await repos.pairs.upsert(versionedPair(addr(0x5000 + i), base, "v4", weth(1_000 + i), 10 + i));
+    }
+    const deep = [
+      [V2_DEEP, "v2", 500],
+      [V3_MID, "v3", 300],
+      [V2_SHALLOW, "v2", 100],
+    ] as const;
+    for (const [i, [address, version, reserve]] of deep.entries()) {
+      const base = addr(0x2000 + i);
+      await repos.tokens.upsert(token(base, `${version.toUpperCase()}T${i}`));
+      await repos.pairs.upsert(versionedPair(address, base, version, weth(reserve), 1_000 + i));
+    }
+  }
+
+  /** The pairs path's price calls: liquidity is 2 × the WETH reserve (token1 here) at $2000. */
+  function pairsPrice(): PriceService {
+    return {
+      ...rollupPrice(),
+      pairLiquidity: async (p: Pair) => {
+        const native = (Number(BigInt(p.reserve1) / 10n ** 15n) / 1_000) * 2;
+        return { native, usd: native * 2_000 };
+      },
+    } as unknown as PriceService;
+  }
+
+  async function setup() {
+    const { repos } = makeEnv();
+    await seedVersions(repos);
+    return { repos, service: makeService(repos, {}, pairsPrice()) };
+  }
+
+  const addresses = (rows: PairDTO[]) => rows.map((r) => r.address);
+
+  it("applies the filter before the limit, so a v4-heavy top still yields v2/v3 rows", async () => {
+    const { service } = await setup();
+
+    const unfiltered = await service.pairs(2, "liquidity");
+    expect(unfiltered.map((r) => r.version)).toEqual(["v4", "v4"]);
+
+    const lp = await service.pairs(2, "liquidity", ["v2", "v3"]);
+    expect(addresses(lp)).toEqual([V2_DEEP, V3_MID]);
+    expect(lp.map((r) => r.version)).toEqual(["v2", "v3"]);
+    expect(lp[0].liquidityUsd).toBe(2_000_000);
+
+    expect(addresses(await service.pairs(5, "liquidity", ["v3"]))).toEqual([V3_MID]);
+    expect((await service.pairs(3, "recent", ["v4"])).map((r) => r.version)).toEqual(["v4", "v4", "v4"]);
+  });
+
+  it("serves the unfiltered list when no versions, or all three, are named", async () => {
+    const { service } = await setup();
+
+    const plain = await service.pairs(3, "liquidity");
+    expect(await service.pairs(3, "liquidity", undefined)).toBe(plain);
+    expect(await service.pairs(3, "liquidity", [])).toBe(plain);
+    expect(await service.pairs(3, "liquidity", ["v4", "v3", "v2"])).toBe(plain);
+    expect(plain.every((r) => r.version === "v4")).toBe(true);
+  });
+
+  it("caches a filtered list under its own key, shared by equivalent filters", async () => {
+    const { repos, service } = await setup();
+    const reads = vi.spyOn(repos.pairs, "listByQuote");
+
+    const lp = await service.pairs(3, "liquidity", ["v2", "v3"]);
+    expect(await service.pairs(3, "liquidity", ["v3", "v2", "v3"])).toBe(lp);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    const plain = await service.pairs(3, "liquidity");
+    expect(plain).not.toBe(lp);
+    expect(addresses(plain)).not.toEqual(addresses(lp));
+    expect(reads).toHaveBeenCalledTimes(2);
+
+    expect(addresses(await service.pairs(3, "liquidity", ["v3"]))).toEqual([V3_MID]);
+    expect(reads).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns nothing, and reads nothing, for a filter naming no version it knows", async () => {
+    const { repos, service } = await setup();
+    const reads = vi.spyOn(repos.pairs, "listByQuote");
+
+    expect(await service.pairs(3, "liquidity", ["v5" as PairVersion])).toEqual([]);
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it("shares one listable read between builds that overlap it, and reads again after", async () => {
+    const { repos, service } = await setup();
+    // Each build's answer when it reads alone, from a service with nothing shared.
+    const solo = makeService(repos, {}, pairsPrice());
+    const expected = [
+      await solo.pairs(3, "liquidity"),
+      await solo.pairs(3, "liquidity", ["v2", "v3"]),
+      await solo.pairs(3, "volume", ["v3"]),
+      await solo.pairs(3, "recent"),
+    ];
+
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    const reads = vi.spyOn(repos.pairs, "listByQuote").mockImplementation(async (quote, limit) => {
+      // Hold the read open so the other builds arrive while it is in flight.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return read(quote, limit);
+    });
+
+    const overlapping = await Promise.all([
+      service.pairs(3, "liquidity"),
+      service.pairs(3, "liquidity", ["v2", "v3"]),
+      service.pairs(3, "volume", ["v3"]),
+      service.pairs(3, "recent"),
+    ]);
+    expect(reads).toHaveBeenCalledTimes(1);
+    // Every build sorted its own copy, so sharing changed no answer.
+    expect(overlapping).toEqual(expected);
+
+    // Nothing is kept once the read settles: a later build reads afresh.
+    await service.pairs(4, "liquidity", ["v2", "v3"]);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails every build sharing a failed read, and the next build reads again", async () => {
+    const { repos, service } = await setup();
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    const reads = vi
+      .spyOn(repos.pairs, "listByQuote")
+      .mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new Error("canceling statement due to statement timeout");
+      })
+      .mockImplementation(read);
+
+    const results = await Promise.allSettled([
+      service.pairs(2, "liquidity"),
+      service.pairs(2, "liquidity", ["v2", "v3"]),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    expect(addresses(await service.pairs(2, "liquidity", ["v2", "v3"]))).toEqual([V2_DEEP, V3_MID]);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("AnalyticsService.pairs confirmed reserves", () => {
+  /**
+   * The DeFi LP list (`confirmed`) ranks only pools whose stored reserves the
+   * DB can stand behind. On production (2026-10-07) 37 of the 50 rows it would
+   * otherwise list held under 0.01 WETH: 27 official v2 pools stored at ~104
+   * WETH from before a block range the indexer still owes, their liquidity
+   * pulled inside it, and pools that named themselves as their own factory
+   * and held no WETH at all.
+   */
+  const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  const weth = (n: number) => (BigInt(n) * 10n ** 18n).toString();
+  const FACTORY = addr(0xfac0);
+
+  // Owed ranges: one pending, one parked. Parked blocks are owed too.
+  const PENDING_GAP = { fromBlock: 150, toBlock: 200 };
+  const PARKED_GAP = { fromBlock: 350, toBlock: 400 };
+
+  const SELF_ANNOUNCED = addr(0x9101); // its own factory; reserves from its own Syncs
+  const BEFORE_PENDING = addr(0x9102); // last seen before the pending gap
+  const BEFORE_PARKED = addr(0x9103); // past the pending gap, before the parked one
+  const AT_GAP_END = addr(0x9104); // last seen at the last owed block
+  const LIVE_V2 = addr(0x9105);
+  const LIVE_V3 = addr(0x9106);
+
+  async function setup() {
+    const { repos } = makeEnv();
+    await repos.tokens.upsert(token(WETH, "WETH"));
+    const pools = [
+      [SELF_ANNOUNCED, "v2", 900, 500, SELF_ANNOUNCED],
+      [BEFORE_PENDING, "v2", 800, 120, FACTORY],
+      [BEFORE_PARKED, "v3", 700, 300, FACTORY],
+      [AT_GAP_END, "v2", 600, PARKED_GAP.toBlock, FACTORY],
+      [LIVE_V2, "v2", 50, 450, FACTORY],
+      [LIVE_V3, "v3", 40, PARKED_GAP.toBlock + 1, FACTORY],
+    ] as const;
+    for (const [i, [address, version, reserve, lastBlock, factory]] of pools.entries()) {
+      const base = addr(0x3000 + i);
+      await repos.tokens.upsert(token(base, `C${i}`));
+      await repos.pairs.upsert({ ...pair(address, base), version, factory, reserve1: weth(reserve), lastBlock });
+    }
+    await repos.ingestGaps.record({ ...PENDING_GAP, createdTs: 1 });
+    await repos.ingestGaps.record({ ...PARKED_GAP, createdTs: 1 });
+    await repos.ingestGaps.park(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+    const price = {
+      ...rollupPrice(),
+      pairLiquidity: async (p: Pair) => {
+        const native = (Number(BigInt(p.reserve1) / 10n ** 15n) / 1_000) * 2;
+        return { native, usd: native * 2_000 };
+      },
+    } as unknown as PriceService;
+    return { repos, price, service: makeService(repos, {}, price) };
+  }
+
+  const addresses = (rows: PairDTO[]) => rows.map((r) => r.address);
+
+  it("drops self-announced pools and pools last seen before an owed block range", async () => {
+    const { service } = await setup();
+
+    expect(addresses(await service.pairs(10, "liquidity", ["v2", "v3"], true))).toEqual([LIVE_V2, LIVE_V3]);
+    // Without the gate every pool ranks by its stored reserve, as before.
+    expect(addresses(await service.pairs(10, "liquidity", ["v2", "v3"]))).toEqual([
+      SELF_ANNOUNCED,
+      BEFORE_PENDING,
+      BEFORE_PARKED,
+      AT_GAP_END,
+      LIVE_V2,
+      LIVE_V3,
+    ]);
+    expect(addresses(await service.pairs(10, "liquidity", undefined, true))).toEqual([LIVE_V2, LIVE_V3]);
+  });
+
+  it("reads the owed ranges just before each pool read, and caches a confirmed list under its own key", async () => {
+    const { repos, service } = await setup();
+    const gapReads = vi.spyOn(repos.ingestGaps, "listAll");
+    const reads = vi.spyOn(repos.pairs, "listByQuote");
+
+    const plain = await service.pairs(10, "liquidity", ["v2", "v3"]);
+    const confirmed = await service.pairs(10, "liquidity", ["v2", "v3"], true);
+    expect(confirmed).not.toBe(plain);
+    expect(await service.pairs(10, "liquidity", ["v3", "v2"], true)).toBe(confirmed);
+    expect(await service.pairs(10, "liquidity", ["v2", "v3"])).toBe(plain);
+    // Every pool read takes the ledger first, so a confirmed build can join any of them.
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(gapReads).toHaveBeenCalledTimes(2);
+    expect(gapReads.mock.invocationCallOrder[0]).toBeLessThan(reads.mock.invocationCallOrder[0]);
+    expect(reads.mock.invocationCallOrder[0]).toBeLessThan(gapReads.mock.invocationCallOrder[1]);
+    expect(gapReads.mock.invocationCallOrder[1]).toBeLessThan(reads.mock.invocationCallOrder[1]);
+  });
+
+  /** GapReplayer finishing PENDING_GAP: the Sync that drained BEFORE_PENDING is flushed, then the row is deleted. */
+  async function replayPendingGap(repos: IRepositories): Promise<void> {
+    await repos.pairs.updateReserves(BEFORE_PENDING, "0", "0", 180, 1_700_000_100);
+    await repos.ingestGaps.delete(PENDING_GAP.fromBlock, PENDING_GAP.toBlock);
+  }
+
+  it("keeps a pool out when its range is replayed during the pool read", async () => {
+    // The gate read the ledger after the pools. A range finished between the
+    // two reads was gone from the ledger while the pool read held its pools'
+    // pre-replay reserves, so the confirmed list ranked a drained pool first at
+    // WETH it no longer held, and the BFF cached that for a minute.
+    const { repos, price } = await setup();
+    await repos.ingestGaps.delete(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    vi.spyOn(repos.pairs, "listByQuote").mockImplementationOnce(async (quote, limit) => {
+      const snapshot = await read(quote, limit);
+      await replayPendingGap(repos);
+      return snapshot;
+    });
+    const lp = () => makeService(repos, {}, price).pairs(10, "liquidity", ["v2", "v3"], true);
+
+    expect(addresses(await lp())).toEqual([BEFORE_PARKED, AT_GAP_END, LIVE_V2, LIVE_V3]);
+    // The next build sees the replay and ranks the drained pool by what it holds.
+    expect((await lp()).map((r) => [r.address, r.liquidityUsd])).toEqual([
+      [BEFORE_PARKED, 2_800_000],
+      [AT_GAP_END, 2_400_000],
+      [LIVE_V2, 200_000],
+      [LIVE_V3, 160_000],
+      [BEFORE_PENDING, 0],
+    ]);
+  });
+
+  it("keeps a pool out when a confirmed build joins a pool read taken before its range was replayed", async () => {
+    // A build sharing a read already in flight has no ledger read of its own
+    // from before that read began: reading the ledger first in the build
+    // itself would see the range gone and confirm the pool from the older read.
+    const { repos, price } = await setup();
+    await repos.ingestGaps.delete(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+    const service = makeService(repos, {}, price);
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reads = vi.spyOn(repos.pairs, "listByQuote").mockImplementationOnce(async (quote, limit) => {
+      const snapshot = await read(quote, limit);
+      await held;
+      return snapshot;
+    });
+
+    const plain = service.pairs(10, "liquidity", ["v2", "v3"]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await replayPendingGap(repos);
+    const confirmed = service.pairs(10, "liquidity", ["v2", "v3"], true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    expect(addresses(await confirmed)).toEqual([BEFORE_PARKED, AT_GAP_END, LIVE_V2, LIVE_V3]);
+    await plain;
+    // It joined the plain build's read.
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails only the confirmed builds when the ledger read before a shared pool read fails", async () => {
+    const { repos, price } = await setup();
+    const service = makeService(repos, {}, price);
+    vi.spyOn(repos.ingestGaps, "listAll").mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    const reads = vi.spyOn(repos.pairs, "listByQuote").mockImplementation(async (quote, limit) => {
+      // Hold the read open so both builds share it.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return read(quote, limit);
+    });
+
+    const [plain, confirmed] = await Promise.allSettled([
+      service.pairs(10, "liquidity", ["v2", "v3"]),
+      service.pairs(10, "liquidity", ["v2", "v3"], true),
+    ]);
+    expect(plain.status).toBe("fulfilled");
+    expect(confirmed).toMatchObject({ status: "rejected", reason: { message: "canceling statement due to statement timeout" } });
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    // The next confirmed build reads the ledger again.
+    expect(addresses(await service.pairs(10, "liquidity", ["v2", "v3"], true))).toEqual([LIVE_V2, LIVE_V3]);
+  });
+
+  it("leaves a routine skip-ahead out, so a skip near the head does not empty the list", async () => {
+    // LogPoller skips ahead whenever a slow stretch leaves the live tail more
+    // than 1,500 blocks behind (a restart, a slow flush in the daily
+    // host-snapshot window) and records [cursor, target - 400]. Counted, that
+    // range gated every pool not traded since the skip, so a build just after
+    // one listed nothing at all.
+    const { repos, price } = await setup();
+    const now = Math.floor(Date.now() / 1000);
+    const lp = () => makeService(repos, {}, price).pairs(10, "liquidity", ["v2", "v3"], true);
+    const skip = { fromBlock: 500, toBlock: 3_000 };
+
+    await repos.ingestGaps.record({ ...skip, createdTs: now - 60 });
+    expect(addresses(await lp())).toEqual([LIVE_V2, LIVE_V3]);
+
+    // Owed for the whole grace period, it counts like any other range.
+    await repos.ingestGaps.delete(skip.fromBlock, skip.toBlock);
+    await repos.ingestGaps.record({ ...skip, createdTs: now - ROUTINE_SKIP_MAX_AGE_SECONDS });
+    expect(await lp()).toEqual([]);
+
+    // So does a fresh range longer than an hour of chain: an outage, not a skip.
+    await repos.ingestGaps.delete(skip.fromBlock, skip.toBlock);
+    await repos.ingestGaps.record({ fromBlock: 500, toBlock: 500 + ROUTINE_SKIP_MAX_BLOCKS, createdTs: now - 60 });
+    expect(await lp()).toEqual([]);
+  });
+
+  it("takes a pool back once nothing is owed after it, but never a self-announced one", async () => {
+    // The gate goes by last_block. For BEFORE_PARKED, a V3 pool, that says
+    // nothing about its balances, which no event writes: correcting those is
+    // V3StateRefresher's re-read of the deepest stored V3 pools (see its tests).
+    const { repos, price } = await setup();
+    await repos.ingestGaps.delete(PENDING_GAP.fromBlock, PENDING_GAP.toBlock);
+    await repos.ingestGaps.delete(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+
+    const replayed = makeService(repos, {}, price);
+    expect(addresses(await replayed.pairs(10, "liquidity", ["v2", "v3"], true))).toEqual([
+      BEFORE_PENDING,
+      BEFORE_PARKED,
+      AT_GAP_END,
+      LIVE_V2,
+      LIVE_V3,
+    ]);
   });
 });

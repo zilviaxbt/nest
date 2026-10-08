@@ -1102,6 +1102,7 @@ export class Application {
       this.client,
       this.repositories.meta,
       this.logger,
+      config.dex.wrappedNative,
     );
 
     // Bounds swap-table growth on this sub-second-block chain while retaining
