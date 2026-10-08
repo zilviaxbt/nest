@@ -23,31 +23,42 @@
  *   prune     off|on [--write]                the pruner's switch (explorer:prune_enabled)
  *   constrain --table <t,..|all> --cutover C [--write]
  *   validate  --table <t,..|all> [--write]    long scan; self-cancels on sustained lag
+ *   validate  --table <t,..|all> --cancel [--write]   stops this script's running VALIDATEs
  *   swap      --table <t> --cutover C [--write]   one table per run
  *   abort     --table <t,..|all> [--write]    drop the CHECK, or reverse a swap before C
- *   copyback  --table <t,..> [--phase swap,suffix,rest,drop] [--write]   rollback after C (A3)
+ *   copyback  --table <t,..> | --plan <t@C,..> [--phase swap,suffix,rest,drop] [--write]
+ *                                             rollback after C (A3); without --phase a report
+ *                                             that prints the PLAN the act pastes take
  *   leafsql   --table <t> --lo <block>         read-only: prints one leaf's creation (paste R1)
  *
  *   --env <path>          dotenv file, default backend/.env (process.env wins, as in the app)
  *   --write               act; without it every command is a dry run that prints the exact
- *                         statements and exits 0 only if --write would go ahead
+ *                         statements and exits 0 only if --write would go ahead (a copyback
+ *                         dry run only reports the explorer stop, which comes after it)
  *   --free-gb <n>         free space on the Postgres volume (df), required by write steps
  *   --last-dump <path>    the nightly dump's stamp, default /var/backups/nest-pg/last-dump.json
  *   --xid-per-day <n>     xid consumption rate; measured over a few seconds when absent
  *   --attempts <n> --retry-sec <s>   lock retries for catalog-only DDL (default 30 x 20 s)
+ *   --plan <t@C,..>       copyback: the tables and their C exactly as the report printed
+ *                         them; every act paste takes it, so it acts on what was reviewed
+ *   --cancel              validate: cancel the running VALIDATEs of this script instead
  *   --json                one JSON document instead of text (the rehearsal reads it)
  *   disk model (A6, design defaults): --inflow-new-gb-day 24.3 --inflow-legacy-gb-day 30
  *     --background-gb-day 6.3 --band-days 0.7 --dump-delta-gb 65 --reserve-gb 100
  *
  * EXIT CODES: 0 done (or the dry run would proceed); 1 refused or failed;
- * 2 usage. copyback: 10 when its swap phase committed nothing (no table
- * changed), so paste F can restart the explorer; 1 means a table is swapped
- * and the explorer must stay stopped until `--phase suffix` completes.
+ * 2 usage. copyback --write with --phase swap or suffix: 11 while any table
+ * is swapped back with its suffix not yet copied (the explorer must stay
+ * stopped; the run prints how to resume); otherwise 10 when the run changed
+ * nothing, 0 when every table of the run is swapped back and its suffix
+ * copied, 1 for anything else. Only 11 means the explorer must stay down.
  *
  * SAFETY RULES (each one refuses with a reason):
  *   - write steps run only 12:00-20:00Z (never in the 00:30-05:45Z dump
- *     window) and never while a pg_dump session exists; the AEL steps
- *     re-check the dump before every lock attempt;
+ *     window) and never while a pg_dump session exists; the rollbacks
+ *     (abort, a copy-back's swap) run at any hour outside the dump window,
+ *     abort also outside the 06:00-10:00Z heal and snapshot band; the AEL
+ *     steps re-check the dump before every lock attempt;
  *   - every catalog-only statement that takes ACCESS EXCLUSIVE runs in its own
  *     transaction under lock_timeout 4 s, up to 30 attempts 20 s apart, and
  *     re-verifies the catalog under its lock before changing anything;
@@ -89,6 +100,28 @@ export const LAG_MAX_BLOCKS = 500;
 export const LAG_VALIDATE_START_BLOCKS = 150;
 export const LAG_VALIDATE_CANCEL_BLOCKS = 2_000;
 export const LAG_VALIDATE_CANCEL_MS = 10 * 60_000;
+/**
+ * dexLivePriority.ts DEX_LIVE_LAG_YIELD_BLOCKS / DEX_LIVE_LAG_RESUME_BLOCKS:
+ * the app's sticky DEX live-tail gate. Background work pauses once the DEX
+ * tail is more than 500 behind and resumes only at <= 350 (review cut-1).
+ */
+export const DEX_LAG_PAUSE_BLOCKS = 500;
+export const DEX_LAG_RESUME_BLOCKS = 350;
+/** The application_name of this script's sessions (design §2.2). */
+export const CUTOVER_APP_NAME = "nest-explorer-cutover";
+/**
+ * A VALIDATE session also sets client_connection_check_interval, so that a
+ * killed script ends its server-side scan within this interval (review cut-2;
+ * PgDatabase.withDedicatedSession does the same for the partition manager).
+ */
+export const CLIENT_CHECK_INTERVAL = "10s";
+/** validate --cancel waits this long for a cancelled VALIDATE to end. */
+export const CANCEL_WAIT_MS = 30_000;
+/** copyback --write waits this long after `pm2 stop nest-explorer` for its sessions to end (review book-2). */
+export const EXPLORER_STOP_WAIT_MS = 60_000;
+/** copyback exit codes (review book-2): nothing changed; a table is swapped back with its suffix not copied. */
+export const EXIT_COPYBACK_NOTHING = 10;
+export const EXIT_COPYBACK_SWAPPED = 11;
 /** RoleRosterReporter.ts: ROLE_ROSTER_KEY_PREFIX, ROLE_ROSTER_STALE_MS, EXPLORER_STORAGE_CAPABILITY. */
 export const ROSTER_ROLES = Object.freeze(["explorer", "api", "indexer"]);
 export const ROSTER_PREFIX = "monitor:roster:";
@@ -112,9 +145,11 @@ export const SCHEMA_FILES = Object.freeze(["schema-explorer.sql", "schema-alerts
 export const SCHEMA_STATE_KEY = "schema-explorer.sql+schema-alerts.sql";
 /** A transaction older than this holding a lock on the table blocks a swap (design §2.3 #7). */
 export const OLD_LOCK_SEC = 600;
-/** design §2.7 / ExplorerPartitionManager.ts DUMP_WINDOW_UTC, minutes after midnight UTC. */
+/** design §2.7 / ExplorerPartitionManager.ts DUMP_WINDOW_UTC and HEAL_BAND_UTC, minutes after midnight UTC. */
 export const WRITE_WINDOW_UTC = Object.freeze({ from: 12 * 60, to: 20 * 60 });
 export const DUMP_WINDOW_UTC = Object.freeze({ from: 30, to: 5 * 60 + 45 });
+/** 06:00-10:00Z: the heal and host-snapshot band, where an ACCESS EXCLUSIVE commit could hang (review cut-5). */
+export const HEAL_BAND_UTC = Object.freeze({ from: 6 * 60, to: 10 * 60 });
 /** Catalog-only DDL: lock wait per attempt, attempts, pause (design §2.4). */
 export const LOCK_TIMEOUT_MS = 4_000;
 export const DEFAULT_ATTEMPTS = 30;
@@ -129,15 +164,18 @@ export const BLOCKS_PER_DAY = 852_500;
 export const COPY_ROWS_PER_SEC = Object.freeze({ logs: 20_000, token_transfers: 20_000, native_transfers: 25_000, transactions: 12_000 });
 /** The NEST_ROLE pool names an explorer process connects with (PgDatabase.ts, PgPartitionAdmin.ts). */
 export const EXPLORER_APP_NAMES = Object.freeze(["nest-explorer", "nest-explorer-partmaint", "nest-all"]);
-/** ExplorerPartitionManager.ts CONSUMER_WATERMARKS (design §5.4 condition 4). */
+/**
+ * ExplorerPartitionManager.ts CONSUMER_WATERMARKS (design §5.4 condition 4).
+ * Every one of them that is present sets S (review back-9): a watermark far
+ * behind the head in chain time may belong to a consumer that is catching up,
+ * and one read cannot tell it from a stopped one.
+ */
 export const CONSUMER_WATERMARKS = Object.freeze({
   transactions: ["explorerRelBlock", "explorer:nft_sales_block"],
   token_transfers: ["explorerRelBlock", "explorer:nft_sales_block", "alerts:transfers_block"],
   native_transfers: ["alerts:native_block"],
   logs: ["explorer:nft_sales_block"],
 });
-/** A consumer whose watermark sits this far behind the head in chain time is treated as stopped (A3). */
-export const STOPPED_CONSUMER_SEC = 72 * 3_600;
 
 /** partitionLayout.ts LEAF_RELOPTIONS: every manager leaf carries exactly these. */
 export const LEAF_RELOPTIONS = Object.freeze({
@@ -329,8 +367,33 @@ const NUMERIC_FLAGS = {
   "--dump-delta-gb": "dumpDelta",
   "--reserve-gb": "reserve",
 };
-const STRING_FLAGS = { "--table": "table", "--env": "env", "--last-dump": "lastDump", "--phase": "phase" };
-const BOOLEAN_FLAGS = { "--write": "write", "--json": "json", "--help": "help", "-h": "help" };
+const STRING_FLAGS = { "--table": "table", "--env": "env", "--last-dump": "lastDump", "--phase": "phase", "--plan": "plan" };
+const BOOLEAN_FLAGS = { "--write": "write", "--json": "json", "--help": "help", "-h": "help", "--cancel": "cancel" };
+
+/**
+ * A copy-back plan as the report prints it (reviews book-1, back-5):
+ * `<table>@<C>` joined by commas, e.g. `transactions@84000000,logs@84000000`.
+ * The act pastes take it instead of a table list, so they act on exactly the
+ * tables the report showed, and each table's C is checked against the catalog.
+ */
+export function parsePlan(text) {
+  const raw = String(text ?? "").trim();
+  if (!/^[a-z_]+@\d+(,[a-z_]+@\d+)*$/.test(raw)) throw new UsageError(`--plan must look like transactions@84000000,logs@84000000 (copy it from the copyback report), got ${JSON.stringify(raw)}`);
+  const out = [];
+  for (const part of raw.split(",")) {
+    const [t, c] = part.split("@");
+    if (!TABLE_SET.has(t)) throw new UsageError(`--plan names unknown table ${JSON.stringify(t)}`);
+    if (out.some((p) => p.t === t)) throw new UsageError(`--plan lists ${t} twice`);
+    const n = Number(c);
+    if (!isInt(n) || n <= 0) throw new UsageError(`--plan: ${t}@${c} is not a block number`);
+    out.push({ t, c: n });
+  }
+  return out;
+}
+/** The report's PLAN line for these tables and their C, in copy-back order. */
+export function formatPlan(entries) {
+  return entries.map(({ t, c }) => `${t}@${c}`).join(",");
+}
 
 /** Parse argv (without node and the script). Throws UsageError. */
 export function parseArgs(argv) {
@@ -341,6 +404,8 @@ export function parseArgs(argv) {
     write: false,
     json: false,
     help: false,
+    cancel: false,
+    planEntries: null,
     env: path.join(__dirname, "..", ".env"),
     lastDump: "/var/backups/nest-pg/last-dump.json",
     attempts: DEFAULT_ATTEMPTS,
@@ -393,8 +458,15 @@ export function parseArgs(argv) {
     if (new Set(list).size !== list.length) throw new UsageError("a table is listed twice");
     o.tables = list;
   }
+  if (o.plan !== undefined) {
+    if (o.command !== "copyback") throw new UsageError("--plan is a copyback option");
+    if (o.table !== undefined) throw new UsageError("--plan carries the tables: drop --table");
+    o.planEntries = parsePlan(o.plan);
+    o.tables = o.planEntries.map((p) => p.t);
+  }
+  if (o.cancel && o.command !== "validate") throw new UsageError("--cancel is a validate option");
   const needsTables = ["constrain", "validate", "swap", "abort", "copyback", "leafsql"];
-  if (needsTables.includes(o.command) && o.tables.length === 0) throw new UsageError(`${o.command} needs --table`);
+  if (needsTables.includes(o.command) && o.tables.length === 0) throw new UsageError(`${o.command} needs --table${o.command === "copyback" ? " (or --plan)" : ""}`);
   if (o.command === "status" && o.tables.length === 0) o.tables = [...CUTOVER_ORDER];
   if (["constrain", "validate", "abort"].includes(o.command)) {
     // One table at a time, in cutover order (abort: the reverse, newest swap first).
@@ -415,7 +487,7 @@ export function parseArgs(argv) {
     o.phases = PHASES.filter((p) => list.includes(p));
   }
   if (o.command === "copyback" && o.write && !o.phases) throw new UsageError("copyback --write needs --phase (swap,suffix | rest | drop)");
-  // Without --phase a copyback dry run is the report paste F reads first: C, S, rows, ETAs.
+  // Without --phase a copyback dry run is the report (paste F1): C, S, rows, ETAs and the PLAN.
   o.report = o.command === "copyback" && !o.phases;
   if (o.report) o.phases = [...PHASES];
   return o;
@@ -426,10 +498,10 @@ export const USAGE = `Usage: node scripts/explorer-partition-cutover.mjs <comman
   plan      [--cutover C]
   prune     off|on [--write]
   constrain --table <t,..|all> --cutover C [--write]
-  validate  --table <t,..|all> [--write]
+  validate  --table <t,..|all> [--cancel] [--write]
   swap      --table <t> --cutover C [--write]
   abort     --table <t,..|all> [--write]
-  copyback  --table <t,..> [--phase swap,suffix,rest,drop] [--write]
+  copyback  --table <t,..> | --plan <t@C,..> [--phase swap,suffix,rest,drop] [--write]
   leafsql   --table <t> --lo <block>
 Options: --env <path>  --write  --free-gb <n>  --last-dump <path>  --xid-per-day <n>
          --attempts <n>  --retry-sec <s>  --batch-blocks <n>  --json
@@ -470,6 +542,18 @@ export function checkWindow(nowMs) {
   if (!inWindow(nowMs, WRITE_WINDOW_UTC)) return fail("window", `${hhmm(nowMs)} is outside 12:00-20:00Z`);
   return pass("window", `${hhmm(nowMs)} is inside 12:00-20:00Z`);
 }
+/**
+ * Gate for abort, a rollback (review cut-5): any hour outside the 00:30-05:45Z
+ * dump window, whose NOWAIT workers an ACCESS EXCLUSIVE request breaks, and
+ * outside the 06:00-10:00Z heal and snapshot band, where the host snapshot can
+ * freeze the guest's writes under an ACCESS EXCLUSIVE commit. A swap that
+ * committed at 19:59Z can then still be reversed the same evening.
+ */
+export function checkRollbackWindow(nowMs) {
+  if (inWindow(nowMs, DUMP_WINDOW_UTC)) return fail("window", `${hhmm(nowMs)} is inside the 00:30-05:45Z dump window`);
+  if (inWindow(nowMs, HEAL_BAND_UTC)) return fail("window", `${hhmm(nowMs)} is inside the 06:00-10:00Z heal and snapshot band`);
+  return pass("window", `${hhmm(nowMs)} is outside 00:30-05:45Z and 06:00-10:00Z`);
+}
 export function checkDump(facts) {
   if (facts.dumpSessions === null) return fail("dump", "pg_stat_activity not readable");
   return facts.dumpSessions > 0 ? fail("dump", `${facts.dumpSessions} pg_dump session(s) active`) : pass("dump", "no pg_dump session");
@@ -484,7 +568,22 @@ export function checkDex(facts) {
   if (facts.chainHead === null) return fail("dex", "chain head not readable over RPC_URL");
   if (facts.dexLastBlock === null) return fail("dex", "DEX watermark (dex_meta lastProcessedBlock) not readable");
   const lag = facts.chainHead - facts.dexLastBlock;
-  return lag <= LAG_MAX_BLOCKS ? pass("dex", `DEX live tail lag ${fmt(lag)} <= ${LAG_MAX_BLOCKS}`) : fail("dex", `DEX live tail is behind: lag ${fmt(lag)} > ${LAG_MAX_BLOCKS}`);
+  return lag <= DEX_LAG_PAUSE_BLOCKS ? pass("dex", `DEX live tail lag ${fmt(lag)} <= ${DEX_LAG_PAUSE_BLOCKS}`) : fail("dex", `DEX live tail is behind: lag ${fmt(lag)} > ${DEX_LAG_PAUSE_BLOCKS}`);
+}
+/**
+ * The app's sticky DEX live-tail gate (dexLivePriority.ts), for work this
+ * script does in steps (review cut-1): closed once the DEX tail is more than
+ * 500 behind, or unreadable, and open again only at <= 350. It starts open,
+ * since every step's preconditions have just passed checkDex.
+ */
+export function makeDexGate() {
+  let open = true;
+  return (head, dexLast) => {
+    const lag = head === null || dexLast === null || head === undefined || dexLast === undefined ? null : head - dexLast;
+    if (lag === null || lag > DEX_LAG_PAUSE_BLOCKS) open = false;
+    else if (lag <= DEX_LAG_RESUME_BLOCKS) open = true;
+    return { open, lag };
+  };
 }
 /** Amendment A4: monitor:roster:{explorer,api,indexer} each exist, < 90 s old, carry explorer-storage/2. */
 export function checkRoster(facts, nowMs) {
@@ -515,11 +614,24 @@ export function checkBootDdl(facts) {
   if (s.applied !== s.checkout) return fail("boot-ddl", `schema_state fingerprint ${s.applied.slice(0, 12)} differs from this checkout's ${s.checkout.slice(0, 12)}: deploy (the explorer applies it at boot) first`);
   return pass("boot-ddl", `partition-safe schema files, applied (${s.checkout.slice(0, 12)})`);
 }
+/**
+ * Design §2.3 #5, and review cut-3: the manager has published within 10
+ * minutes (its last finished pass, as the dashboard judges it), it is enabled,
+ * and that pass reported no error. The cutover relies on it: a disabled
+ * manager still publishes, but its stale-CHECK guard drops nothing and its
+ * create-ahead makes no leaf.
+ */
 export function checkManager(facts, nowMs) {
   const at = facts.managerRecordAt;
-  if (!isInt(at)) return fail("manager", `${MANAGER_RECORD_KEY} absent: the PR-3 manager has not published`);
+  const rec = facts.managerRecord;
+  if (!isInt(at) || !rec || typeof rec !== "object") return fail("manager", `${MANAGER_RECORD_KEY} absent: the PR-3 manager has not published`);
   const age = nowMs - at;
-  return age <= MANAGER_RECORD_MAX_AGE_MS ? pass("manager", `status record ${Math.round(age / 1000)} s old`) : fail("manager", `status record ${Math.round(age / 60_000)} min old (> 10 min)`);
+  if (age > MANAGER_RECORD_MAX_AGE_MS) return fail("manager", `status record ${Math.round(age / 60_000)} min old (> 10 min)`);
+  if (rec.enabled !== true) {
+    return fail("manager", "the partition manager is disabled (EXPLORER_PARTITION_MANAGER_ENABLED): its stale-CHECK guard drops nothing and it makes no leaf; enable it and restart the explorer first");
+  }
+  if (rec.lastError) return fail("manager", `the manager's last pass failed: ${String(rec.lastError).slice(0, 200)}`);
+  return pass("manager", `enabled; last pass ${Math.round(age / 1000)} s ago, no error`);
 }
 /** Design §2.3 #6 floors: fresh (< 5 min) while pruning runs; frozen by design while the operator switch is off. */
 export function checkFloors(facts, nowMs) {
@@ -587,10 +699,22 @@ export function checkCutoverBlock(c, facts) {
   if (lead > MAX_LEAD_BLOCKS) return fail("cutover", `C - head = ${fmt(lead)} > ${fmt(MAX_LEAD_BLOCKS)}`);
   return pass("cutover", `C ${fmt(c)} = head ${fmt(head)} + ${fmt(lead)}, a multiple of ${fmt(w)}`);
 }
-export function checkSwapMargin(c, facts) {
-  if (!isInt(facts.explorerLastBlock)) return fail("margin", "explorerLastBlock not set");
+export function checkSwapMargin(c, facts, id = "margin") {
+  if (!isInt(facts.explorerLastBlock)) return fail(id, "explorerLastBlock not set");
   const m = c - facts.explorerLastBlock;
-  return m >= SWAP_MARGIN_BLOCKS ? pass("margin", `C - explorerLastBlock = ${fmt(m)} >= ${fmt(SWAP_MARGIN_BLOCKS)}`) : fail("margin", `C - explorerLastBlock = ${fmt(m)} < ${fmt(SWAP_MARGIN_BLOCKS)}: abort and take a fresh C`);
+  return m >= SWAP_MARGIN_BLOCKS ? pass(id, `C - explorerLastBlock = ${fmt(m)} >= ${fmt(SWAP_MARGIN_BLOCKS)}`) : fail(id, `C - explorerLastBlock = ${fmt(m)} < ${fmt(SWAP_MARGIN_BLOCKS)}: abort and take a fresh C`);
+}
+/**
+ * Review cut-2: no abort while a VALIDATE of the table's CHECK runs. Its
+ * ACCESS EXCLUSIVE request would queue behind the scan's SHARE UPDATE
+ * EXCLUSIVE, and every reader and writer of the table behind it, for 4 s an
+ * attempt, and could never be granted until the scan ends.
+ */
+export function checkNoValidate(t, sessions) {
+  const running = (sessions ?? []).filter((s) => s.t === t);
+  if (!running.length) return pass(`${t}:validate`, `no VALIDATE of ${rangeName(t)} is running`);
+  const who = running.map((s) => `pid ${s.pid} (${s.app || "no application_name"}, ${s.state}, ${fmt(s.secs)} s)`).join(", ");
+  return fail(`${t}:validate`, `a VALIDATE of ${rangeName(t)} is running: ${who}; stop it first: validate --table ${t} --cancel --write`);
 }
 export function checkOldLocks(t, tf) {
   const holders = tf.oldLockHolders ?? [];
@@ -695,7 +819,12 @@ export function dropCheckStatement(t) {
   assertTable(t);
   return `ALTER TABLE ONLY public.${t} DROP CONSTRAINT IF EXISTS ${rangeName(t)}`;
 }
-/** Copy-back phase 1 (A3): catalog only; legacy becomes plain <t> again, the parent becomes <t>_tail. */
+/**
+ * Copy-back phase 1 (A3): catalog only; legacy becomes plain <t> again, the
+ * parent becomes <t>_tail. Pruning is paused in the same transaction (review
+ * back-3), so a run whose first swap does not commit leaves the switch as it
+ * found it, and "nothing changed" is true.
+ */
 export function copybackSwapStatements(t, record) {
   assertTable(t);
   const legacy = legacyName(t);
@@ -706,6 +835,7 @@ export function copybackSwapStatements(t, record) {
     `ALTER TABLE public.${legacy} RENAME TO ${t}`,
     `ALTER TABLE public.${t} RESET (autovacuum_vacuum_threshold, autovacuum_vacuum_insert_threshold)`,
     `DELETE FROM meta WHERE key = ${quoteLiteral(META_LEGACY_PREFIX + t)}`,
+    `INSERT INTO meta (key, value) VALUES (${quoteLiteral(META_PRUNE_ENABLED)}, '0') ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
     `INSERT INTO meta (key, value) VALUES (${quoteLiteral(META_COPYBACK_PREFIX + t)}, ${quoteLiteral(JSON.stringify(record))}) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
   ];
 }
@@ -772,6 +902,18 @@ const OLD_LOCKS_SQL = `SELECT COALESCE(a.pid::text, 'prepared ' || l.virtualtran
    AND ((l.pid IS NULL AND EXISTS (SELECT 1 FROM pg_prepared_xacts p WHERE p.database = current_database() AND p.prepared < now() - make_interval(secs => $2)))
         OR (l.pid <> pg_backend_pid() AND a.xact_start < now() - make_interval(secs => $2)))`;
 const DUMP_SQL = `SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name LIKE 'pg\\_dump%'`;
+/**
+ * Sessions running (or holding, inside an open transaction) a VALIDATE of one
+ * of the four cutover CHECKs, whoever started them (review cut-2). `t` is the
+ * table the CHECK belongs to.
+ */
+const VALIDATE_SESSIONS_SQL = `SELECT a.pid, COALESCE(a.application_name, '') AS app, a.state,
+       COALESCE(EXTRACT(EPOCH FROM now() - a.query_start), 0)::bigint AS secs,
+       substring(lower(a.query) from 'validate\\s+constraint\\s+"?([a-z_]+)_legacy_range') AS t
+  FROM pg_stat_activity a
+ WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() AND a.state <> 'idle'
+   AND lower(a.query) ~ 'validate\\s+constraint\\s+"?(logs|token_transfers|native_transfers|transactions)_legacy_range'
+ ORDER BY a.pid`;
 const EXPLORER_SESSIONS_SQL = `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND application_name = ANY($1::text[])`;
 const META_SQL = `SELECT key, value FROM meta WHERE key = ANY($1::text[])`;
 const XID_SQL = `SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS x`;
@@ -811,6 +953,12 @@ async function readChildren(db, parentOid) {
   return rows.map((r) => ({ oid: num(r.oid), name: r.name, relkind: r.relkind, pending: r.pending === true, bound: parseRangeBound(r.bound), boundText: r.bound, tuples: num(r.tuples) ?? 0 }));
 }
 
+/** The VALIDATEs of the cutover CHECKs that are running now (VALIDATE_SESSIONS_SQL). */
+async function readValidateSessions(db) {
+  const rows = await q(db, VALIDATE_SESSIONS_SQL);
+  return rows.filter((r) => TABLE_SET.has(r.t)).map((r) => ({ pid: num(r.pid), app: r.app ?? "", state: r.state ?? "", secs: num(r.secs) ?? 0, t: r.t }));
+}
+
 /** Everything a decision needs, read-only. `ctx`: { env, opts, nowMs, rpcHead, dex, readSchemaFiles, lastDump, sleep }. */
 export async function gatherFacts(db, ctx, tables = CUTOVER_ORDER) {
   const facts = { env: ctx.env, tables: {}, roster: {}, warnings: [] };
@@ -846,8 +994,9 @@ export async function gatherFacts(db, ctx, tables = CUTOVER_ORDER) {
   facts.storageFloors = parseJson(meta.get(META_STORAGE_FLOORS)) ?? {};
   facts.pruneEnabled = pruneOn(meta.get(META_PRUNE_ENABLED));
   const mgr = parseJson(meta.get(MANAGER_RECORD_KEY));
-  facts.managerRecordAt = mgr && isInt(mgr.updatedAt) ? mgr.updatedAt : null;
-  facts.managerRecord = mgr ?? null;
+  // Freshness is the last finished pass, as explorerStorage.ts judges it (a failed pass writes nothing).
+  facts.managerRecordAt = mgr && isInt(mgr.lastPassAt) ? mgr.lastPassAt : mgr && isInt(mgr.updatedAt) ? mgr.updatedAt : null;
+  facts.managerRecord = mgr && typeof mgr === "object" ? mgr : null;
   for (const role of ROSTER_ROLES) {
     const raw = meta.get(ROSTER_PREFIX + role);
     if (raw === undefined) continue;
@@ -859,6 +1008,7 @@ export async function gatherFacts(db, ctx, tables = CUTOVER_ORDER) {
 
   facts.dumpSessions = num((await q(db, DUMP_SQL))[0]?.n);
   facts.explorerSessions = num((await q(db, EXPLORER_SESSIONS_SQL, [[...EXPLORER_APP_NAMES]]))[0]?.n);
+  facts.validateSessions = await readValidateSessions(db);
 
   const rows = await q(db, TABLES_SQL, [[...tables]]);
   for (const t of tables) {
@@ -1019,18 +1169,23 @@ async function lockedChange(db, rep, ctx, { label, lock, recheck, statements, st
   return { done: false, attempts };
 }
 
-/** Lock-time gate: no pg_dump session, inside the window. */
-function writeGate(db, ctx, { window = true } = {}) {
+/**
+ * Lock-time gate: no pg_dump session, and the step's window: "write"
+ * 12:00-20:00Z, "rollback" outside the dump window and the heal band (abort),
+ * "dump" outside the dump window only (a copy-back's swap). `extra` adds a
+ * step's own check, run before every attempt too.
+ */
+function writeGate(db, ctx, { window = "write", extra = null } = {}) {
   return async () => {
     const now = ctx.nowMs();
-    if (window) {
-      const w = checkWindow(now);
+    if (window === "write" || window === "rollback") {
+      const w = window === "write" ? checkWindow(now) : checkRollbackWindow(now);
       if (!w.ok) return w.detail;
     } else if (inWindow(now, DUMP_WINDOW_UTC)) return `${hhmm(now)} is inside the 00:30-05:45Z dump window`;
     const n = num((await q(db, DUMP_SQL))[0]?.n);
     if (n === null) return "pg_stat_activity not readable";
     if (n > 0) return `${n} pg_dump session(s) active`;
-    return null;
+    return extra ? await extra() : null;
   };
 }
 
@@ -1047,7 +1202,11 @@ function printFacts(rep, facts, tables, nowMs) {
   const dexLag = facts.chainHead !== null && facts.dexLastBlock !== null ? facts.chainHead - facts.dexLastBlock : null;
   rep.line(`head: chain ${fmt(facts.chainHead)}, explorerLastBlock ${fmt(facts.explorerLastBlock)} (lag ${fmt(lag)}), MAX(blocks.number) ${fmt(facts.maxBlock)}; DEX lag ${fmt(dexLag)}`);
   rep.line(`pruning ${facts.pruneEnabled ? "on" : "PAUSED"}; floors ${facts.floors ? `${JSON.stringify(facts.floors.floors)} raised ${Math.round(nowMs / 1000 - facts.floors.at)} s ago` : "absent"}; storage floors ${JSON.stringify(facts.storageFloors)}`);
-  rep.line(`pg_dump sessions ${fmt(facts.dumpSessions)}; explorer sessions ${fmt(facts.explorerSessions)}; manager record ${facts.managerRecordAt ? Math.round((nowMs - facts.managerRecordAt) / 1000) + " s old" : "absent"}`);
+  const mgr = facts.managerRecord;
+  const mgrState = !facts.managerRecordAt
+    ? "absent"
+    : `${Math.round((nowMs - facts.managerRecordAt) / 1000)} s old, ${mgr?.enabled === true ? "enabled" : "DISABLED"}${mgr?.lastError ? `, last error: ${String(mgr.lastError).slice(0, 160)}` : ""}`;
+  rep.line(`pg_dump sessions ${fmt(facts.dumpSessions)}; explorer sessions ${fmt(facts.explorerSessions)}; manager record ${mgrState}`);
   rep.line(`roster: ${ROSTER_ROLES.map((r) => {
     const x = facts.roster[r];
     if (!x) return `${r} none`;
@@ -1060,6 +1219,9 @@ function printFacts(rep, facts, tables, nowMs) {
     const kind = tf.relkind === "p" ? "partitioned" : tf.relkind === "r" ? "plain" : tf.relkind ?? "missing";
     rep.line(`${t}: ${kind}; next: ${nextStep(t, tf)}`);
     if (tf.check) rep.line(`  ${rangeName(t)}: ${tf.check.def}${tf.check.validated ? "" : " (NOT VALID)"}`);
+    for (const s of (facts.validateSessions ?? []).filter((x) => x.t === t)) {
+      rep.line(`  VALIDATE running: pid ${s.pid} (${s.app || "no application_name"}, ${s.state}, ${fmt(s.secs)} s); stop it with validate --table ${t} --cancel --write`);
+    }
     if (tf.relkind === "p") {
       for (const ch of tf.children) rep.line(`  leaf ${ch.name} ${ch.boundText}${ch.pending ? " DETACH PENDING" : ""} ~${fmt(ch.tuples)} rows`);
       if (tf.legacyMeta) rep.line(`  ${META_LEGACY_PREFIX}${t} = ${JSON.stringify(tf.legacyMeta)}`);
@@ -1230,7 +1392,58 @@ async function explorerLag(db, ctx) {
   return head === null || last === null ? null : head - last;
 }
 
+/** The chain head, the explorer's lag and the DEX watermark, read once (the step gates). */
+async function readLags(db, ctx) {
+  const head = await ctx.rpcHead().catch(() => null);
+  const last = num((await q(db, `SELECT value FROM meta WHERE key = $1`, [META_EXPLORER_LAST_BLOCK]))[0]?.value);
+  const dexLast = await ctx.dexLastBlock().catch(() => null);
+  return { head, explorerLag: head === null || last === null ? null : head - last, dexLast };
+}
+
+/**
+ * validate --cancel (review cut-2): stops this script's running VALIDATEs of
+ * the given tables with pg_cancel_backend, which is how B is stopped. Killing
+ * the script does not stop a scan: the server reads on until it ends, unless
+ * client_connection_check_interval ends it (Linux; validate sets it). A
+ * cancelled VALIDATE rolls back at once and its CHECK stays NOT VALID.
+ */
+async function cmdValidateCancel(db, rep, ctx) {
+  const tables = ctx.opts.tables;
+  const list = (await readValidateSessions(db)).filter((s) => tables.includes(s.t));
+  if (list.length === 0) {
+    rep.line(`no VALIDATE of ${tables.map(rangeName).join(", ")} is running; nothing to cancel`);
+    return { code: 0, result: { cancelled: [] } };
+  }
+  const ours = list.filter((s) => s.app === CUTOVER_APP_NAME && s.state === "active");
+  for (const s of list) {
+    const mine = ours.includes(s);
+    rep.line(`  ${s.t}: VALIDATE pid ${s.pid} (${s.app || "no application_name"}, ${s.state}, ${fmt(s.secs)} s)${mine ? "" : ": not an active session of this script, left alone (SELECT pg_cancel_backend(<pid>) if it is yours)"}`);
+  }
+  if (!ctx.opts.write) {
+    rep.line(`DRY RUN: ${ours.length} VALIDATE(s) would be cancelled with pg_cancel_backend; nothing changed; re-run with --write`);
+    return { code: 0, result: { wouldCancel: ours.map((s) => s.pid) } };
+  }
+  for (const s of ours) {
+    const sent = (await q(db, `SELECT pg_cancel_backend($1) AS ok`, [s.pid]))[0]?.ok === true;
+    rep.line(`  cancel sent to pid ${s.pid} (${s.t})${sent ? "" : ": not signalled (it may have just ended)"}`);
+  }
+  const by = ctx.monotonicMs() + CANCEL_WAIT_MS;
+  let left = ours;
+  while (left.length > 0 && ctx.monotonicMs() < by) {
+    await ctx.sleep(1_000);
+    const still = (await readValidateSessions(db)).map((s) => s.pid);
+    left = left.filter((s) => still.includes(s.pid));
+  }
+  if (left.length > 0) {
+    rep.line(`FAILED: still running after ${CANCEL_WAIT_MS / 1000} s: ${left.map((s) => `pid ${s.pid} (${s.t})`).join(", ")}; look at pg_stat_activity`);
+    return { code: 1, result: { cancelled: ours.filter((s) => !left.includes(s)).map((s) => s.pid), left: left.map((s) => s.pid) } };
+  }
+  rep.line(`cancelled ${ours.length} VALIDATE(s): ${[...new Set(ours.map((s) => rangeName(s.t)))].join(", ")} stay NOT VALID; validate again later, or abort`);
+  return { code: 0, result: { cancelled: ours.map((s) => s.pid) } };
+}
+
 async function cmdValidate(db, rep, ctx) {
+  if (ctx.opts.cancel) return cmdValidateCancel(db, rep, ctx);
   const facts = await gatherFacts(db, { ...ctx, measureXid: true });
   const nowMs = ctx.nowMs();
   printFacts(rep, facts, ctx.opts.tables, nowMs);
@@ -1247,6 +1460,12 @@ async function cmdValidate(db, rep, ctx) {
       continue;
     }
     checks.push(...checkTableShape(t, tf, facts, { requireCheck: { c: tf.check?.c ?? null, validated: false } }));
+    // A CHECK its swap would refuse is not worth a scan; and nearer C the manager's stale-CHECK
+    // guard (< 150,000) asks for ACCESS EXCLUSIVE behind it, every tick (review cut-2).
+    if (tf.check) checks.push(checkSwapMargin(tf.check.c, facts, `${t}:margin`));
+    if ((facts.validateSessions ?? []).some((s) => s.t === t)) {
+      checks.push(fail(`${t}:validate`, `a VALIDATE of ${rangeName(t)} is already running (status shows it; validate --table ${t} --cancel --write stops it)`));
+    }
     work.push(t);
   }
   // The disk gate needs C: the tables' CHECK (they share it unless a re-run after abort moved one).
@@ -1260,29 +1479,52 @@ async function cmdValidate(db, rep, ctx) {
     rep.line(`REFUSED: ${bad.map((b) => b.id).join(", ")}`);
     return { code: 1, result: { refused: bad } };
   }
-  rep.line(`statements (SHARE UPDATE EXCLUSIVE; one sequential heap read each; starts at explorer lag <= ${LAG_VALIDATE_START_BLOCKS}; cancels itself after ${LAG_VALIDATE_CANCEL_MS / 60_000} min above ${LAG_VALIDATE_CANCEL_BLOCKS}):`);
+  rep.line(
+    `statements (SHARE UPDATE EXCLUSIVE; one sequential heap read each; a table starts only at explorer lag <= ${LAG_VALIDATE_START_BLOCKS}, ` +
+      `with no pg_dump session and the DEX live tail inside its gate (it closes above ${DEX_LAG_PAUSE_BLOCKS} and reopens at <= ${DEX_LAG_RESUME_BLOCKS}); ` +
+      `a scan cancels itself after ${LAG_VALIDATE_CANCEL_MS / 60_000} min above ${fmt(LAG_VALIDATE_CANCEL_BLOCKS)} explorer lag; validate --cancel --write stops it):`,
+  );
+  rep.sql([`SET client_connection_check_interval = '${CLIENT_CHECK_INTERVAL}'`]);
   for (const t of work) rep.sql(["SET lock_timeout = '30s'", "SET statement_timeout = '3h'", validateStatement(t)]);
   if (!ctx.opts.write) {
     rep.line(`DRY RUN: ${work.length} table(s) would be validated; nothing changed; re-run with --write`);
     return { code: 0, result: { tables: work } };
   }
   const timings = {};
+  // Review cut-2: should this process die mid-scan, the server ends the VALIDATE
+  // within the interval instead of reading on with nobody watching its lag.
+  try {
+    await db.query(`SET client_connection_check_interval = '${CLIENT_CHECK_INTERVAL}'`);
+    rep.line(`  client_connection_check_interval = ${CLIENT_CHECK_INTERVAL}: should this script die, the server ends its scan within that`);
+  } catch (err) {
+    if (err?.code !== "22023") throw err;
+    rep.line("  note: this server's platform rejects client_connection_check_interval (22023): if this script dies, its VALIDATE reads on; validate --cancel --write stops it");
+  }
   const monitor = await ctx.connect();
+  const dexGate = makeDexGate();
   try {
     const pid = num((await q(db, `SELECT pg_backend_pid() AS p`))[0]?.p);
     for (const t of work) {
       // Start gate, per table: inside 12:00-20:00Z (else refuse), then no pg_dump
-      // session and explorer lag <= 150, each waited for up to 30 minutes. A dump
-      // that starts once a VALIDATE runs does not stop it: SHARE UPDATE
-      // EXCLUSIVE and pg_dump's ACCESS SHARE are compatible.
+      // session, explorer lag <= 150 and the DEX live tail inside the app's sticky
+      // gate (review cut-1), waited for up to 30 minutes together. A dump that
+      // starts once a VALIDATE runs does not stop it: SHARE UPDATE EXCLUSIVE and
+      // pg_dump's ACCESS SHARE are compatible.
       const startBy = ctx.monotonicMs() + 30 * 60_000;
       for (;;) {
         const w = checkWindow(ctx.nowMs());
         if (!w.ok) throw new RefusedError(`validate ${t}: ${w.detail}`);
         const dumping = num((await q(db, DUMP_SQL))[0]?.n);
-        const lag = await explorerLag(db, ctx);
-        if (dumping === 0 && lag !== null && lag <= LAG_VALIDATE_START_BLOCKS) break;
-        const why = dumping !== 0 ? `${fmt(dumping)} pg_dump session(s)` : `explorer lag ${fmt(lag)} > ${LAG_VALIDATE_START_BLOCKS}`;
+        const lags = await readLags(db, ctx);
+        const dex = dexGate(lags.head, lags.dexLast);
+        const lagOk = lags.explorerLag !== null && lags.explorerLag <= LAG_VALIDATE_START_BLOCKS;
+        if (dumping === 0 && lagOk && dex.open) break;
+        const why =
+          dumping !== 0
+            ? `${fmt(dumping)} pg_dump session(s)`
+            : !lagOk
+              ? `explorer lag ${fmt(lags.explorerLag)} > ${LAG_VALIDATE_START_BLOCKS}`
+              : `DEX live tail lag ${fmt(dex.lag)}: its gate closed above ${DEX_LAG_PAUSE_BLOCKS} and reopens at <= ${DEX_LAG_RESUME_BLOCKS}`;
         if (ctx.monotonicMs() > startBy) {
           rep.line(`FAILED: validate ${t}: not started in 30 minutes (${why}); re-run later`);
           return { code: 1, result: { timings } };
@@ -1338,6 +1580,11 @@ async function cmdValidate(db, rep, ctx) {
         if (isCancel(err) && cancelled) {
           rep.line(`cancelled-for-lag ${t}: explorer lag stayed above ${LAG_VALIDATE_CANCEL_BLOCKS} for ${LAG_VALIDATE_CANCEL_MS / 60_000} min; ${rangeName(t)} stays NOT VALID; re-run validate later`);
           return { code: 1, result: { timings, cancelled: t } };
+        }
+        if (isCancel(err)) {
+          // validate --cancel, a pg_cancel_backend by hand, or the 3 h statement timeout.
+          rep.line(`cancelled ${t}: ${err.message}; ${rangeName(t)} stays NOT VALID and the tables after it were not started; validate again later, or abort`);
+          return { code: 1, result: { timings, cancelled: t, by: "operator" } };
         }
         throw err;
       } finally {
@@ -1540,7 +1787,8 @@ async function cmdAbort(db, rep, ctx) {
   const facts = await gatherFacts(db, { ...ctx, measureXid: false });
   const nowMs = ctx.nowMs();
   printFacts(rep, facts, ctx.opts.tables, nowMs);
-  const checks = [checkWindow(nowMs), checkDump(facts)];
+  // A rollback runs at any hour outside the dump window and the heal band (review cut-5).
+  const checks = [checkRollbackWindow(nowMs), checkDump(facts)];
   const plan = [];
   for (const t of ctx.opts.tables) {
     const tf = facts.tables[t];
@@ -1553,6 +1801,7 @@ async function cmdAbort(db, rep, ctx) {
         rep.line(`${t}: plain without ${rangeName(t)}; nothing to abort`);
         continue;
       }
+      checks.push(checkNoValidate(t, facts.validateSessions));
       plan.push({ t, kind: "drop-check" });
       continue;
     }
@@ -1568,7 +1817,7 @@ async function cmdAbort(db, rep, ctx) {
       }
       const above = facts.indexedHead !== null && facts.indexedHead >= tf.legacy.c;
       if (above) {
-        checks.push(fail(`${t}:state`, `head ${fmt(facts.indexedHead)} >= C ${fmt(tf.legacy.c)}: rows may exist at or above C; use copyback (paste F)`));
+        checks.push(fail(`${t}:state`, `head ${fmt(facts.indexedHead)} >= C ${fmt(tf.legacy.c)}: rows may exist at or above C; use copyback (pastes F1-F3)`));
         continue;
       }
       plan.push({ t, kind: "reverse-swap", c: tf.legacy.c });
@@ -1599,7 +1848,14 @@ async function cmdAbort(db, rep, ctx) {
       const r = await lockedChange(db, rep, ctx, {
         label: `abort ${t}`,
         lock: `LOCK TABLE ONLY public.${t} IN ACCESS EXCLUSIVE MODE`,
-        gate: writeGate(db, ctx),
+        // Before every attempt: a VALIDATE that started meanwhile refuses at once (review cut-2).
+        gate: writeGate(db, ctx, {
+          window: "rollback",
+          extra: async () => {
+            const v = checkNoValidate(t, await readValidateSessions(db));
+            return v.ok ? null : v.detail;
+          },
+        }),
         recheck: async () => {
           const f = await relFacts(db, t);
           return f.relkind === "r" && !f.is_partition ? null : `public.${t} is no longer a plain table`;
@@ -1617,7 +1873,7 @@ async function cmdAbort(db, rep, ctx) {
         label: `abort ${t}`,
         lock: `LOCK TABLE public.${t} IN ACCESS EXCLUSIVE MODE`,
         statementTimeout: "60s",
-        gate: writeGate(db, ctx),
+        gate: writeGate(db, ctx, { window: "rollback" }),
         recheck: async () => {
           const f = await relFacts(db, t);
           if (f.relkind !== "p") return `public.${t} is no longer partitioned`;
@@ -1627,7 +1883,7 @@ async function cmdAbort(db, rep, ctx) {
           if (children.some((ch) => ch.pending)) return "a child is detach-pending";
           if (children.some((ch) => ch.relkind !== "r")) return "a child is not a plain leaf";
           const rows = (await q(db, `SELECT EXISTS (SELECT 1 FROM public.${t} WHERE block_number >= $1) AS x`, [p.c]))[0]?.x === true;
-          if (rows) return `rows at or above C=${p.c} exist: use copyback (paste F)`;
+          if (rows) return `rows at or above C=${p.c} exist: use copyback (pastes F1-F3)`;
           return null;
         },
         statements: reverseSwapStatements(t),
@@ -1646,18 +1902,21 @@ async function cmdAbort(db, rep, ctx) {
 
 // --- copyback ---
 
-/** S = max(C, lowest forward watermark of t that is present and not stopped) (A3). */
-export function suffixStart(t, c, watermarks, wmAge, tailMax) {
+/**
+ * S = max(C, the lowest forward watermark of t that is present) (A3). Every
+ * present watermark counts (review back-9): the script reads each one once,
+ * and one read cannot tell a consumer that is catching up from one that has
+ * stopped. A moving consumer left out would read [its watermark, S) before the
+ * rest phase copies it, and pass those blocks for good. A watermark that is
+ * absent is left out: its consumer has never run.
+ */
+export function suffixStart(t, c, watermarks, tailMax) {
   const used = [];
   const ignored = [];
   for (const k of CONSUMER_WATERMARKS[t]) {
     const wm = watermarks[k];
     if (!isInt(wm)) {
       ignored.push(`${k} absent`);
-      continue;
-    }
-    if (isInt(wmAge?.[k]) && wmAge[k] > STOPPED_CONSUMER_SEC) {
-      ignored.push(`${k} ${Math.round(wmAge[k] / 3600)} h behind in chain time`);
       continue;
     }
     used.push([k, wm]);
@@ -1699,6 +1958,25 @@ async function readCopyback(db, t) {
 async function writeCopyback(db, t, record) {
   await db.query(`INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [META_COPYBACK_PREFIX + t, JSON.stringify(record)]);
 }
+/** Every copy-back record, by table. */
+async function readAllCopybacks(db) {
+  const out = {};
+  for (const r of await q(db, META_SQL, [CUTOVER_ORDER.map((t) => META_COPYBACK_PREFIX + t)])) {
+    const rec = parseJson(r.value);
+    if (rec && typeof rec === "object") out[String(r.key).slice(META_COPYBACK_PREFIX.length)] = rec;
+  }
+  return out;
+}
+
+/** After `pm2 stop nest-explorer` its sessions end within a few seconds: wait for that, bounded (review book-2). */
+async function waitExplorerStopped(db, ctx) {
+  const by = ctx.monotonicMs() + EXPLORER_STOP_WAIT_MS;
+  for (;;) {
+    const n = num((await q(db, EXPLORER_SESSIONS_SQL, [[...EXPLORER_APP_NAMES]]))[0]?.n);
+    if (n === 0 || ctx.monotonicMs() >= by) return n;
+    await ctx.sleep(1_000);
+  }
+}
 
 /** Copy [lo, hi) newest first in batches, recording `field` after each (resumable). */
 async function copyRange(db, rep, ctx, t, rec, { lo, hi, field, gated }) {
@@ -1707,19 +1985,19 @@ async function copyRange(db, rep, ctx, t, rec, { lo, hi, field, gated }) {
   let rows = 0;
   const t0 = ctx.monotonicMs();
   let active = true;
+  const dexGate = makeDexGate();
   while (next > lo) {
     if (gated) {
-      // Explorer lag gate, sticky 500 / 150; the DEX gate; pause while a dump runs.
+      // The explorer's sticky 500 / 150 gate, the app's sticky DEX gate (500 / 350), and a pause while a dump runs.
       for (;;) {
-        const lag = await explorerLag(db, ctx).catch(() => null);
-        const head = await ctx.rpcHead().catch(() => null);
-        const dex = await ctx.dexLastBlock().catch(() => null);
-        const dexBehind = head === null || dex === null || head - dex > LAG_MAX_BLOCKS;
+        const lags = await readLags(db, ctx).catch(() => ({ head: null, explorerLag: null, dexLast: null }));
+        const lag = lags.explorerLag;
+        const dex = dexGate(lags.head, lags.dexLast);
         const dump = num((await q(db, DUMP_SQL))[0]?.n) > 0;
         if (lag === null || lag > LAG_MAX_BLOCKS) active = false;
         else if (!active && lag <= LAG_VALIDATE_START_BLOCKS) active = true;
-        if (active && !dexBehind && !dump) break;
-        rep.line(`  copy ${t}: paused (explorer lag ${fmt(lag)}, DEX ${dexBehind ? "behind" : "ok"}, dump ${dump ? "running" : "none"})`);
+        if (active && dex.open && !dump) break;
+        rep.line(`  copy ${t}: paused (explorer lag ${fmt(lag)}, DEX lag ${fmt(dex.lag)}${dex.open ? "" : ", DEX gate closed"}, dump ${dump ? "running" : "none"})`);
         await ctx.sleep(10_000);
       }
     }
@@ -1737,15 +2015,56 @@ async function copyRange(db, rep, ctx, t, rec, { lo, hi, field, gated }) {
   return { rows, ms: ctx.monotonicMs() - t0 };
 }
 
+/**
+ * The exit code of a copyback run with --phase swap or suffix (review book-2).
+ * 11 while any table is swapped back with its suffix not copied, whoever left
+ * it so: the explorer must stay stopped, and the line printed says how to
+ * resume. Otherwise 10 when this run changed nothing, 1 when a table of the
+ * run failed or was refused, 0 when all is done. When the records cannot be
+ * read, 11 if this run may have swapped a table, or one was swapped before.
+ */
+async function swapRunExit(db, rep, facts, { tables, mayHaveChanged, changed, failed }) {
+  let records = null;
+  try {
+    records = await readAllCopybacks(db);
+  } catch (err) {
+    rep.line(`  the copy-back records could not be read: ${err.message}`);
+  }
+  if (records === null) {
+    const before = CUTOVER_ORDER.some((t) => facts.tables[t]?.copyback?.phase === "swapped");
+    if (mayHaveChanged || before) {
+      rep.line("EXPLORER MUST STAY STOPPED: the copy-back state could not be read and a table may be swapped back without its suffix; once the database answers, run the copyback report (paste F1): it shows each table's phase");
+      return EXIT_COPYBACK_SWAPPED;
+    }
+    return changed ? 1 : EXIT_COPYBACK_NOTHING;
+  }
+  // In the run's own order (the PLAN's), then any other table, so the resume line repeats the PLAN.
+  const order = [...tables, ...CUTOVER_ORDER.filter((t) => !tables.includes(t))];
+  const swapped = order.filter((t) => records[t]?.phase === "swapped");
+  if (swapped.length > 0) {
+    const plan = formatPlan(swapped.map((t) => ({ t, c: records[t].c })));
+    rep.line(`EXPLORER MUST STAY STOPPED: ${swapped.join(", ")} ${swapped.length > 1 ? "are" : "is"} swapped back and the suffix is not copied yet; consumers restarted now would pass the missing rows.`);
+    rep.line(`  resume: run paste F2 again with the same PLAN (it skips what is done), or, with the explorer stopped: node scripts/explorer-partition-cutover.mjs copyback --plan ${plan} --phase suffix --write`);
+    return EXIT_COPYBACK_SWAPPED;
+  }
+  if (failed.length > 0) {
+    rep.line(`no table is left swapped back without its suffix: the explorer may restart. Not rolled back: ${failed.join(", ")}`);
+    return changed ? 1 : EXIT_COPYBACK_NOTHING;
+  }
+  return 0;
+}
+
 async function cmdCopyback(db, rep, ctx) {
   const phases = ctx.opts.phases;
+  const write = ctx.opts.write;
   const facts = await gatherFacts(db, { ...ctx, measureXid: false });
   const nowMs = ctx.nowMs();
   printFacts(rep, facts, ctx.opts.tables, nowMs);
   const tables = ctx.opts.tables;
   const head = facts.indexedHead;
   const summary = {};
-  let anySwapped = false;
+  const planC = ctx.opts.planEntries ? Object.fromEntries(ctx.opts.planEntries.map((p) => [p.t, p.c])) : null;
+  const swapOrSuffix = phases.includes("swap") || phases.includes("suffix");
 
   // Dry-run report: C, S, rows >= C, rows >= S, ETAs.
   for (const t of tables) {
@@ -1757,6 +2076,7 @@ async function cmdCopyback(db, rep, ctx) {
     }
     const tailRel = tf.relkind === "p" ? t : tailName(t);
     const ext = tf.relkind === "p" || tf.tailOid !== null ? await extentOf(db, tailRel, c).catch(() => ({})) : {};
+    // How far behind the head each watermark is in chain time: shown, never a reason to leave one out (back-9).
     const ageOf = {};
     const headTs = await blockTsAtOrBelow(db, head ?? 0);
     for (const k of CONSUMER_WATERMARKS[t]) {
@@ -1766,7 +2086,7 @@ async function cmdCopyback(db, rep, ctx) {
         if (isInt(ts)) ageOf[k] = headTs - ts;
       }
     }
-    const sInfo = tf.copyback?.s !== undefined ? { s: tf.copyback.s, used: [["recorded at phase swap", tf.copyback.s]], ignored: [] } : suffixStart(t, c, facts.watermarks, ageOf, ext.hi ?? null);
+    const sInfo = tf.copyback?.s !== undefined ? { s: tf.copyback.s, used: [["recorded at phase swap", tf.copyback.s]], ignored: [] } : suffixStart(t, c, facts.watermarks, ext.hi ?? null);
     const hi = (ext.hi ?? c) + 1;
     // Fresh leaves are rarely analyzed (their analyze threshold is 500,000 rows):
     // an exact count bounded at 30 s, else the leaves' catalog estimate.
@@ -1776,22 +2096,39 @@ async function cmdCopyback(db, rep, ctx) {
     const suffixRows = sInfo.s < hi ? await countRange(db, tailRel, sInfo.s, hi) : 0;
     const rate = COPY_ROWS_PER_SEC[t];
     summary[t] = { c, s: sInfo.s, rowsAtOrAboveC: est, rowsAtOrAboveS: suffixRows };
+    const usedText = sInfo.used.map(([k, v]) => `${k}=${fmt(v)}${isInt(ageOf[k]) ? ` (${(ageOf[k] / 3600).toFixed(1)} h behind the head in chain time)` : ""}`).join(", ");
     rep.line(`${t}: C=${fmt(c)}, head - C = ${fmt(head !== null ? head - c : null)} (limit ${fmt(COPYBACK_MAX_PAST_C)})`);
-    rep.line(`  S = ${fmt(sInfo.s)}  (watermarks used: ${sInfo.used.map(([k, v]) => `${k}=${fmt(v)}`).join(", ") || "none"}; ignored: ${sInfo.ignored.join(", ") || "none"})`);
+    rep.line(`  S = ${fmt(sInfo.s)}  (watermarks used: ${usedText || "none"}; left out: ${sInfo.ignored.join(", ") || "none"})`);
     rep.line(`  rows >= C ${exactC !== null ? fmt(est) : `~${fmt(est)} (catalog estimate)`}; rows >= S ${fmt(suffixRows)}; ETA suffix ~${suffixRows === null ? "?" : Math.ceil(suffixRows / rate)} s (explorer stopped), rest ~${Math.ceil(Math.max(0, est - (suffixRows ?? 0)) / rate)} s in the background (at ${fmt(rate)} rows/s, a planning rate; runbook §12)`);
     rep.line(`  cost: until phase rest ends, user-facing reads of ${t} miss rows in [C, S) = [${fmt(c)}, ${fmt(sInfo.s)})`);
   }
 
   // Preconditions per phase.
   const checks = [];
+  if (planC) {
+    // Reviews book-1, back-5: the act runs on exactly the tables the report showed, at their C.
+    for (const t of tables) {
+      const c = summary[t]?.c ?? null;
+      checks.push(c !== null && c === planC[t] ? pass(`${t}:plan`, `C=${fmt(c)} as planned`) : fail(`${t}:plan`, `the plan says C=${fmt(planC[t])}, the table's C is ${c === null ? "none (not swapped)" : fmt(c)}: run the copyback report again`));
+    }
+  }
   if (phases.includes("swap") || phases.includes("drop")) checks.push(checkDump(facts));
   if (phases.includes("swap")) {
     if (inWindow(nowMs, DUMP_WINDOW_UTC)) checks.push(fail("window", `${hhmm(nowMs)} is inside the 00:30-05:45Z dump window`));
     else checks.push(pass("window", `${hhmm(nowMs)} is outside the dump window`));
   }
   if (phases.includes("drop")) checks.push(checkWindow(nowMs));
-  if (phases.includes("swap") || phases.includes("suffix")) {
-    checks.push(facts.explorerSessions === 0 ? pass("explorer-stopped", "no nest-explorer session in this database") : fail("explorer-stopped", `${facts.explorerSessions} nest-explorer session(s): pm2 stop nest-explorer first`));
+  // The explorer is stopped for swap and suffix. A dry run cannot see a stop that has not
+  // happened yet, so it only reports this gate; --write waits for the sessions (review book-2).
+  let explorerCheck = -1;
+  if (swapOrSuffix) {
+    const n = facts.explorerSessions;
+    if (n === 0) checks.push(pass("explorer-stopped", "no nest-explorer session in this database"));
+    else if (!write && !ctx.opts.report) checks.push(skip("explorer-stopped", `${fmt(n)} nest-explorer session(s) now: --write needs none (pm2 stop nest-explorer first; it waits up to ${EXPLORER_STOP_WAIT_MS / 1000} s for them to end)`));
+    else {
+      explorerCheck = checks.length;
+      checks.push(fail("explorer-stopped", `${fmt(n)} nest-explorer session(s): pm2 stop nest-explorer first`));
+    }
   }
   for (const t of tables) {
     const tf = facts.tables[t];
@@ -1802,112 +2139,144 @@ async function cmdCopyback(db, rep, ctx) {
       else if (head !== null && head - tf.legacy.c > COPYBACK_MAX_PAST_C) checks.push(fail(`${t}:age`, `head - C = ${fmt(head - tf.legacy.c)} > ${fmt(COPYBACK_MAX_PAST_C)}: forward only`));
       else checks.push(pass(`${t}:legacy`, `${legacyName(t)} attached at [MINVALUE, ${fmt(tf.legacy.c)})`));
     }
-    if (!phases.includes("swap") && !cb) checks.push(fail(`${t}:phase`, "no copy-back record: run --phase swap,suffix first"));
+    // suffix, rest and drop skip a table that is not swapped back (reported when they run).
     if (cb && phases.includes("rest") && !phases.includes("suffix") && cb.phase === "swapped") checks.push(fail(`${t}:phase`, "the suffix is not copied yet: run --phase suffix"));
-    if (phases.includes("drop") && !(cb && (cb.phase === "copied" || cb.phase === "done")) && !phases.includes("rest")) checks.push(fail(`${t}:phase`, `rest not finished (phase ${cb?.phase ?? "none"})`));
+    if (cb && phases.includes("drop") && !(cb.phase === "copied" || cb.phase === "done") && !phases.includes("rest")) checks.push(fail(`${t}:phase`, `rest not finished (phase ${cb.phase})`));
   }
   if (ctx.opts.report) {
     rep.line("what each phase will check when it runs (explorer stopped for swap and suffix):");
     rep.checks(checks.map((c) => ({ ...c, ok: true, skipped: !c.ok, detail: c.ok ? c.detail : `would refuse now: ${c.detail}` })));
+    const planned = tables.filter((t) => summary[t]).map((t) => ({ t, c: summary[t].c }));
+    if (planned.length > 0) {
+      rep.line(`PLAN=${formatPlan(planned)}`);
+      rep.line("  the act pastes (F2, F3) take this PLAN value: they act on exactly these tables and refuse if a table's C differs");
+    } else rep.line("no PLAN: none of these tables is swapped or being copied back");
     rep.line("REPORT ONLY: nothing changed. Phases: --phase swap,suffix (explorer stopped), then --phase rest, later --phase drop");
-    return { code: 0, result: { summary } };
+    return { code: 0, result: { summary, plan: planned.length ? formatPlan(planned) : null } };
   }
   rep.line("preconditions:");
+  if (write && explorerCheck >= 0) {
+    const n = await waitExplorerStopped(db, ctx);
+    checks[explorerCheck] = n === 0 ? pass("explorer-stopped", "the nest-explorer sessions ended") : fail("explorer-stopped", `${fmt(n)} nest-explorer session(s) still connected after ${EXPLORER_STOP_WAIT_MS / 1000} s: pm2 stop nest-explorer first`);
+  }
   rep.checks(checks);
   const bad = refused(checks);
   if (bad.length) {
     rep.line(`REFUSED: ${bad.map((b) => b.id).join(", ")}`);
-    return { code: phases.includes("swap") ? 10 : 1, result: { refused: bad, summary } };
+    if (write && swapOrSuffix) return { code: await swapRunExit(db, rep, facts, { tables, mayHaveChanged: false, changed: false, failed: tables }), result: { refused: bad, summary } };
+    return { code: 1, result: { refused: bad, summary } };
   }
   rep.line(`phases: ${phases.join(", ")}`);
   for (const t of tables) {
     const c = summary[t]?.c;
     if (c === undefined) continue;
-    if (phases.includes("swap")) rep.sql(["-- phase swap: prune off, then one transaction", `LOCK TABLE public.${t} IN ACCESS EXCLUSIVE MODE`, ...copybackSwapStatements(t, { c, s: summary[t].s, phase: "swapped" })]);
+    if (phases.includes("swap")) rep.sql(["-- phase swap: one transaction per table, which also pauses pruning", `LOCK TABLE public.${t} IN ACCESS EXCLUSIVE MODE`, ...copybackSwapStatements(t, { c, s: summary[t].s, phase: "swapped" })]);
     if (phases.includes("suffix")) rep.sql([`-- phase suffix (explorer stopped), newest first in batches of ${fmt(ctx.opts.batchBlocks)} blocks:`, copyBatchStatement(t, c, Math.max(summary[t].s, 0), Math.max(summary[t].s, 0) + ctx.opts.batchBlocks)]);
     if (phases.includes("rest")) rep.sql([`-- phase rest: [C, S) newest first, gated by explorer and DEX lag, then prune on`]);
     if (phases.includes("drop")) rep.sql([`DROP TABLE public.${tailName(t)}`]);
   }
-  if (!ctx.opts.write) {
+  if (!write) {
     rep.line("DRY RUN: nothing changed");
     return { code: 0, result: { summary } };
   }
 
   const timings = {};
-  // Phase 1: prune off, then one catalog-only transaction per table.
-  if (phases.includes("swap")) {
-    await db.query(`INSERT INTO meta (key, value) VALUES ('${META_PRUNE_ENABLED}', '0') ON CONFLICT (key) DO UPDATE SET value = excluded.value`);
-    rep.line("pruning paused (explorer:prune_enabled = 0)");
-    for (const t of tables) {
-      const existing = await readCopyback(db, t);
-      if (existing) {
-        rep.line(`${t}: already swapped back (phase ${existing.phase})`);
-        anySwapped = true;
-        continue;
-      }
-      const c = summary[t].c;
-      const rec = { c, s: summary[t].s, phase: "swapped", suffixNext: null, restNext: null, startedAt: Math.floor(ctx.nowMs() / 1000) };
-      let r;
-      try {
-        r = await lockedChange(db, rep, ctx, {
-          label: `copyback swap ${t}`,
-          lock: `LOCK TABLE public.${t} IN ACCESS EXCLUSIVE MODE`,
-          statementTimeout: "60s",
-          gate: writeGate(db, ctx, { window: false }),
-          recheck: async () => {
-            const f = await relFacts(db, t);
-            if (f.relkind !== "p") return `public.${t} is not partitioned`;
-            if (f.tail_oid != null) return `${tailName(t)} exists`;
-            const children = await readChildren(db, num(f.oid));
-            const legacy = children.find((ch) => ch.name === legacyName(t));
-            if (!legacy || legacy.pending || legacy.bound?.lo !== null || legacy.bound?.hi !== c) return `${legacyName(t)} is not attached at [MINVALUE, ${c})`;
-            if (children.some((ch) => ch.pending)) return "a child is detach-pending";
-            const n = num((await q(db, EXPLORER_SESSIONS_SQL, [[...EXPLORER_APP_NAMES]]))[0]?.n);
-            if (n > 0) return "an explorer session is connected";
-            return null;
-          },
-          statements: copybackSwapStatements(t, rec),
-        });
-      } catch (err) {
-        if (err instanceof RefusedError) {
-          rep.line(`REFUSED: ${err.message}`);
-          return { code: anySwapped ? 1 : 10, result: { timings } };
+  if (swapOrSuffix) {
+    let changed = false;
+    let mayHaveChanged = false;
+    const failed = [];
+    try {
+      // Phase 1: one catalog-only transaction per table, pruning paused inside it (back-3).
+      // The first table refused or not granted its lock ends the phase; the suffix of the
+      // tables already swapped back is still copied, so the explorer can restart.
+      if (phases.includes("swap")) {
+        for (const t of tables) {
+          const existing = await readCopyback(db, t);
+          if (existing) {
+            rep.line(`${t}: already swapped back (phase ${existing.phase})`);
+            continue;
+          }
+          const c = summary[t].c;
+          const rec = { c, s: summary[t].s, phase: "swapped", suffixNext: null, restNext: null, startedAt: Math.floor(ctx.nowMs() / 1000) };
+          let r;
+          try {
+            mayHaveChanged = true;
+            r = await lockedChange(db, rep, ctx, {
+              label: `copyback swap ${t}`,
+              lock: `LOCK TABLE public.${t} IN ACCESS EXCLUSIVE MODE`,
+              statementTimeout: "60s",
+              gate: writeGate(db, ctx, { window: "dump" }),
+              recheck: async () => {
+                const f = await relFacts(db, t);
+                if (f.relkind !== "p") return `public.${t} is not partitioned`;
+                if (f.tail_oid != null) return `${tailName(t)} exists`;
+                const children = await readChildren(db, num(f.oid));
+                const legacy = children.find((ch) => ch.name === legacyName(t));
+                if (!legacy || legacy.pending || legacy.bound?.lo !== null || legacy.bound?.hi !== c) return `${legacyName(t)} is not attached at [MINVALUE, ${c})`;
+                if (children.some((ch) => ch.pending)) return "a child is detach-pending";
+                const n = num((await q(db, EXPLORER_SESSIONS_SQL, [[...EXPLORER_APP_NAMES]]))[0]?.n);
+                if (n > 0) return "an explorer session is connected";
+                return null;
+              },
+              statements: copybackSwapStatements(t, rec),
+            });
+          } catch (err) {
+            if (!(err instanceof RefusedError)) throw err;
+            rep.line(`REFUSED: ${err.message}`);
+            failed.push(t);
+            break;
+          }
+          if (!r.done) {
+            rep.line(`FAILED: copyback swap ${t}: lock not granted in ${r.attempts} attempts; nothing changed for it`);
+            failed.push(t);
+            break;
+          }
+          changed = true;
+          timings[`${t}:swap`] = r;
+          rep.line(`${t}: swapped back (lock wait ${r.lockWaitMs} ms, held ${r.heldMs} ms): plain public.${t} is the legacy table again; rows >= ${fmt(c)} sit in ${tailName(t)}; pruning paused`);
         }
-        throw err;
       }
-      if (!r.done) {
-        rep.line(`FAILED: copyback swap ${t}: lock not granted in ${r.attempts} attempts; nothing changed for it`);
-        return { code: anySwapped ? 1 : 10, result: { timings } };
+      // Phase 2: rows >= S, explorer stopped.
+      if (phases.includes("suffix")) {
+        for (const t of tables) {
+          const rec = await readCopyback(db, t);
+          if (!rec) {
+            rep.line(`${t}: not swapped back; no suffix to copy`);
+            continue;
+          }
+          if (rec.phase !== "swapped") {
+            rep.line(`${t}: suffix already copied (phase ${rec.phase})`);
+            continue;
+          }
+          const ext = await extentOf(db, tailName(t), rec.c);
+          const hi = (ext.hi ?? rec.s - 1) + 1;
+          mayHaveChanged = true;
+          const r = await copyRange(db, rep, ctx, t, rec, { lo: rec.s, hi: Math.max(hi, rec.s), field: "suffixNext", gated: false });
+          rec.phase = "suffix";
+          rec.restNext = rec.s;
+          await writeCopyback(db, t, rec);
+          changed = true;
+          timings[`${t}:suffix`] = r;
+          rep.line(`${t}: suffix [${fmt(rec.s)}, ${fmt(hi)}) copied: ${fmt(r.rows)} rows in ${(r.ms / 1000).toFixed(1)} s`);
+        }
       }
-      anySwapped = true;
-      timings[`${t}:swap`] = r;
-      rep.line(`${t}: swapped back (lock wait ${r.lockWaitMs} ms, held ${r.heldMs} ms): plain public.${t} is the legacy table again; rows >= ${fmt(c)} sit in ${tailName(t)}`);
+    } catch (err) {
+      rep.line(`FAILED: ${err?.message ?? err}${err?.code ? ` (SQLSTATE ${err.code})` : ""}`);
+      return { code: await swapRunExit(db, rep, facts, { tables, mayHaveChanged, changed, failed: [...failed, "(error)"] }), result: { timings, summary } };
     }
-  }
-  // Phase 2: rows >= S, explorer stopped.
-  if (phases.includes("suffix")) {
-    for (const t of tables) {
-      const rec = await readCopyback(db, t);
-      if (!rec) throw new Error(`${t}: no copy-back record`);
-      if (rec.phase !== "swapped") {
-        rep.line(`${t}: suffix already copied (phase ${rec.phase})`);
-        continue;
-      }
-      const ext = await extentOf(db, tailName(t), rec.c);
-      const hi = (ext.hi ?? rec.s - 1) + 1;
-      const r = await copyRange(db, rep, ctx, t, rec, { lo: rec.s, hi: Math.max(hi, rec.s), field: "suffixNext", gated: false });
-      rec.phase = "suffix";
-      rec.restNext = rec.s;
-      await writeCopyback(db, t, rec);
-      timings[`${t}:suffix`] = r;
-      rep.line(`${t}: suffix [${fmt(rec.s)}, ${fmt(hi)}) copied: ${fmt(r.rows)} rows in ${(r.ms / 1000).toFixed(1)} s`);
-    }
+    const code = await swapRunExit(db, rep, facts, { tables, mayHaveChanged, changed, failed });
+    if (code !== 0) return { code, result: { timings, summary } };
   }
   // Phase 4: [C, S), newest first, gated; then prune on.
   if (phases.includes("rest")) {
+    let any = false;
     for (const t of tables) {
       const rec = await readCopyback(db, t);
-      if (!rec) throw new Error(`${t}: no copy-back record`);
+      if (!rec) {
+        rep.line(`${t}: not swapped back; nothing to copy`);
+        continue;
+      }
+      any = true;
       if (rec.phase === "copied" || rec.phase === "done") {
         rep.line(`${t}: rest already copied`);
         continue;
@@ -1919,18 +2288,24 @@ async function cmdCopyback(db, rep, ctx) {
       timings[`${t}:rest`] = r;
       rep.line(`${t}: rest [${fmt(rec.c)}, ${fmt(rec.s)}) copied: ${fmt(r.rows)} rows in ${(r.ms / 1000).toFixed(1)} s`);
     }
-    const others = (await q(db, `SELECT key, value FROM meta WHERE key LIKE $1`, [`${META_COPYBACK_PREFIX}%`])).map((x) => parseJson(x.value)).filter((x) => x && x.phase !== "copied" && x.phase !== "done");
-    if (others.length === 0) {
-      await db.query(`INSERT INTO meta (key, value) VALUES ('${META_PRUNE_ENABLED}', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value`);
-      rep.line("pruning resumed (explorer:prune_enabled = 1)");
-    } else rep.line(`pruning stays paused: ${others.length} copy-back(s) still copying`);
+    if (any) {
+      const others = Object.values(await readAllCopybacks(db)).filter((x) => x.phase !== "copied" && x.phase !== "done");
+      if (others.length === 0) {
+        await db.query(`INSERT INTO meta (key, value) VALUES ('${META_PRUNE_ENABLED}', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value`);
+        rep.line("pruning resumed (explorer:prune_enabled = 1)");
+      } else rep.line(`pruning stays paused: ${others.length} copy-back(s) still copying`);
+    } else rep.line("no table of this run is being copied back: nothing to copy, and the prune switch is left as it is");
   }
   // Drop the tail (12:00-20:00Z, no dump).
   if (phases.includes("drop")) {
     for (const t of tables) {
       const rec = await readCopyback(db, t);
-      if (!rec || (rec.phase !== "copied" && rec.phase !== "done")) throw new RefusedError(`${t}: rest not finished`);
       const exists = num((await q(db, `SELECT to_regclass($1)::oid::bigint AS o`, [`public.${tailName(t)}`]))[0]?.o) !== null;
+      if (!rec && !exists) {
+        rep.line(`${t}: no copy-back record and no ${tailName(t)}; nothing to drop`);
+        continue;
+      }
+      if (!rec || (rec.phase !== "copied" && rec.phase !== "done")) throw new RefusedError(`${t}: rest not finished`);
       if (exists) {
         const r = await lockedChange(db, rep, ctx, {
           label: `drop ${tailName(t)}`,

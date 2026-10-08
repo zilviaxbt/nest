@@ -6,7 +6,9 @@ import { pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { LEAF_INDEXES, LEAF_RELOPTIONS, leafCreationStatements } from "./repositories/explorer/partitionLayout";
-import { CONSUMER_WATERMARKS } from "../services/ExplorerPartitionManager";
+import { DEX_LIVE_LAG_RESUME_BLOCKS, DEX_LIVE_LAG_YIELD_BLOCKS } from "../indexer/dexLivePriority";
+import { META_EXPLORER_COPYBACK_PREFIX } from "../services/CopybackConsumerGate";
+import { CONSUMER_WATERMARKS, DUMP_WINDOW_UTC, HEAL_BAND_UTC } from "../services/ExplorerPartitionManager";
 import { EXPLORER_STORAGE_CAPABILITY, ROLE_ROSTER_STALE_MS } from "../monitoring/RoleRosterReporter";
 
 /**
@@ -76,6 +78,8 @@ function goodFacts(over: Record<string, unknown> = {}) {
     },
     schema: { checkout: "a".repeat(64), applied: "a".repeat(64), problems: [] },
     managerRecordAt: T0 - 120_000,
+    managerRecord: { enabled: true, lastError: null, lastPassAt: T0 - 120_000, updatedAt: T0 - 120_000 },
+    validateSessions: [] as Array<{ pid: number; app: string; state: string; secs: number; t: string }>,
     floors: { policy: { days: 7, txMult: 2 }, floors: { logs: 77_000_000, token_transfers: 77_000_000, native_transfers: 77_000_000, transactions: 71_000_000 }, cutoffs: {}, at: T0 / 1000 - 40 },
     pruneEnabled: true,
     lastDump: { status: "ok", finishedAt: "2026-10-08T02:39:00Z" },
@@ -115,6 +119,14 @@ describe("the script's mirrors match their sources", () => {
     expect(JSON.parse(JSON.stringify(m.CONSUMER_WATERMARKS))).toEqual(JSON.parse(JSON.stringify(CONSUMER_WATERMARKS)));
     expect(m.ROSTER_STALE_MS).toBe(ROLE_ROSTER_STALE_MS);
     expect(m.STORAGE_CAPABILITY).toBe(EXPLORER_STORAGE_CAPABILITY);
+  });
+
+  it("the DEX gate lines, the dump window, the heal band and the copy-back key are the app's (reviews cut-1, cut-5, book-9)", () => {
+    expect(m.DEX_LAG_PAUSE_BLOCKS).toBe(DEX_LIVE_LAG_YIELD_BLOCKS);
+    expect(m.DEX_LAG_RESUME_BLOCKS).toBe(DEX_LIVE_LAG_RESUME_BLOCKS);
+    expect({ ...m.DUMP_WINDOW_UTC }).toEqual({ ...DUMP_WINDOW_UTC });
+    expect({ ...m.HEAL_BAND_UTC }).toEqual({ ...HEAL_BAND_UTC });
+    expect(m.META_COPYBACK_PREFIX).toBe(META_EXPLORER_COPYBACK_PREFIX);
   });
 
   it("the schema fingerprint is PgDatabase.init's: sha256 over name, NUL, sql, NUL per file", () => {
@@ -204,6 +216,15 @@ describe("the gates (design §2.3, amendments A4, A6, A8)", () => {
     expect(m.checkWindow(Date.UTC(2026, 9, 8, 2, 0)).detail).toMatch(/dump window/);
   });
 
+  it("cut-5: a rollback runs at any hour outside the dump window and the 06:00-10:00Z band", () => {
+    const at = (h: number, min = 0) => m.checkRollbackWindow(Date.UTC(2026, 9, 8, h, min));
+    for (const [h, min] of [[20, 1], [23, 59], [0, 29], [5, 45], [10, 0], [12, 0], [19, 59]]) expect(at(h, min).ok).toBe(true);
+    expect(at(0, 30).detail).toMatch(/dump window/);
+    expect(at(5, 44).detail).toMatch(/dump window/);
+    expect(at(6, 0).detail).toMatch(/heal and snapshot band/);
+    expect(at(9, 59).detail).toMatch(/heal and snapshot band/);
+  });
+
   it("refuses while a pg_dump session exists", () => {
     expect(ids(m.commonGates(goodFacts({ dumpSessions: 1 }), opts(), T0, C))).toEqual(["dump"]);
   });
@@ -245,6 +266,17 @@ describe("the gates (design §2.3, amendments A4, A6, A8)", () => {
     expect(m.checkManager(goodFacts({ managerRecordAt: null }), T0).ok).toBe(false);
     expect(m.checkManager(goodFacts({ managerRecordAt: T0 - 10 * 60_000 - 1 }), T0).ok).toBe(false);
     expect(m.checkManager(goodFacts({ managerRecordAt: T0 - 10 * 60_000 }), T0).ok).toBe(true);
+  });
+
+  it("cut-3: a fresh record of a disabled manager, or one whose last pass failed, refuses", () => {
+    const rec = (over: Record<string, unknown>) => goodFacts({ managerRecord: { enabled: true, lastError: null, ...over } });
+    expect(m.checkManager(rec({ enabled: false }), T0)).toMatchObject({ ok: false, detail: expect.stringMatching(/disabled/) });
+    expect(m.checkManager(rec({ enabled: undefined }), T0).ok).toBe(false);
+    expect(m.checkManager(rec({ lastError: "logs: create-ahead failed: lock timeout" }), T0)).toMatchObject({ ok: false, detail: expect.stringMatching(/create-ahead failed/) });
+    expect(m.checkManager(goodFacts({ managerRecord: null }), T0).ok).toBe(false);
+    expect(m.checkManager(rec({}), T0)).toMatchObject({ ok: true, detail: expect.stringMatching(/enabled/) });
+    // It sits in the gates of constrain, validate and swap.
+    expect(ids(m.commonGates(rec({ enabled: false }), opts(), T0, C))).toEqual(["manager"]);
   });
 
   it("floors: fresh while pruning runs, frozen and accepted while the operator paused it, skipped with retention off", () => {
@@ -372,7 +404,11 @@ describe("statements", () => {
       "ALTER TABLE public.transactions RESET (autovacuum_vacuum_threshold, autovacuum_vacuum_insert_threshold)",
       "DELETE FROM meta WHERE key = 'explorer:partitioning:legacy:transactions'",
     ]);
-    expect(cb[6]).toMatch(/explorer:partitioning:copyback:transactions/);
+    // back-3: the prune switch is written inside the swap transaction, so a swap that never
+    // commits leaves it as it was.
+    expect(cb[6]).toBe("INSERT INTO meta (key, value) VALUES ('explorer:prune_enabled', '0') ON CONFLICT (key) DO UPDATE SET value = excluded.value");
+    expect(cb[7]).toMatch(/explorer:partitioning:copyback:transactions/);
+    expect(cb).toHaveLength(8);
   });
 
   it("A3: copy batches keep today's DO NOTHING; transactions replace only a stale legacy copy", () => {
@@ -389,14 +425,23 @@ describe("statements", () => {
     expect(() => m.copyBatchStatement("logs", C, 5, 5)).toThrow(/bad batch/);
   });
 
-  it("A3: S is the lowest live forward watermark at or above C; absent and stopped consumers are ignored", () => {
-    expect(m.suffixStart("transactions", C, { explorerRelBlock: C + 900, "explorer:nft_sales_block": C + 700 }, {}, C + 1_000).s).toBe(C + 700);
-    expect(m.suffixStart("transactions", C, { explorerRelBlock: C - 10 }, {}, C + 1_000).s).toBe(C);
-    const stopped = m.suffixStart("token_transfers", C, { explorerRelBlock: C + 900, "alerts:transfers_block": C + 5 }, { "alerts:transfers_block": 73 * 3600 }, C + 1_000);
-    expect(stopped.s).toBe(C + 900);
-    expect(stopped.ignored.join(" ")).toMatch(/alerts:transfers_block .*behind/);
+  it("A3: S is the lowest present forward watermark, at or above C; absent ones are left out", () => {
+    expect(m.suffixStart("transactions", C, { explorerRelBlock: C + 900, "explorer:nft_sales_block": C + 700 }, C + 1_000).s).toBe(C + 700);
+    expect(m.suffixStart("transactions", C, { explorerRelBlock: C - 10 }, C + 1_000).s).toBe(C);
+    const absent = m.suffixStart("token_transfers", C, { explorerRelBlock: C + 900 }, C + 1_000);
+    expect(absent.s).toBe(C + 900);
+    expect(absent.ignored).toEqual(["explorer:nft_sales_block absent", "alerts:transfers_block absent"]);
     // No consumer at all: nothing has to be copied before the explorer restarts.
-    expect(m.suffixStart("native_transfers", C, {}, {}, C + 1_000).s).toBe(C + 1_001);
+    expect(m.suffixStart("native_transfers", C, {}, C + 1_000).s).toBe(C + 1_001);
+  });
+
+  it("back-9: a watermark far behind the head still sets S, since a consumer catching up looks the same", () => {
+    // explorer:nft_sales_block 2 M blocks (about 80 h) behind the head and below C: every row >= C is suffix.
+    const r = m.suffixStart("logs", C, { "explorer:nft_sales_block": C - 2_000_000 }, C + 1_000_000);
+    expect(r.s).toBe(C);
+    expect(r.used).toEqual([["explorer:nft_sales_block", C - 2_000_000]]);
+    expect(r.ignored).toEqual([]);
+    expect(m.suffixStart("token_transfers", C, { explorerRelBlock: C + 900, "alerts:transfers_block": C + 5 }, C + 1_000).s).toBe(C + 5);
   });
 
   it("bounds and CHECK definitions parse the way Postgres prints them (relid-0 deparse)", () => {
@@ -424,13 +469,29 @@ describe("no secret is printed", () => {
 
 // ------------------------- whole runs over a fake catalog -------------------------
 
+interface FakeValidateSession {
+  pid: number;
+  app: string;
+  state: string;
+  secs: number;
+  t: string;
+}
+
 interface Scenario {
   tables: Record<string, { relkind: string | null; check?: { c: number; validated: boolean } | null; children?: Array<{ name: string; bound: string; pending?: boolean }>; tail?: boolean }>;
   meta: Record<string, string>;
   dumpSessions?: number;
-  explorerSessions?: number;
+  /** nest-explorer sessions: a number, or a function called on every read. */
+  explorerSessions?: number | (() => number);
   applied?: string | null;
   rowsAtOrAboveC?: boolean;
+  /** dex_meta lastProcessedBlock, read on every call (default HEAD + 20). */
+  dexLast?: () => number;
+  /** What pg_stat_activity shows running a VALIDATE of a cutover CHECK (default nothing). */
+  validateSessions?: () => FakeValidateSession[];
+  onCancel?: (pid: unknown) => void;
+  /** A pg-style error to throw for this statement, or nothing. */
+  fail?: (sql: string, params: unknown[]) => { code: string; message: string } | undefined;
   /** Awaited before every statement: lets a test make one take (fake) time. */
   onQuery?: (sql: string) => Promise<void> | void;
 }
@@ -444,7 +505,7 @@ function healthyScenario(): Scenario {
       explorerLastBlock: String(HEAD),
       "explorer:retention_floors": JSON.stringify({ policy: { days: 7, txMult: 2 }, cutoffs: {}, floors: { logs: 77_000_000, token_transfers: 77_000_000, native_transfers: 77_000_000, transactions: 71_000_000 }, at: Math.floor(now / 1000) - 30 }),
       "explorer:prune_enabled": "0",
-      "monitor:partitions:explorer": JSON.stringify({ updatedAt: now - 60_000 }),
+      "monitor:partitions:explorer": JSON.stringify({ enabled: true, lastError: null, lastPassAt: now - 60_000, updatedAt: now - 60_000 }),
       "monitor:roster:explorer": roster("explorer"),
       "monitor:roster:api": roster("api"),
       "monitor:roster:indexer": roster("indexer"),
@@ -453,17 +514,72 @@ function healthyScenario(): Scenario {
   };
 }
 
-/** A fake pg client: answers the script's catalog reads from `sc`, records every statement. */
+/**
+ * A fake pg client: answers the script's catalog reads from `sc`, records every
+ * statement, and keeps the meta table, with BEGIN / COMMIT / ROLLBACK applied to it.
+ */
 function fakeDb(sc: Scenario, fingerprint: string) {
   const statements: string[] = [];
+  const calls: Array<{ sql: string; params: unknown[] }> = [];
   let xid = 1_000_000;
   const oids: Record<string, number> = { logs: 11, token_transfers: 12, native_transfers: 13, transactions: 14 };
   const rows = (r: unknown[]) => ({ rows: r, rowCount: r.length });
+  let tx: Map<string, string | null> | null = null;
+  const setMeta = (k: string, v: string | null) => {
+    if (tx) tx.set(k, v);
+    else if (v === null) delete sc.meta[k];
+    else sc.meta[k] = v;
+  };
+  const unquote = (s: string) => s.replace(/''/g, "'");
+  const sessions = () => (typeof sc.explorerSessions === "function" ? sc.explorerSessions() : sc.explorerSessions ?? 4);
   const db = {
     statements,
+    calls,
     async query(sql: string, params: unknown[] = []) {
       statements.push(sql);
+      calls.push({ sql, params });
       await sc.onQuery?.(sql);
+      const err = sc.fail?.(sql, params);
+      if (err) throw Object.assign(new Error(err.message), { code: err.code });
+      if (sql === "BEGIN") {
+        tx = new Map();
+        return rows([]);
+      }
+      if (sql === "COMMIT") {
+        for (const [k, v] of tx ?? []) {
+          if (v === null) delete sc.meta[k];
+          else sc.meta[k] = v;
+        }
+        tx = null;
+        return rows([]);
+      }
+      if (sql === "ROLLBACK") {
+        tx = null;
+        return rows([]);
+      }
+      let mm = /^INSERT INTO meta \(key, value\) VALUES \('((?:[^']|'')*)', '((?:[^']|'')*)'\)/.exec(sql);
+      if (mm) {
+        setMeta(unquote(mm[1]), unquote(mm[2]));
+        return rows([]);
+      }
+      if (/^INSERT INTO meta \(key, value\) VALUES \(\$1, \$2\)/.test(sql)) {
+        setMeta(String(params[0]), String(params[1]));
+        return rows([]);
+      }
+      mm = /^DELETE FROM meta WHERE key = '((?:[^']|'')*)'$/.exec(sql);
+      if (mm) {
+        setMeta(unquote(mm[1]), null);
+        return rows([]);
+      }
+      if (/^DELETE FROM meta WHERE key = \$1/.test(sql)) {
+        setMeta(String(params[0]), null);
+        return rows([]);
+      }
+      if (/AS t\s+FROM pg_stat_activity/.test(sql)) return rows((sc.validateSessions?.() ?? []).map((s) => ({ ...s, pid: String(s.pid), secs: String(s.secs) })));
+      if (/pg_cancel_backend/.test(sql)) {
+        sc.onCancel?.(params[0]);
+        return rows([{ ok: true }]);
+      }
       if (/pg_snapshot_xmax/.test(sql)) return rows([{ x: String((xid += 25)) }]);
       if (/current_database\(\) AS db/.test(sql)) return rows([{ db: "nest", v: "16.15", fma: "200000000" }]);
       if (/FROM meta WHERE key = ANY/.test(sql)) {
@@ -471,10 +587,10 @@ function fakeDb(sc: Scenario, fingerprint: string) {
         return rows(keys.filter((k) => k in sc.meta).map((k) => ({ key: k, value: sc.meta[k] })));
       }
       if (/FROM meta WHERE key = \$1/.test(sql)) return rows((params[0] as string) in sc.meta ? [{ value: sc.meta[params[0] as string] }] : []);
-      if (/FROM dex_meta WHERE key = \$1/.test(sql)) return rows([{ value: String(HEAD + 20) }]);
+      if (/FROM dex_meta WHERE key = \$1/.test(sql)) return rows([{ value: String(sc.dexLast ? sc.dexLast() : HEAD + 20) }]);
       if (/max\(number\)/.test(sql)) return rows([{ n: String(HEAD) }]);
       if (/pg\\_dump/.test(sql)) return rows([{ n: sc.dumpSessions ?? 0 }]);
-      if (/application_name = ANY/.test(sql)) return rows([{ n: sc.explorerSessions ?? 4 }]);
+      if (/application_name = ANY/.test(sql)) return rows([{ n: sessions() }]);
       if (/AS legacy_oid/.test(sql)) {
         const names = params[0] as string[];
         return rows(
@@ -549,6 +665,34 @@ async function run(argv: string[], sc: Scenario, extra: Record<string, unknown> 
   return { code, out: out.join("\n"), err: err.join("\n"), db };
 }
 
+/** A clock that moves only when a sleep resolves (a macrotask later) or when `onQuery` moves it. */
+function steppedClock() {
+  const c = { now: 0 };
+  return {
+    c,
+    deps: {
+      monotonicMs: () => c.now,
+      nowMs: () => T0 + c.now,
+      sleep: (ms: number) =>
+        new Promise<void>((resolve) =>
+          setImmediate(() => {
+            c.now += ms;
+            resolve();
+          }),
+        ),
+    },
+  };
+}
+
+const ACT = /^(ALTER|BEGIN|LOCK|INSERT|DROP|CREATE|DELETE)/;
+const swappedTable = (c: number, t = "logs") => ({
+  relkind: "p",
+  children: [
+    { name: `${t}_legacy`, bound: `FOR VALUES FROM (MINVALUE) TO ('${c}')` },
+    { name: `${t}_p${String(c / W).padStart(4, "0")}`, bound: `FOR VALUES FROM ('${c}') TO ('${c + W}')` },
+  ],
+});
+
 describe("dry runs through main() over a fake catalog", () => {
   it("constrain --table all prints the four statements, changes nothing, and exits 0", async () => {
     const sc = healthyScenario();
@@ -559,7 +703,7 @@ describe("dry runs through main() over a fake catalog", () => {
       expect(r.out).toContain(`ALTER TABLE public.${t} ADD CONSTRAINT ${t}_legacy_range CHECK (block_number < 84000000) NOT VALID;`);
     }
     expect(r.out).toMatch(/DRY RUN: 4 statement\(s\) would run/);
-    expect(r.db.statements.filter((s) => /^(ALTER|BEGIN|LOCK|INSERT|DROP|CREATE)/.test(s))).toEqual([]);
+    expect(r.db.statements.filter((s) => ACT.test(s))).toEqual([]);
     expect(r.out).not.toMatch(/pw-not-printed-123/);
   });
 
@@ -570,6 +714,16 @@ describe("dry runs through main() over a fake catalog", () => {
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/FAIL {2}roster +api: stale/);
     expect(r.out).toMatch(/REFUSED: .*roster/);
+  });
+
+  it("cut-3: a disabled manager refuses constrain, and status says DISABLED", async () => {
+    const sc = healthyScenario();
+    sc.meta["monitor:partitions:explorer"] = JSON.stringify({ enabled: false, lastError: null, lastPassAt: T0 - 60_000, updatedAt: T0 - 60_000 });
+    const r = await run(["constrain", "--table", "all", "--cutover", String(C), "--free-gb", "900", "--env", "/nonexistent"], sc);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/FAIL {2}manager +the partition manager is disabled/);
+    const st = await run(["status", "--env", "/nonexistent"], sc);
+    expect(st.out).toMatch(/manager record 60 s old, DISABLED/);
   });
 
   it("refuses inside the dump window and while pg_dump runs", async () => {
@@ -609,39 +763,10 @@ describe("dry runs through main() over a fake catalog", () => {
     expect(bad.out).toMatch(/native_transfers_legacy_range is NOT VALID/);
   });
 
-  it("validate --write times the VALIDATE statement itself, not the lag watcher's poll interval", async () => {
-    const sc = healthyScenario();
-    sc.tables.logs.check = { c: C, validated: false };
-    // A clock that moves only when a sleep resolves (a macrotask later) or when VALIDATE "scans".
-    let clock = 0;
-    sc.onQuery = (sql) => {
-      if (/VALIDATE CONSTRAINT/.test(sql)) clock += 1_234;
-    };
-    const r = await run(["validate", "--table", "logs", "--free-gb", "900", "--env", "/nonexistent", "--write", "--json"], sc, {
-      monotonicMs: () => clock,
-      nowMs: () => T0 + clock,
-      sleep: (ms: number) =>
-        new Promise<void>((resolve) =>
-          setImmediate(() => {
-            clock += ms;
-            resolve();
-          }),
-        ),
-    });
-    expect(r.code).toBe(0);
-    const doc = JSON.parse(r.out);
-    expect(doc.result.timings.logs).toMatchObject({ ms: 1_234, attempts: 1 });
-    // The watcher sleeps in 500 ms slices: once VALIDATE returns, at most one slice is still owed.
-    expect(doc.result.timings.logs.totalMs).toBeLessThanOrEqual(1_234 + 500);
-    const v = r.db.statements.indexOf("ALTER TABLE public.logs VALIDATE CONSTRAINT logs_legacy_range");
-    expect(r.db.statements.slice(v - 2, v)).toEqual(["SET lock_timeout = '30s'", "SET statement_timeout = '3h'"]);
-    expect(r.db.statements.slice(v + 1)).toEqual(expect.arrayContaining(["RESET lock_timeout", "RESET statement_timeout"]));
-  });
-
   it("abort is state-aware: drop the CHECK on a plain table, reverse a swap before C, refuse after C", async () => {
     const sc = healthyScenario();
     sc.tables.logs.check = { c: C, validated: false };
-    sc.tables.native_transfers = { relkind: "p", children: [{ name: "native_transfers_legacy", bound: "FOR VALUES FROM (MINVALUE) TO ('84000000')" }, { name: "native_transfers_p0084", bound: "FOR VALUES FROM ('84000000') TO ('85000000')" }] };
+    sc.tables.native_transfers = swappedTable(C, "native_transfers");
     const r = await run(["abort", "--table", "logs,native_transfers", "--env", "/nonexistent"], sc);
     expect(r.out).toContain("ALTER TABLE ONLY public.logs DROP CONSTRAINT IF EXISTS logs_legacy_range;");
     expect(r.out).toContain("ALTER TABLE public.native_transfers DETACH PARTITION public.native_transfers_legacy;");
@@ -653,23 +778,291 @@ describe("dry runs through main() over a fake catalog", () => {
     expect(late.out).toMatch(/use copyback/);
   });
 
-  it("copyback without --phase is a report: it always exits 0 and never writes", async () => {
+  it("cut-5: abort reverses a swap at 20:01Z, the evening after a 19:59Z swap, and refuses in the dump window and the heal band", async () => {
     const sc = healthyScenario();
-    sc.tables.logs = { relkind: "p", children: [{ name: "logs_legacy", bound: "FOR VALUES FROM (MINVALUE) TO ('82000000')" }, { name: "logs_p0082", bound: "FOR VALUES FROM ('82000000') TO ('83000000')" }] };
+    sc.tables.native_transfers = swappedTable(C, "native_transfers");
+    const at = (h: number, min: number) => ({ nowMs: () => Date.UTC(2026, 9, 8, h, min) });
+    const dry = await run(["abort", "--table", "native_transfers", "--env", "/nonexistent"], sc, at(20, 1));
+    expect(dry.code).toBe(0);
+    expect(dry.out).toMatch(/PASS {2}window +20:01Z is outside 00:30-05:45Z and 06:00-10:00Z/);
+    expect(dry.out).toContain("ALTER TABLE public.native_transfers DETACH PARTITION public.native_transfers_legacy;");
+    const wrote = await run(["abort", "--table", "native_transfers", "--env", "/nonexistent", "--write"], sc, at(20, 1));
+    expect(wrote.code).toBe(0);
+    expect(wrote.db.statements).toContain("LOCK TABLE public.native_transfers IN ACCESS EXCLUSIVE MODE");
+    expect(wrote.db.statements).toContain("ALTER TABLE public.native_transfers DETACH PARTITION public.native_transfers_legacy");
+    expect(wrote.out).toMatch(/aborted native_transfers: reverse-swapped/);
+    for (const [h, min, why] of [[2, 0, /dump window/], [7, 30, /heal and snapshot band/]] as const) {
+      const r = await run(["abort", "--table", "native_transfers", "--env", "/nonexistent", "--write"], sc, at(h, min));
+      expect(r.code).toBe(1);
+      expect(r.out).toMatch(why);
+      expect(r.db.statements.filter((s) => ACT.test(s))).toEqual([]);
+    }
+  });
+
+  it("cut-2: abort refuses at once while a VALIDATE of the table runs, before any ACCESS EXCLUSIVE request", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs.check = { c: C, validated: false };
+    const session = { pid: 4242, app: "nest-explorer-cutover", state: "active", secs: 1_800, t: "logs" };
+    sc.validateSessions = () => [session];
+    const r = await run(["abort", "--table", "logs", "--env", "/nonexistent", "--write"], sc);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/FAIL {2}logs:validate +a VALIDATE of logs_legacy_range is running: pid 4242 \(nest-explorer-cutover, active, 1,800 s\); stop it first: validate --table logs --cancel --write/);
+    expect(r.db.statements.filter((s) => ACT.test(s))).toEqual([]);
+    // One that starts after the preconditions passed is caught before the lock attempt.
+    let reads = 0;
+    sc.validateSessions = () => (reads++ === 0 ? [] : [session]);
+    const late = await run(["abort", "--table", "logs", "--env", "/nonexistent", "--write"], sc);
+    expect(late.code).toBe(1);
+    expect(late.out).toMatch(/REFUSED: abort logs: a VALIDATE of logs_legacy_range is running/);
+    expect(late.db.statements.filter((s) => /^LOCK/.test(s))).toEqual([]);
+  });
+
+  it("validate --write times the VALIDATE statement itself, not the lag watcher's poll interval", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs.check = { c: C, validated: false };
+    const clock = steppedClock();
+    sc.onQuery = (sql) => {
+      if (/VALIDATE CONSTRAINT/.test(sql)) clock.c.now += 1_234;
+    };
+    const r = await run(["validate", "--table", "logs", "--free-gb", "900", "--env", "/nonexistent", "--write", "--json"], sc, clock.deps);
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.out);
+    expect(doc.result.timings.logs).toMatchObject({ ms: 1_234, attempts: 1 });
+    // The watcher sleeps in 500 ms slices: once VALIDATE returns, at most one slice is still owed.
+    expect(doc.result.timings.logs.totalMs).toBeLessThanOrEqual(1_234 + 500);
+    const v = r.db.statements.indexOf("ALTER TABLE public.logs VALIDATE CONSTRAINT logs_legacy_range");
+    expect(r.db.statements.slice(v - 2, v)).toEqual(["SET lock_timeout = '30s'", "SET statement_timeout = '3h'"]);
+    expect(r.db.statements.slice(v + 1)).toEqual(expect.arrayContaining(["RESET lock_timeout", "RESET statement_timeout"]));
+  });
+
+  it("cut-2: the VALIDATE session ends its scan if the script dies (client_connection_check_interval), and runs on where the platform refuses it", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs.check = { c: C, validated: false };
+    const ok = await run(["validate", "--table", "logs", "--free-gb", "900", "--env", "/nonexistent", "--write"], sc, steppedClock().deps);
+    expect(ok.code).toBe(0);
+    const set = ok.db.statements.indexOf("SET client_connection_check_interval = '10s'");
+    expect(set).toBeGreaterThanOrEqual(0);
+    expect(set).toBeLessThan(ok.db.statements.indexOf("ALTER TABLE public.logs VALIDATE CONSTRAINT logs_legacy_range"));
+    expect(ok.out).toMatch(/client_connection_check_interval = 10s: should this script die, the server ends its scan/);
+    sc.fail = (sql) => (/client_connection_check_interval/.test(sql) ? { code: "22023", message: "client_connection_check_interval must be set to 0 on this platform" } : undefined);
+    const win = await run(["validate", "--table", "logs", "--free-gb", "900", "--env", "/nonexistent", "--write"], sc, steppedClock().deps);
+    expect(win.code).toBe(0);
+    expect(win.out).toMatch(/rejects client_connection_check_interval \(22023\)/);
+    expect(win.db.statements).toContain("ALTER TABLE public.logs VALIDATE CONSTRAINT logs_legacy_range");
+  });
+
+  it("cut-2: a VALIDATE cancelled from outside ends the run with its CHECK NOT VALID; the next table is not started", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs.check = { c: C, validated: false };
+    sc.tables.transactions.check = { c: C, validated: false };
+    sc.fail = (sql) => (sql === "ALTER TABLE public.logs VALIDATE CONSTRAINT logs_legacy_range" ? { code: "57014", message: "canceling statement due to user request" } : undefined);
+    const r = await run(["validate", "--table", "logs,transactions", "--free-gb", "900", "--env", "/nonexistent", "--write"], sc, steppedClock().deps);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/cancelled logs: canceling statement due to user request; logs_legacy_range stays NOT VALID/);
+    expect(r.db.statements).not.toContain("ALTER TABLE public.transactions VALIDATE CONSTRAINT transactions_legacy_range");
+  });
+
+  it("cut-2: validate --cancel stops this script's running VALIDATE, and only that one", async () => {
+    const sc = healthyScenario();
+    let cancelled = false;
+    sc.validateSessions = () =>
+      cancelled
+        ? []
+        : [
+            { pid: 4242, app: "nest-explorer-cutover", state: "active", secs: 1_200, t: "logs" },
+            { pid: 5151, app: "psql", state: "active", secs: 30, t: "transactions" },
+          ];
+    sc.onCancel = () => {
+      cancelled = true;
+    };
+    const dry = await run(["validate", "--table", "all", "--cancel", "--env", "/nonexistent"], sc);
+    expect(dry.code).toBe(0);
+    expect(dry.out).toMatch(/logs: VALIDATE pid 4242 \(nest-explorer-cutover, active, 1,200 s\)/);
+    expect(dry.out).toMatch(/transactions: VALIDATE pid 5151 \(psql, active, 30 s\): not an active session of this script, left alone/);
+    expect(dry.out).toMatch(/DRY RUN: 1 VALIDATE\(s\) would be cancelled/);
+    expect(dry.db.statements.filter((s) => /pg_cancel_backend/.test(s))).toEqual([]);
+    const wrote = await run(["validate", "--table", "all", "--cancel", "--env", "/nonexistent", "--write"], sc);
+    expect(wrote.code).toBe(0);
+    expect(wrote.db.calls.filter((x) => /pg_cancel_backend/.test(x.sql)).map((x) => x.params)).toEqual([[4242]]);
+    expect(wrote.out).toMatch(/cancelled 1 VALIDATE\(s\): logs_legacy_range stay NOT VALID/);
+    // Nothing running: nothing to do.
+    const none = await run(["validate", "--table", "logs", "--cancel", "--env", "/nonexistent", "--write"], sc);
+    expect(none.code).toBe(0);
+    expect(none.out).toMatch(/no VALIDATE of logs_legacy_range is running/);
+  });
+
+  it("cut-2: validate refuses a table whose VALIDATE already runs, and one whose swap margin is gone", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs.check = { c: C, validated: false };
+    sc.validateSessions = () => [{ pid: 4242, app: "nest-explorer-cutover", state: "active", secs: 5, t: "logs" }];
+    const twice = await run(["validate", "--table", "logs", "--free-gb", "900", "--env", "/nonexistent"], sc);
+    expect(twice.code).toBe(1);
+    expect(twice.out).toMatch(/FAIL {2}logs:validate +a VALIDATE of logs_legacy_range is already running/);
+    sc.validateSessions = undefined;
+    sc.tables.logs.check = { c: HEAD + 150_000, validated: false };
+    const close = await run(["validate", "--table", "logs", "--free-gb", "900", "--env", "/nonexistent"], sc);
+    expect(close.code).toBe(1);
+    expect(close.out).toMatch(/FAIL {2}logs:margin +C - explorerLastBlock = 150,000 < 200,000/);
+  });
+
+  it("cut-1: each table's VALIDATE waits for the DEX live tail, on the app's sticky 500 / 350 lines", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs.check = { c: C, validated: false };
+    // The chain head is HEAD + 100. gatherFacts reads lag 80; then the tail falls 1,100 behind,
+    // recovers to 400 (inside the sticky band: the gate stays closed), and then to 50.
+    const lags = [80, 1_100, 1_100, 400, 400, 50];
+    let read = 0;
+    sc.dexLast = () => HEAD + 100 - (lags[Math.min(read++, lags.length - 1)] ?? 50);
+    const r = await run(["validate", "--table", "logs", "--free-gb", "900", "--env", "/nonexistent", "--write"], sc, steppedClock().deps);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/validate logs: waiting \(DEX live tail lag 1,100: its gate closed above 500 and reopens at <= 350\)/);
+    expect(r.out).toMatch(/validate logs: waiting \(DEX live tail lag 400: /);
+    expect(r.out.match(/validate logs: waiting \(DEX/g)).toHaveLength(4);
+    expect(read).toBe(6);
+    // The VALIDATE came after the last DEX read.
+    const lastDex = r.db.statements.map((s, i) => (/FROM dex_meta/.test(s) ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+    expect(r.db.statements.indexOf("ALTER TABLE public.logs VALIDATE CONSTRAINT logs_legacy_range")).toBeGreaterThan(lastDex);
+  });
+
+  it("copyback without --phase is a report: it always exits 0, never writes, and prints the PLAN the act pastes take", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs = swappedTable(82_000_000);
     const r = await run(["copyback", "--table", "logs", "--env", "/nonexistent"], sc);
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/S = /);
     expect(r.out).toMatch(/REPORT ONLY/);
     expect(r.out).toMatch(/would refuse now: .*nest-explorer session/);
-    expect(r.db.statements.filter((s) => /^(ALTER|BEGIN|LOCK|INSERT|DROP|CREATE)/.test(s))).toEqual([]);
+    expect(r.out).toMatch(/^PLAN=logs@82000000$/m);
+    expect(r.db.statements.filter((s) => ACT.test(s))).toEqual([]);
   });
 
-  it("copyback --phase swap refuses with exit 10 while the explorer is connected", async () => {
+  it("book-1: the plan carries the tables, and an act refuses a plan whose C is not the table's", async () => {
+    expect(m.parsePlan("transactions@84000000,logs@84000000")).toEqual([
+      { t: "transactions", c: 84_000_000 },
+      { t: "logs", c: 84_000_000 },
+    ]);
+    expect(m.formatPlan(m.parsePlan("transactions@84000000,logs@84000000"))).toBe("transactions@84000000,logs@84000000");
+    expect(m.parseArgs(["copyback", "--plan", "logs@84000000,transactions@84000000"]).tables).toEqual(["transactions", "logs"]);
+    expect(() => m.parseArgs(["copyback", "--plan", "logs@84000000", "--table", "logs"])).toThrow(/drop --table/);
+    expect(() => m.parseArgs(["copyback", "--plan", "__SET_ME__"])).toThrow(/--plan must look like/);
+    expect(() => m.parseArgs(["copyback", "--plan", "logs@84000000,logs@84000000"])).toThrow(/twice/);
+    expect(() => m.parseArgs(["copyback", "--plan", "blocks@84000000"])).toThrow(/unknown table/);
+    expect(() => m.parseArgs(["abort", "--plan", "logs@84000000"])).toThrow(/copyback option/);
     const sc = healthyScenario();
-    sc.tables.logs = { relkind: "p", children: [{ name: "logs_legacy", bound: "FOR VALUES FROM (MINVALUE) TO ('82000000')" }] };
-    const r = await run(["copyback", "--table", "logs", "--phase", "swap,suffix", "--env", "/nonexistent"], sc);
+    sc.tables.logs = swappedTable(82_000_000);
+    sc.explorerSessions = 0;
+    const wrong = await run(["copyback", "--plan", "logs@83000000", "--phase", "swap,suffix", "--env", "/nonexistent"], sc);
+    expect(wrong.code).toBe(1);
+    expect(wrong.out).toMatch(/FAIL {2}logs:plan +the plan says C=83,000,000, the table's C is 82,000,000/);
+    const right = await run(["copyback", "--plan", "logs@82000000", "--phase", "swap,suffix", "--env", "/nonexistent"], sc);
+    expect(right.code).toBe(0);
+    expect(right.out).toMatch(/PASS {2}logs:plan/);
+  });
+
+  it("book-2: the pre-stop dry run passes while the explorer still runs; --write waits for the stop's sessions to end", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs = swappedTable(82_000_000);
+    // The pre-stop check, the explorer still connected: everything else is checked, and it passes.
+    const pre = await run(["copyback", "--table", "logs", "--phase", "swap,suffix", "--env", "/nonexistent"], sc);
+    expect(pre.code).toBe(0);
+    expect(pre.out).toMatch(/SKIP {2}explorer-stopped +4 nest-explorer session\(s\) now: --write needs none/);
+    // pm2 stop has just returned: two sessions linger for two more reads, then end.
+    let reads = 0;
+    sc.explorerSessions = () => (reads++ < 3 ? 2 : 0);
+    const r = await run(["copyback", "--table", "logs", "--phase", "swap,suffix", "--write", "--env", "/nonexistent"], sc);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/PASS {2}explorer-stopped +the nest-explorer sessions ended/);
+    expect(JSON.parse(sc.meta["explorer:partitioning:copyback:logs"])).toMatchObject({ c: 82_000_000, phase: "suffix" });
+    // Sessions that never end: refused after the wait, nothing changed, exit 10.
+    const sc2 = healthyScenario();
+    sc2.tables.logs = swappedTable(82_000_000);
+    const stuck = await run(["copyback", "--table", "logs", "--phase", "swap,suffix", "--write", "--env", "/nonexistent"], sc2);
+    expect(stuck.code).toBe(10);
+    expect(stuck.out).toMatch(/FAIL {2}explorer-stopped +4 nest-explorer session\(s\) still connected after 60 s/);
+    expect(stuck.db.statements.filter((s) => ACT.test(s))).toEqual([]);
+  });
+
+  it("back-3: a copy-back whose first swap is not granted its lock exits 10 with the prune switch untouched", async () => {
+    const sc = healthyScenario();
+    sc.meta["explorer:prune_enabled"] = "1";
+    sc.tables.logs = swappedTable(82_000_000);
+    sc.explorerSessions = 0;
+    sc.fail = (sql) => (sql === "LOCK TABLE public.logs IN ACCESS EXCLUSIVE MODE" ? { code: "55P03", message: "canceling statement due to lock timeout" } : undefined);
+    const r = await run(["copyback", "--table", "logs", "--phase", "swap,suffix", "--write", "--attempts", "2", "--retry-sec", "0", "--env", "/nonexistent"], sc);
     expect(r.code).toBe(10);
-    expect(r.out).toMatch(/FAIL {2}explorer-stopped/);
+    expect(r.out).toMatch(/lock not granted in 2 attempts; nothing changed for it/);
+    expect(sc.meta["explorer:prune_enabled"]).toBe("1");
+    expect(r.db.statements.filter((s) => /prune_enabled/.test(s) && /^INSERT/.test(s))).toEqual([]);
+    expect(sc.meta["explorer:partitioning:copyback:logs"]).toBeUndefined();
+  });
+
+  it("book-2: exit 11 while a table is swapped back with its suffix not copied, with the command that resumes", async () => {
+    const sc = healthyScenario();
+    sc.tables.logs = swappedTable(82_000_000);
+    sc.explorerSessions = 0;
+    const r = await run(["copyback", "--table", "logs", "--phase", "swap", "--write", "--env", "/nonexistent"], sc);
+    expect(r.code).toBe(11);
+    expect(r.out).toMatch(/EXPLORER MUST STAY STOPPED: logs is swapped back and the suffix is not copied yet/);
+    expect(r.out).toContain("copyback --plan logs@82000000 --phase suffix --write");
+    expect(JSON.parse(sc.meta["explorer:partitioning:copyback:logs"])).toMatchObject({ phase: "swapped" });
+    expect(sc.meta["explorer:prune_enabled"]).toBe("0");
+    // A later run refused before it does anything still exits 11: the state, not the run, decides.
+    sc.tables.logs = { relkind: "r", tail: true };
+    sc.dumpSessions = 1;
+    const refused = await run(["copyback", "--table", "logs", "--phase", "swap,suffix", "--write", "--env", "/nonexistent"], sc);
+    expect(refused.code).toBe(11);
+    expect(refused.db.statements.filter((s) => ACT.test(s))).toEqual([]);
+    // The resume copies the suffix and exits 0.
+    sc.dumpSessions = 0;
+    const resumed = await run(["copyback", "--table", "logs", "--phase", "swap,suffix", "--write", "--env", "/nonexistent"], sc);
+    expect(resumed.code).toBe(0);
+    expect(resumed.out).toMatch(/logs: already swapped back \(phase swapped\)/);
+    expect(JSON.parse(sc.meta["explorer:partitioning:copyback:logs"])).toMatchObject({ phase: "suffix" });
+  });
+
+  it("book-2: the resume line repeats the PLAN as F1 printed it, transactions first", async () => {
+    const sc = healthyScenario();
+    sc.tables.transactions = swappedTable(82_000_000, "transactions");
+    sc.tables.logs = swappedTable(82_000_000);
+    sc.explorerSessions = 0;
+    const report = await run(["copyback", "--table", "logs,transactions", "--env", "/nonexistent"], sc);
+    const plan = report.out.split("\n").find((l) => l.startsWith("PLAN="))!.slice("PLAN=".length);
+    expect(plan).toBe("transactions@82000000,logs@82000000");
+    const r = await run(["copyback", "--plan", plan, "--phase", "swap", "--write", "--env", "/nonexistent"], sc);
+    expect(r.code).toBe(11);
+    expect(r.out).toContain(`copyback --plan ${plan} --phase suffix --write`);
+  });
+
+  it("book-2: when a later table's lock is refused, the earlier table's suffix is still copied and the explorer may restart (exit 1)", async () => {
+    const sc = healthyScenario();
+    sc.tables.transactions = swappedTable(82_000_000, "transactions");
+    sc.tables.logs = swappedTable(82_000_000);
+    sc.explorerSessions = 0;
+    sc.fail = (sql) => (sql === "LOCK TABLE public.logs IN ACCESS EXCLUSIVE MODE" ? { code: "55P03", message: "canceling statement due to lock timeout" } : undefined);
+    const r = await run(["copyback", "--table", "transactions,logs", "--phase", "swap,suffix", "--write", "--attempts", "2", "--retry-sec", "0", "--env", "/nonexistent"], sc);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/transactions: suffix \[/);
+    expect(r.out).toMatch(/logs: not swapped back; no suffix to copy/);
+    expect(r.out).toMatch(/no table is left swapped back without its suffix: the explorer may restart. Not rolled back: logs/);
+    expect(JSON.parse(sc.meta["explorer:partitioning:copyback:transactions"])).toMatchObject({ phase: "suffix" });
+    // The rest phase with the same plan copies transactions and skips logs, and resumes pruning.
+    sc.fail = undefined;
+    sc.tables.transactions = { relkind: "r", tail: true };
+    const rest = await run(["copyback", "--plan", "transactions@82000000,logs@82000000", "--phase", "rest", "--write", "--env", "/nonexistent"], sc);
+    expect(rest.code).toBe(0);
+    expect(rest.out).toMatch(/logs: not swapped back; nothing to copy/);
+    expect(rest.out).toMatch(/pruning resumed/);
+    expect(JSON.parse(sc.meta["explorer:partitioning:copyback:transactions"])).toMatchObject({ phase: "copied" });
+  });
+
+  it("book-2: the rest phase of a run that changed nothing leaves the prune switch alone", async () => {
+    const sc = healthyScenario();
+    sc.meta["explorer:prune_enabled"] = "0";
+    sc.tables.logs = swappedTable(82_000_000);
+    const r = await run(["copyback", "--plan", "logs@82000000", "--phase", "rest", "--write", "--env", "/nonexistent"], sc);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/nothing to copy, and the prune switch is left as it is/);
+    expect(r.db.statements.filter((s) => /prune_enabled/.test(s) && /^INSERT/.test(s))).toEqual([]);
   });
 
   it("plan prints C, the existing CHECKs and the A6 disk gate", async () => {

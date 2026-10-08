@@ -22,12 +22,17 @@
  * (scripts/rehearsal/today-history-tables.sql, then the real boot DDL) by
  * letting the real explorer ingest 2.5 days of chain; clone it into the
  * cutover and control stores; status -> plan -> prune off -> constrain ->
- * validate (dumps running) -> an abort of a validated table and its redo ->
+ * validate (dumps running) -> an abort of a validated table and its redo,
+ * whose first VALIDATE is held on a lock while abort refuses at once and
+ * validate --cancel stops it (review cut-2) ->
  * swap of each table with the between-table checks -> an abort of a swapped
- * table with the explorer and AddressBackfiller live, and its redo -> prune
+ * table with the explorer and AddressBackfiller live, and its redo, whose
+ * VALIDATE waits for a stalled DEX live tail (review cut-1) -> prune
  * on -> manager create-ahead during a dump -> the head crosses C -> a
- * copy-back of transactions and native_transfers after C (moved transaction,
- * a row the restarted explorer wrote, background copy under read load) ->
+ * copy-back of transactions and native_transfers after C through the
+ * report's PLAN (moved transaction, a swap left without its suffix (exit 11)
+ * while an explorer restarted early holds its forward consumers (review
+ * book-9), a row the restarted explorer wrote, background copy under read load) ->
  * a clock jump past retention and the manager's retirement of the legacy
  * leaves of logs and token_transfers -> row-level comparison with the
  * control store. With --old-build, a pre-PR-1 api and indexer also run
@@ -369,6 +374,10 @@ async function cutover(args, { label, dumpGate = true, expectCode } = {}) {
     log(`unexpected exit ${r.code}; last lines:\n${(doc.lines ?? []).slice(-15).join("\n")}\n${r.err}`);
   }
   return step;
+}
+/** cutover(), started now and awaited later. */
+function cutoverAsync(args, opts) {
+  return cutover(args, opts);
 }
 
 // ---------------------------------- monitors --------------------------------
@@ -925,6 +934,7 @@ async function cutoverDay() {
   report.Clogs = C2;
   const redo = await cutover(["constrain", "--table", "logs", "--cutover", String(C2), ...common, "--write"], { label: "redo constrain logs" });
   check("re-constrain logs with a fresh C", redo.code === 0, { C2 });
+  await stopValidate(common);
   const reval = await cutover(["validate", "--table", "logs", "--write", ...common], { label: "redo validate logs", dumpGate: "start" });
   check("re-validate logs", reval.code === 0);
   dumps.enabled = false;
@@ -960,7 +970,7 @@ async function cutoverDay() {
   cOf.token_transfers = C3;
   report.Ctt = C3;
   check("re-constrain token_transfers", (await cutover(["constrain", "--table", "token_transfers", "--cutover", String(C3), ...common, "--write"], { label: "redo constrain tt" })).code === 0);
-  check("re-validate token_transfers", (await cutover(["validate", "--table", "token_transfers", "--write", ...common], { label: "redo validate tt", dumpGate: "start" })).code === 0);
+  await validateBehindDexStall(common);
   for (const t of ["token_transfers", "transactions"]) {
     const sw = await swapMeasured(t, cOf[t], common);
     check(`${t}: swap --write`, sw.code === 0, sw.result?.swap);
@@ -1019,6 +1029,83 @@ async function injectGap(a, b) {
   }
   log(`healer gap [${from}, ${to}] injected in both stores`);
   return { from, to };
+}
+
+/**
+ * Review cut-2: a VALIDATE mid-scan holds SHARE UPDATE EXCLUSIVE on its table for up to an
+ * hour on the box. Here a harness session holds that lock on logs, so logs' VALIDATE waits on
+ * it the same way (5 x 30 s). Meanwhile abort must refuse at once, with no ACCESS EXCLUSIVE
+ * request queued (each would stall the table's readers for 4 s), and validate --cancel must
+ * end the VALIDATE: the running validate reports it and the CHECK stays NOT VALID.
+ */
+async function stopValidate(common) {
+  phase("B-stop");
+  await dumps.hold();
+  const holder = await client(DB.cut, "rehearsal-sue-holder");
+  const probe = await client(DB.cut);
+  try {
+    await holder.query("BEGIN");
+    await holder.query("LOCK TABLE public.logs IN SHARE UPDATE EXCLUSIVE MODE");
+    const running = cutoverAsync(["validate", "--table", "logs", "--write", ...common], { label: "B validate logs (to be cancelled)", dumpGate: false });
+    const seen = await waitFor(
+      "logs' VALIDATE waiting on the held lock",
+      async () =>
+        (await one(probe, `SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = 'nest-explorer-cutover' AND state = 'active' AND query LIKE '%VALIDATE CONSTRAINT logs_legacy_range%'`)).n > 0,
+      { timeoutMs: 600_000, everyMs: 250 },
+    );
+    check("cut-2: logs' VALIDATE is running (waiting on the held SHARE UPDATE EXCLUSIVE)", !!seen);
+    const t = Date.now();
+    const ab = await cutover(["abort", "--table", "logs", "--write"], { label: "E abort logs while its VALIDATE runs (refused)", dumpGate: false });
+    const abMs = Date.now() - t;
+    await sleep(300);
+    const ael = [...sampler.waits.values()].filter((w) => w.phase === "B-stop" && w.app === "nest-explorer-cutover" && w.mode === "AccessExclusiveLock");
+    check(
+      "cut-2: abort refuses at once while a VALIDATE runs, and queues no ACCESS EXCLUSIVE request",
+      ab.code === 1 && /logs:validate/.test(ab.lines.join("\n")) && abMs < 15_000 && ael.length === 0,
+      { exit: ab.code, ms: abMs, aelWaits: ael.length },
+    );
+    const dry = await cutover(["validate", "--table", "logs", "--cancel"], { label: "B-stop dry run", dumpGate: false });
+    check("cut-2: validate --cancel (dry run) names the running VALIDATE and changes nothing", dry.code === 0 && /DRY RUN: 1 VALIDATE\(s\) would be cancelled/.test(dry.lines.join("\n")));
+    const cancel = await cutover(["validate", "--table", "logs", "--cancel", "--write"], { label: "B-stop: validate --cancel --write", dumpGate: false });
+    const ended = await running;
+    const state = await one(probe, `SELECT convalidated FROM pg_constraint WHERE conname = 'logs_legacy_range' AND conrelid = 'public.logs'::regclass`);
+    check(
+      "cut-2: validate --cancel --write ends it; the running validate reports cancelled and logs_legacy_range stays NOT VALID",
+      cancel.code === 0 && ended.code === 1 && /cancelled logs: /.test(ended.lines.join("\n")) && state?.convalidated === false,
+      { cancel: cancel.code, validate: ended.code, convalidated: state?.convalidated },
+    );
+    // Windows servers refuse the setting (22023); the box, on Linux, takes it.
+    const ccci = process.platform === "win32" ? /rejects client_connection_check_interval \(22023\)/ : /client_connection_check_interval = 10s: /;
+    check("cut-2: the validate session asked for client_connection_check_interval", ccci.test(ended.lines.join("\n")), process.platform);
+  } finally {
+    await holder.query("ROLLBACK").catch(() => {});
+    await holder.end().catch(() => {});
+    await probe.end().catch(() => {});
+    dumps.release();
+  }
+  phase("abort-validated");
+}
+
+/**
+ * Review cut-1: the DEX live tail falls behind after validate's preconditions passed (the DEX
+ * indexer is stopped while the chain runs at 60 blocks/s and the script measures the xid rate
+ * for 10 s). The table's start gate must then wait on the app's sticky DEX gate (closed above
+ * 500, open again at <= 350) until the restarted indexer has caught up.
+ */
+async function validateBehindDexStall(common) {
+  phase("B-dex-stall");
+  await procs.indexer.stop();
+  await setRate(60);
+  const run = cutoverAsync(["validate", "--table", "token_transfers", "--write", ...common], { label: "redo validate tt (DEX tail stalled)", dumpGate: "start" });
+  await sleep(25_000);
+  procs.indexer.start();
+  const v = await run;
+  await setRate(30);
+  const lines = v.lines.join("\n");
+  const waits = (lines.match(/validate token_transfers: waiting \(DEX live tail lag [\d,]+/g) ?? []).map((x) => x.replace(/.*lag /, ""));
+  check("cut-1: the VALIDATE waited for the DEX live tail, then ran (re-validate token_transfers)", v.code === 0 && waits.length > 0 && /validated token_transfers/.test(lines), { exit: v.code, dexLagsWhileWaiting: waits });
+  report.timings.dexStallValidate = { waits, ms: v.ms };
+  phase("abort-swapped");
 }
 
 async function postSwap(cOf) {
@@ -1223,24 +1310,67 @@ async function crossC(cOf) {
   await ctlc.end();
 }
 
+/** The forward consumers' watermarks (the manager's CONSUMER_WATERMARKS). */
+async function consumerWatermarks(c) {
+  const out = {};
+  for (const k of ["explorerRelBlock", "explorer:nft_sales_block", "alerts:transfers_block", "alerts:native_block"]) out[k] = await metaNum(c, k);
+  return out;
+}
+
 async function copyBack(cOf) {
-  phase("F-copyback-dry");
-  const tables = "transactions,native_transfers";
-  const dry = await cutover(["copyback", "--table", tables], { label: "F copyback report", dumpGate: false });
-  check("F report exits 0 and prints S, rows and ETAs", dry.code === 0 && /S = /.test(dry.lines.join("\n")) && /ETA suffix/.test(dry.lines.join("\n")));
-  phase("F-copyback-swap-suffix");
+  phase("F1-report");
+  const dry = await cutover(["copyback", "--table", "transactions,native_transfers"], { label: "F1 copyback report", dumpGate: false });
+  const PLAN = (dry.lines.find((l) => l.startsWith("PLAN=")) ?? "").slice("PLAN=".length);
+  const wantPlan = `transactions@${cOf.transactions},native_transfers@${cOf.native_transfers}`;
+  check("F1 report exits 0 and prints S, rows, ETAs and the PLAN the act takes", dry.code === 0 && /S = /.test(dry.lines.join("\n")) && /ETA suffix/.test(dry.lines.join("\n")) && PLAN === wantPlan, { PLAN, wantPlan });
+  phase("F2-pre-stop");
+  const pre = await cutover(["copyback", "--plan", PLAN, "--phase", "swap,suffix"], { label: "F2 pre-stop check (explorer running)", dumpGate: false });
+  check("book-2: the pre-stop check passes with the explorer running, its stop left to --write", pre.code === 0 && /SKIP {2}explorer-stopped/.test(pre.lines.join("\n")), pre.code);
+  phase("F2-swap");
   const cut = await client(DB.cut);
   const lagBefore = await caughtUp(cut, 10_000);
   const tStop = Date.now();
-  await procs.explorer.stop(); // pm2 stop nest-explorer
-  await waitFor("explorer sessions gone", async () => (await one(cut, `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND application_name LIKE 'nest-explorer%'`)).n === 0, { timeoutMs: 60_000, everyMs: 500 });
-  const sw = await cutover(["copyback", "--table", tables, "--phase", "swap,suffix", "--write", "--batch-blocks", "2000"], { label: "F copyback --phase swap,suffix" });
-  check("F swap,suffix exit 0", sw.code === 0, sw.result?.timings);
+  await procs.explorer.stop(); // pm2 stop nest-explorer; --write waits for its sessions to end
+  const sw = await cutover(["copyback", "--plan", PLAN, "--phase", "swap", "--write"], { label: "F2 swap without the suffix" });
+  const swapStoppedSec = (Date.now() - tStop) / 1000;
+  const swLines = sw.lines.join("\n");
+  check(
+    "book-2: a swap left without its suffix exits 11, says the explorer must stay stopped and how to resume",
+    sw.code === 11 && /EXPLORER MUST STAY STOPPED/.test(swLines) && swLines.includes(`copyback --plan ${PLAN} --phase suffix --write`),
+    sw.result?.timings,
+  );
+  // Review book-9: an explorer that comes back now (a power-cycle resurrecting it, a deploy's
+  // restart) must hold its forward consumers until the suffix is copied.
+  const wm0 = await consumerWatermarks(cut);
+  const last0 = await metaNum(cut, "explorerLastBlock");
+  const logFile = dir("logs", "cut-explorer.log");
+  const logFrom = fs.statSync(logFile).size;
+  procs.explorer.start();
+  await sleep(45_000);
+  const wm1 = await consumerWatermarks(cut);
+  const last1 = await metaNum(cut, "explorerLastBlock");
+  const logged = fs.readFileSync(logFile, "utf8").slice(logFrom);
+  check(
+    "book-9: an explorer started mid-copy-back holds its forward consumers while its live tail runs",
+    JSON.stringify(wm1) === JSON.stringify(wm0) && last1 > last0 && /Forward consumers held/.test(logged),
+    { wm0, wm1, explorerLastBlock: [last0, last1] },
+  );
+  const tStop2 = Date.now();
+  await procs.explorer.stop();
+  phase("F2-resume");
+  const sfx = await cutover(["copyback", "--plan", PLAN, "--phase", "swap,suffix", "--write", "--batch-blocks", "2000"], { label: "F2 again: resumes with the suffix" });
+  check("F2 run again resumes: the swaps are skipped, the suffix is copied, exit 0", sfx.code === 0 && /already swapped back \(phase swapped\)/.test(sfx.lines.join("\n")), sfx.result?.timings);
   procs.explorer.start(); // pm2 start nest-explorer
-  report.timings.copybackExplorerStoppedSec = (Date.now() - tStop) / 1000;
-  report.timings.copyback = sw.result?.timings;
+  // The explorer was down twice: stop to the swap's exit 11, and stop to the resumed run's exit 0.
+  report.timings.copybackExplorerStoppedSec = { swap: swapStoppedSec, resume: (Date.now() - tStop2) / 1000 };
+  report.timings.copyback = { ...(sw.result?.timings ?? {}), ...(sfx.result?.timings ?? {}) };
+  const released = await waitFor("the held consumers started once the suffix was copied", async () => {
+    const wm = await consumerWatermarks(cut);
+    return { ok: Object.keys(wm).every((k) => wm[k] !== null && wm[k] > (wm0[k] ?? 0)), wm };
+  }, { timeoutMs: 300_000, everyMs: 5_000 });
+  check("book-9: once the suffix is copied the restarted explorer's consumers run again", !!released, released?.wm);
   await waitFor("explorer back at the head", async () => caughtUp(cut, 300), { timeoutMs: 600_000 });
-  log(`explorer lag before the stop ${lagBefore.lag}; stopped ${report.timings.copybackExplorerStoppedSec.toFixed(1)} s`);
+  log(`explorer lag before the stop ${lagBefore.lag}; stopped ${swapStoppedSec.toFixed(1)} s for the swap, then ${report.timings.copybackExplorerStoppedSec.resume.toFixed(1)} s for the suffix`);
 
   phase("F-copyback-rest");
   // A row the restarted explorer writes inside [C, S): bv's block is replaced at the same height
@@ -1271,14 +1401,14 @@ async function copyBack(cOf) {
     return ok === 2;
   }, { timeoutMs: 600_000, everyMs: 3_000 });
   report.rewritten = { block: pick, newHash };
-  const rest = await cutover(["copyback", "--table", tables, "--phase", "rest", "--write", "--batch-blocks", "2000"], { label: "F copyback --phase rest", dumpGate: false });
+  const rest = await cutover(["copyback", "--plan", PLAN, "--phase", "rest", "--write", "--batch-blocks", "2000"], { label: "F2 rest", dumpGate: false });
   check("F rest exit 0 (and pruning back on)", rest.code === 0 && /pruning resumed/.test(rest.lines.join("\n")), rest.result?.timings);
   report.timings.copybackRest = rest.result?.timings;
   const survived = await one(cut, `SELECT count(*)::int AS n, count(*) FILTER (WHERE block_hash = $2)::int AS v1 FROM transactions WHERE block_number = $1`, [pick, newHash]);
   check("a row the restarted explorer wrote survives the copy (guarded upsert)", survived.n > 0 && survived.n === survived.v1, survived);
   const moved = await rows(cut, `SELECT block_number FROM transactions WHERE hash = $1`, [MOVED.hash]);
   check("the transaction moved across C ends at its >= C copy", moved.length === 1 && Number(moved[0].block_number) === report.moved.b2, moved);
-  const drop = await cutover(["copyback", "--table", tables, "--phase", "drop", "--write"], { label: "F copyback --phase drop" });
+  const drop = await cutover(["copyback", "--plan", PLAN, "--phase", "drop", "--write"], { label: "F3 drop" });
   check("F drop of the tails", drop.code === 0);
   const st = await cutover(["status", "--table", "all"], { label: "status after copy-back", dumpGate: false });
   check("transactions and native_transfers are plain again; logs and token_transfers stay partitioned", /transactions: plain/.test(st.lines.join("\n")) && /native_transfers: plain/.test(st.lines.join("\n")) && /logs: partitioned/.test(st.lines.join("\n")));

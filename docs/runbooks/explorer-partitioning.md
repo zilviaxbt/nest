@@ -16,9 +16,10 @@ pastes (A1 and the §5 checks) and watches. The owner merges every PR.
 
 The tool is `backend/scripts/explorer-partition-cutover.mjs`. Every command
 is a dry run unless it gets `--write`, and a dry run exits 0 only if the
-write would go ahead. Every write step re-checks its gates and refuses with
-the failing gate named. §11 is the command reference; §12 is the rehearsal
-the timings here come from.
+write would go ahead (a copy-back's dry run cannot see the explorer stop
+that comes after it, and reports that gate instead). Every write step
+re-checks its gates and refuses with the failing gate named. §11 is the
+command reference; §12 is the rehearsal the timings here come from.
 
 ---
 
@@ -28,9 +29,9 @@ the timings here come from.
 |---|---|---|
 | 1 | PR-0, PR-1, PR-2 and PR-3 are deployed on **every** role: box explorer and api, node-VM indexer | `status` line `roster:` shows all three fresh with `+storage/2` |
 | 2 | PR-3's schema pass has run: the boot DDL names none of the four tables | `status` line `schema:` shows checkout = applied and no PROBLEMS |
-| 3 | The partition manager publishes its record | `status` line `manager record N s old` |
+| 3 | The partition manager publishes its record, is enabled, and its last pass reported no error | `status` line `manager record N s old, enabled` |
 | 4 | PR-4 is pulled on the box (scripts and docs only, no restart) | `git -C ~/nest log -1` |
-| 5 | The A4 deploy guard (§7) is in both box deploy scripts | `grep -c plan_a_guard ~/deploy-backend.sh ~/deploy-indexer-nodebox.sh` prints 1 for each |
+| 5 | The A4 deploy guard (§7) is installed as `~/plan-a-guard.sh` and called by `~/deploy-backend.sh`, `~/deploy-indexer-nodebox.sh` and `~/nest/.git/hooks/post-merge` | the §7 tests: each `PLAN_A_GUARD_FORCE=refuse` run stops at the guard |
 | 6 | The free disk passes the derived gate (§6) | `plan` prints `required_free`; A2 passes `--free-gb` |
 | 7 | Last night's dump reported ok | `cat /var/backups/nest-pg/last-dump.json` shows `"status": "ok"` |
 | 8 | The read-only pre-flight (§3) found nothing unexpected | Claude reports it the morning of the cutover |
@@ -44,10 +45,10 @@ The script itself refuses on 1, 2, 3, 6 and 7, and on the per-table facts of
 |---|---|---|---|---|
 | 1-3 | done | PR-0, PR-1, PR-2 deployed | roster shows `explorer-storage/2` on every role | revert (nothing partitioned) |
 | 4 | done before day D, 12-20Z | PR-3 schema pass, explorer first | `Postgres schema applied`; status record shows four `plain` tables | revert, after `status` shows no `<t>_legacy_range` (A4) |
-| 5 | before day D | PR-4 merged, `git -C ~/nest pull --ff-only`; §7 guard in both deploy scripts | rehearsal report attached to PR-4 | - |
+| 5 | before day D | PR-4 merged, `git -C ~/nest pull --ff-only`; §7 guard installed and wired in its three places | rehearsal report attached to PR-4; the §7 tests | - |
 | 6 | day D, 12:00-20:00Z, about 3-4 h | A1 -> A2 -> B -> C x4 -> D (§4) | §5 between tables | paste E per table |
 | 6a | A2 until the last legacy drop, daily (Claude, read-only) | `df` row (§6) | free >= remaining projected growth + 100 GB | if short: owner sets `EXPLORER_PARTITION_CONSUMER_HOLD_HOURS=0` and restarts the explorer |
-| 7 | D + 1.4 to 2.6 d | the head crosses C | first leaf's `n_tup_ins` grows; no 23514 in the explorer log | paste F (<= 48 h; explorer stopped for minutes; rows >= C hidden until the background copy ends) |
+| 7 | D + 1.4 to 2.6 d | the head crosses C | first leaf's `n_tup_ins` grows; no 23514 in the explorer log | pastes F1-F3 (<= 48 h; explorer stopped for minutes; rows in [C, S) hidden until the background copy ends) |
 | 8 | C + 72 h | first measurement (§9) and report; **owner checkpoint** | §9 success criteria | forward only after 48 h |
 | 9 | about ts(C) + 7.8 d | logs, token_transfers, native_transfers legacy leaves retire on their own | `recentEvents`: storage-floor, detach, drop; disk drops | - |
 | 10 | about ts(C) + 14.8 d | transactions legacy leaf retires; PR-5 | disk drops again | - |
@@ -100,8 +101,13 @@ The xid rate the per-table gate uses is measured by the script over 10 s. Two
 Assumptions: `ssh box`, then paste. `~/nest/backend` is the backend
 directory whose `.env` the explorer uses (adjust if not). SQL goes through
 `docker exec -i nest-pg psql -U nest -d nest -v ON_ERROR_STOP=1` with quoted
-heredocs, so the shell expands nothing inside. A paste that needs the cutover
-block starts with `C=__SET_ME__` and refuses until it is set.
+heredocs, so the shell expands nothing inside. A paste that needs a value
+(the cutover block C, a table T, a copy-back's PLAN P) sets it once, near
+its top, as `__SET_ME__`, and refuses until it is set. Where a dry run
+precedes its `--write` in one block, the block runs under `bash -e`, so a
+refused dry run stops it before the write. The copy-back, whose report has
+to be read before anything is done, has its report and its act in separate
+pastes (F1, F2).
 
 **A1 - status and plan (read-only; Claude can run it).**
 ```bash
@@ -115,7 +121,11 @@ adds `CHECK (block_number < C) NOT VALID` to each table (catalog only, ACCESS
 EXCLUSIVE for milliseconds, `lock_timeout` 4 s, up to 30 attempts). If the
 afternoon stops before the swaps, run D anyway (pruning back on). A CHECK
 left behind is harmless: the manager warns once C - head < 600,000 and drops
-it below 150,000 (its stale-CHECK guard); paste E drops it at once.
+it below 150,000 (its stale-CHECK guard); paste E drops it at once. That
+holds while the manager is enabled: a disabled one still publishes its
+record but drops nothing and makes no leaf, so every write step refuses it
+(`EXPLORER_PARTITION_MANAGER_ENABLED` must not be false from A2 until the
+last legacy drop).
 ```bash
 bash -e -c '
 C=__SET_ME__                     # <- the C printed by A1
@@ -133,10 +143,20 @@ node $S status --table all
 
 **B - validate (detached, so a tunnel drop cannot kill it).** One sequential
 heap read per table under SHARE UPDATE EXCLUSIVE: nobody is blocked. Each
-table starts only at explorer lag <= 150 and with no pg_dump session (it
-waits up to 30 minutes for both), and cancels itself if the lag stays above
-2,000 for 10 minutes; a cancelled table stays NOT VALID and B can simply run
-again.
+table starts only when the explorer lag is <= 150, no pg_dump session runs,
+and the DEX live tail is inside the app's own gate (`dexLivePriority.ts`: it
+closes above 500 blocks behind and reopens at <= 350); it waits up to 30
+minutes for all three, so the logs and transactions scans never start back
+to back behind a fallen DEX tail. A scan cancels itself if the explorer lag
+stays above 2,000 for 10 minutes (design §2.4); it does not watch the DEX
+tail once it runs, so if prices or charts fall behind during a scan, stop it
+with B-stop. A cancelled or stopped table stays NOT VALID and B can simply
+run again. validate refuses a table whose VALIDATE is already running, and
+one whose C is less than 200,000 blocks ahead of the explorer (its swap
+would refuse; take a fresh C). The VALIDATE session sets
+`client_connection_check_interval = 10s`, so a dead script's scan ends
+within 10 s on the box (Linux; a Windows server refuses the setting and the
+log says so); B-stop, not killing the script, is how to stop one.
 ```bash
 bash -e -c '
 cd ~/nest/backend
@@ -146,7 +166,16 @@ setsid nohup node scripts/explorer-partition-cutover.mjs validate --table all --
   > ~/explorer-cutover-validate.log 2>&1 < /dev/null &
 sleep 20; tail -n 5 ~/explorer-cutover-validate.log
 '
-# progress: tail -f ~/explorer-cutover-validate.log   (started / validated / cancelled-for-lag, per table)
+# progress: tail -f ~/explorer-cutover-validate.log   (started / validated / cancelled-for-lag / cancelled, per table)
+```
+
+**B-stop - stop a running validate.** Cancels this script's running VALIDATEs
+of the named tables (pg_cancel_backend) and waits until they end; their
+CHECKs stay NOT VALID, and the validate log shows `cancelled <table>` with no
+further table started. Without `--write` it only lists them. A VALIDATE
+another session started is listed, never cancelled.
+```bash
+cd ~/nest/backend && node scripts/explorer-partition-cutover.mjs validate --table all --cancel --write && tail -n 3 ~/explorer-cutover-validate.log
 ```
 
 **C - swap one table.** Repeat in the order `native_transfers`,
@@ -185,42 +214,95 @@ bash -e -c 'cd ~/nest/backend && node scripts/explorer-partition-cutover.mjs pru
 **E - abort one table** (state-aware: drops the CHECK if the table is still
 plain; reverse-swaps it if it is partitioned and no row >= C exists yet;
 refuses otherwise). Then restart the explorer (A7). A table redone after an
-abort takes a fresh C from `plan` (A8).
+abort takes a fresh C from `plan` (A8). E is a rollback, so it is not held
+to 12:00-20:00Z: it runs at any hour outside the 00:30-05:45Z dump window
+and the 06:00-10:00Z heal and snapshot band, with no pg_dump session, so a
+swap that committed at 19:59Z can still be undone that evening. It refuses
+at once while a VALIDATE of the table runs (its ACCESS EXCLUSIVE request
+would wait behind the scan and stall the table's readers): run B-stop first.
 ```bash
-bash -e -c 'cd ~/nest/backend && node scripts/explorer-partition-cutover.mjs abort --table logs --write && node scripts/explorer-partition-cutover.mjs status --table logs && pm2 restart nest-explorer'
+bash -e -c '
+T=__SET_ME__                      # <- the table to abort
+[ "$T" != __SET_ME__ ] || { echo "ABORT: set T first"; exit 1; }
+cd ~/nest/backend; S=scripts/explorer-partition-cutover.mjs
+node $S abort --table "$T" --write && node $S status --table "$T" && pm2 restart nest-explorer
+'
 ```
 
 **F - copy-back after C** (<= 48 h, about 1.7 M blocks; no legacy retired).
-Four phases (A3). **swap** (explorer stopped): pruning paused, then per table
-one catalog-only transaction makes legacy the plain `<t>` again and renames
-the parent to `<t>_tail`. **suffix** (explorer still stopped): rows of
-`<t>_tail` at or above S = max(C, the lowest live forward watermark of the
-table) are copied, so every consumer finds its rows when it resumes.
-Then the explorer starts and writes into the plain table. **rest**: [C, S) is
-copied newest first in background batches behind the explorer and DEX lag
-gates, then pruning resumes. **drop** (12:00-20:00Z, no dump): `DROP TABLE
-<t>_tail`. The cost, printed by the dry run: until **rest** ends, user-facing
-reads of `<t>` miss rows in [C, S). Roll back several tables under one stop,
-transactions first.
+Four phases (A3). **swap** (explorer stopped): per table one catalog-only
+transaction makes legacy the plain `<t>` again, renames the parent to
+`<t>_tail` and pauses pruning. **suffix** (explorer still stopped): rows of
+`<t>_tail` at or above S = max(C, the lowest forward watermark of the table)
+are copied, so every consumer finds its rows when it resumes. Every
+watermark that exists counts, however far behind the head it is: one read
+cannot tell a consumer that is catching up from one that has stopped, so
+A3's "has not moved in 72 h" is not applied (review back-9); a far-behind
+watermark makes the suffix longer, and F1 shows it. Then the explorer starts
+and writes into the plain table. **rest**: [C, S) is copied newest first in
+background batches behind the explorer and DEX lag gates, then pruning
+resumes. **drop** (12:00-20:00Z, no dump): `DROP TABLE <t>_tail`. The cost,
+printed by F1: until **rest** ends, user-facing reads of `<t>` miss rows in
+[C, S). Roll back several tables under one stop, transactions first.
+
+Three pastes, each with its own value to set. F1 reads and ends with a line
+`PLAN=<t>@<C>,...`; F2 acts on exactly the tables of that PLAN and refuses
+if a table's C differs; F3 drops the tails later. No deploy and no explorer
+restart while F2 runs. Should the explorer start anyway between the swap and
+the end of the suffix (a host power-cycle, a deploy), it holds its forward
+consumers (relationships, NFT sales, alerts) until the suffix is copied and
+logs `Forward consumers held` (review book-9); F2 run again stops it and
+finishes.
+
+**F1 - the copy-back report (read-only; Claude can run it).** Per table: C,
+S and the watermarks behind it, rows >= C and >= S, the suffix ETA (explorer
+stopped) and the rest ETA, the cost, what each phase will check, and last
+the PLAN line.
 ```bash
-bash -e -c 'cd ~/nest/backend; T="logs"     # tables to roll back, transactions first
-! systemctl is-active --quiet nest-pg-dump.service || { echo "ABORT: dump running"; exit 1; }
-node scripts/explorer-partition-cutover.mjs copyback --table "$T"'   # dry run: rows >= C, S, rows >= S, ETAs
-# after reading the dry run (detached, so a tunnel drop cannot strand the explorer):
-setsid nohup bash -c 'cd ~/nest/backend; T="logs"
-pm2 stop nest-explorer
-node scripts/explorer-partition-cutover.mjs copyback --table "$T" --phase swap,suffix --write; rc=$?
-# rc 0: suffix done; rc 10: swap did not commit (nothing changed); anything else: swapped, suffix incomplete
-if [ $rc -eq 0 ] || [ $rc -eq 10 ]; then pm2 start nest-explorer; else echo "EXPLORER LEFT STOPPED: re-run --phase suffix"; exit 1; fi
-[ $rc -eq 0 ] && node scripts/explorer-partition-cutover.mjs copyback --table "$T" --phase rest --write
-' > ~/explorer-copyback.log 2>&1 < /dev/null &
+bash -e -c '
+T=__SET_ME__                      # <- the tables to roll back, comma-separated, e.g. transactions,logs
+[ "$T" != __SET_ME__ ] || { echo "ABORT: set T first"; exit 1; }
+cd ~/nest/backend && node scripts/explorer-partition-cutover.mjs copyback --table "$T"
+'
 ```
-The explorer stays stopped if the suffix is incomplete: restarting early would
-let the consumers skip the missing rows. `--phase suffix` is idempotent; re-run
-it, then `pm2 start nest-explorer`, then `--phase rest`. Later, inside
-12:00-20:00Z with no dump running:
+
+**F2 - the copy-back (detached, so a tunnel drop cannot strand the
+explorer).** Paste it only after reading F1. `scripts/explorer-copyback-act.sh`
+runs, in order: the dump check; the pre-stop check (`copyback --plan P
+--phase swap,suffix`, a dry run: on any refusal the explorer is never
+stopped); `pm2 stop nest-explorer`; `--phase swap,suffix --write`, which
+waits up to 60 s for the explorer's sessions to end; `pm2 start
+nest-explorer` on every exit but 11; then, after exit 0 or 1, `--phase rest
+--write`.
 ```bash
-bash -e -c 'cd ~/nest/backend && node scripts/explorer-partition-cutover.mjs copyback --table "logs" --phase drop --write'
+bash -e -c '
+P=__SET_ME__                      # <- the PLAN value F1 printed, e.g. transactions@84000000,logs@84000000
+[ "$P" != __SET_ME__ ] || { echo "ABORT: set P first (copy it from F1)"; exit 1; }
+cd ~/nest/backend
+setsid nohup bash scripts/explorer-copyback-act.sh "$P" > ~/explorer-copyback.log 2>&1 < /dev/null &
+sleep 30; cat ~/explorer-copyback.log
+'
+# follow it: tail -f ~/explorer-copyback.log
+```
+What the log ends with: **exit 0**, every table swapped back and its suffix
+copied, the explorer restarted, then the rest copy and `pruning resumed`.
+**Exit 11**, `EXPLORER LEFT STOPPED`: a table is swapped back and its suffix
+is not copied; run F2 again with the same P, which skips what is done (it
+prints the equivalent `--phase suffix` command too). **Exit 10**: nothing
+changed (refused, or a lock not granted before the first swap; pruning
+untouched); the explorer was restarted. **Exit 1**: a later table was refused
+after an earlier one was done, or a failure that left nothing half rolled
+back; the explorer was restarted and the rest copy runs for what was rolled
+back; the log names what was not. **Exit 2**: usage.
+
+**F3 - drop the tails** (later, inside 12:00-20:00Z with no dump running,
+once F2's log shows `pruning resumed`).
+```bash
+bash -e -c '
+P=__SET_ME__                      # <- the same PLAN value as F2
+[ "$P" != __SET_ME__ ] || { echo "ABORT: set P first"; exit 1; }
+cd ~/nest/backend && node scripts/explorer-partition-cutover.mjs copyback --plan "$P" --phase drop --write
+'
 ```
 
 **R1 - emergency leaf** (only if the manager is down and the runway is under
@@ -292,64 +374,118 @@ hiding in-retention rows, which would be an owner decision.
 
 ## 7. The box deploy guard (A4; the owner applies it)
 
-Once any table is partitioned, only builds that advertise
-`explorer-storage/2` may run on any role: an older api or indexer reads
-`byTx` by hash across every leaf, and counts a parent exactly whenever the
-parent has no statistics (the swap's ANALYZE gives it some; §12 shows an old
-build then reading the estimate). Only the explorer role applies the schema, so nothing else would stop
-an old build. The manager already pages on a fresh roster record without the
-capability; the deploy scripts must refuse to ship one. Add this function to
-`~/deploy-backend.sh` and `~/deploy-indexer-nodebox.sh`:
+Once any table is partitioned, or carries a cutover CHECK, only builds that
+contain PR-1 to PR-3 may run on any role. An older explorer crash-loops in
+its boot DDL on the partitioned parents, or, behind a CHECK, stops at C with
+no stale-CHECK guard to drop it; an older api or indexer reads `byTx` by hash
+across every leaf, and counts a parent exactly whenever the parent has no
+statistics (the swap's ANALYZE gives it some; §12 shows an old build then
+reading the estimate). Only the explorer role applies the schema, so nothing
+else would stop an old build. The manager already pages on a fresh roster
+record without the capability, which covers a node-VM snapshot restore; the
+deploys must refuse to ship one.
 
+The guard is `scripts/ops/plan-a-guard.sh`, run in CI by
+`backend/src/database/planAShellScripts.test.ts`. It judges one commit from
+its git-tracked files, before anything is checked out or built:
+- every commit may deploy while the four tables are plain with no
+  `<t>_legacy_range`;
+- otherwise the commit must declare the four tables as `PARTITION BY RANGE
+  (block_number)` parents in `backend/db/postgres/schema-explorer.sql` (PR-3's
+  boot DDL), contain `backend/src/services/ExplorerPartitionManager.ts`
+  (PR-3), and advertise `explorer-storage/2` in
+  `backend/src/monitoring/RoleRosterReporter.ts` (PR-1, PR-2). A PR-3 revert
+  still advertises the capability, so the capability alone is not enough.
+
+It never reads a `dist/` directory. `npm run build` is `tsc` with no clean
+step, so once `~/nest-stage` has built PR-3 its outputs for deleted sources
+stay (`dist/services/ExplorerPartitionManager.js` carries the string), and a
+`grep -r explorer-storage/2` over the stage dist passes a pre-PR-1 build. It
+also refuses whenever it cannot read the catalog (`nest-pg` down): it cannot
+then tell whether a table is partitioned.
+
+Install it once on box B. It stays outside every checkout, so no commit it
+refuses can change or remove it:
 ```bash
-# Explorer Plan A (amendment A4): never ship a build without explorer-storage/2
-# while an explorer history table is partitioned. $1 = what is about to go live
-# (a dist/ directory, or a src/ tree on the node VM before its in-place build).
-plan_a_guard() {
-  local parts
-  parts=$(docker exec -i nest-pg psql -U nest -d nest -tAX -v ON_ERROR_STOP=1 -c \
-    "SELECT count(*) FROM pg_class WHERE relkind = 'p' AND oid IN (to_regclass('public.logs'), to_regclass('public.token_transfers'), to_regclass('public.native_transfers'), to_regclass('public.transactions'))") \
-    || { echo "PLAN_A_GUARD: cannot read the catalog; refusing"; return 1; }
-  [ "${PLAN_A_GUARD_FORCE_PARTITIONED:-0}" = 1 ] && parts=1   # test hook
-  if [ "$parts" != 0 ] && ! grep -rqF 'explorer-storage/2' "$1"; then
-    echo "PLAN_A_GUARD: $parts history table(s) partitioned and $1 lacks explorer-storage/2; refusing to deploy"
-    return 1
-  fi
-  echo "PLAN_A_GUARD: ok ($parts partitioned)"
-}
+install -m 0755 ~/nest/scripts/ops/plan-a-guard.sh ~/plan-a-guard.sh
 ```
 
-- `~/deploy-backend.sh`: call `plan_a_guard ~/nest-stage/backend/dist || exit 1`
-  after the stage build and its tests, **before** the `rsync` of `dist/` into
-  the live checkout. A refusal leaves the live build untouched.
-- `~/deploy-indexer-nodebox.sh`: the node VM builds in place, so check the
-  source before the build and the result before the restart. Run the catalog
-  read on box B (it has `nest-pg`) and pass the count over ssh:
-  `PARTS=$(...the SELECT above...)`, then inside the remote block, after the
-  `git pull` and before `npm run build`:
-  `if [ "$PARTS" != 0 ] && ! grep -rqF explorer-storage/2 backend/src; then echo PLAN_A_GUARD refusing; exit 1; fi`,
-  and the same `grep` on `backend/dist` before `pm2 restart`.
-- Test before day D (tables still plain): `plan_a_guard /tmp/empty-dir` prints
-  `ok (0 partitioned)`; `PLAN_A_GUARD_FORCE_PARTITIONED=1 plan_a_guard /tmp/empty-dir`
-  refuses; `PLAN_A_GUARD_FORCE_PARTITIONED=1 plan_a_guard ~/nest/backend/dist` passes.
+Wire it in three places (box-local files the owner edits). Each call comes
+before the commit reaches a working tree, so a refusal leaves the live
+checkout and the running build as they were:
+1. `~/deploy-backend.sh`: right after `~/nest-stage` fetches, before its
+   `git reset --hard origin/main`:
+   ```bash
+   SHA=$(git -C ~/nest-stage rev-parse origin/main) && bash ~/plan-a-guard.sh ~/nest-stage "$SHA" || exit 1
+   ```
+   and where it brings the live checkout up to date, merge exactly that
+   commit instead of pulling: `git -C ~/nest fetch -q && git -C ~/nest merge
+   --ff-only "$SHA"`. A refusal stops the deploy before the stage build, the
+   live merge, the rsync and any restart.
+2. `~/deploy-indexer-nodebox.sh`: before `git -C ~/nest push nodebox main`
+   (on box B, which has `nest-pg` and the commit the node VM will build):
+   ```bash
+   SHA=$(git -C ~/nest rev-parse main) && bash ~/plan-a-guard.sh ~/nest "$SHA" || exit 1
+   ```
+   and in its remote block, merge exactly `$SHA` (passed in the ssh command)
+   instead of pulling: `git fetch -q && git merge --ff-only "$SHA"`, then
+   `npm run build`. The node VM then never checks out a commit the guard has
+   not passed. A guard placed after its pull would leave src newer than dist,
+   and `assertDistFresh` would refuse the indexer's next boot.
+3. `~/nest/.git/hooks/post-merge`, as its first line, before its deploy-lock
+   back-off and its rebuild:
+   ```bash
+   bash ~/plan-a-guard.sh --post-merge ~/nest || exit 0
+   ```
+   This covers the hand pull of the stale-checkout rule (`git -C ~/nest pull
+   --ff-only` before a deploy script): a merge of a refused commit is undone
+   at once (`git reset --keep ORIG_HEAD`, which keeps local changes or
+   refuses), `backend/dist/index.js` is touched so that src is not newer than
+   the build still in dist, and the hook does not rebuild.
+
+Repair, should a checkout hold a refused commit anyway (a hand checkout, a
+hook not wired yet): do not build or restart from it. In it, run `git reset
+--keep <the commit its dist was built from>` (`ORIG_HEAD` right after a
+pull), then `touch backend/dist/index.js`; `find backend/src -name '*.ts'
+-newer backend/dist/index.js -print -quit` must then print nothing. On the
+node VM, the same in its checkout.
+
+Test before day D (tables still plain):
+- `bash ~/plan-a-guard.sh ~/nest HEAD` prints `ok ...: the history tables
+  are plain, with no cutover CHECK`;
+- `PLAN_A_GUARD_STATE="1 0" bash ~/plan-a-guard.sh ~/nest HEAD` prints `ok`
+  (this checkout carries PR-1 to PR-3) and `PLAN_A_GUARD_STATE="1 0" bash
+  ~/plan-a-guard.sh ~/nest d710c6f` refuses, listing what d710c6f lacks;
+- the wiring, one refusal each: `PLAN_A_GUARD_FORCE=refuse ~/deploy-backend.sh`
+  stops at `PLAN_A_GUARD: refusing ... (a wiring test; nothing was built)`
+  with nothing built, merged or restarted; `PLAN_A_GUARD_FORCE=refuse
+  ~/deploy-indexer-nodebox.sh` stops before its push; and `git -C ~/nest
+  update-ref ORIG_HEAD HEAD && PLAN_A_GUARD_FORCE=refuse bash
+  ~/nest/.git/hooks/post-merge` prints the refusal and `back at ORIG_HEAD`
+  (the same commit) and does not rebuild. Set ORIG_HEAD first: the hook moves
+  the checkout back to it.
 
 ## 8. Rollback at every state
 
 | State | Rollback |
 |---|---|
 | PR-0 to PR-2 deployed, nothing partitioned | `git revert`, redeploy (code-only); floor keys left in meta are harmless |
-| PR-3 deployed, nothing partitioned | revert, **after** `status` shows no `<t>_legacy_range` (A4: run `abort --table all --write` first) |
-| constrained or validated | paste E: `ALTER TABLE ONLY ... DROP CONSTRAINT IF EXISTS <t>_legacy_range` (catalog only, `lock_timeout` 4 s) |
+| PR-3 deployed, nothing partitioned | revert, **after** `status` shows no `<t>_legacy_range` (A4: run `abort --table all --write` first; the §7 guard refuses the revert while one exists) |
+| constrained or validated | paste E: `ALTER TABLE ONLY ... DROP CONSTRAINT IF EXISTS <t>_legacy_range` (catalog only, `lock_timeout` 4 s); B-stop first while a VALIDATE runs |
 | swapped, no row >= C yet | paste E: one transaction locks the parent, refuses if any row >= C exists, detaches legacy, drops the empty parent and its empty leaves, renames legacy back, drops the CHECK (IF EXISTS), resets its vacuum options, deletes the legacy key; then `pm2 restart nest-explorer` |
-| head >= C, within 48 h (about 1.7 M blocks), no legacy retired | paste F (A3), four phases; the explorer is stopped for minutes, rows in [C, S) are hidden until **rest** ends |
+| head >= C, within 48 h (about 1.7 M blocks), no legacy retired | pastes F1-F3 (A3), four phases; the explorer is stopped for minutes, rows in [C, S) are hidden until **rest** ends |
 | after 48 h, or after any legacy drop | fix forward only |
 
 Code rollback rule: once any table is partitioned, only builds that contain
 PR-1 and the PR-3 schema files may run (old `ON CONFLICT` targets fail with
-42P10, the old boot file crash-loops on `ALTER TABLE ... SET`). Once any leaf
-has been retired, PR-2's writer floors are required too. The §7 guard
-enforces the first half on deploys; a node-VM snapshot restore bypasses it,
-and the manager's roster page catches that.
+42P10, the old boot file crash-loops on `ALTER TABLE ... SET`); while any
+`<t>_legacy_range` exists on a plain table, only builds with PR-3's
+stale-CHECK guard. Once any leaf has been retired, PR-2's writer floors are
+required too. The §7 guard enforces this on deploys: in either state it
+refuses a commit whose tracked files lack the PR-3 schema, the PR-3 manager
+or PR-2's capability, which PR-2's floors and PR-1's writers come with. A
+node-VM snapshot restore bypasses it, and the manager's roster page catches
+that.
 
 ## 9. Measurement (read-only; baseline, PR-2 + 72 h, C + 72 h, last legacy drop + 72 h)
 
@@ -390,23 +526,31 @@ answers.
 | `status [--table ...]` | shape, CHECK, leaves, heads, lags, roster, schema, next step per table | none (read-only) |
 | `plan [--cutover C]` | C = first multiple of W >= indexed head + 1.2 M; existing CHECKs; `required_free` | prints whether C would pass A8 |
 | `prune off\|on --write` | `explorer:prune_enabled` | `on` refuses while a copy-back is incomplete |
-| `constrain --table ... --cutover C` | `ADD CONSTRAINT <t>_legacy_range CHECK (block_number < C) NOT VALID` | 12-20Z; no pg_dump; lag <= 500; DEX tail; roster (A4); boot DDL + fingerprint; manager record < 10 min; floors; disk (A6); last dump; per table: plain, only its PK unique, no dependents, xid age; A8: C % W = 0, 1 M <= C - head <= 3 M; a different existing C refuses |
-| `validate --table ...` | `VALIDATE CONSTRAINT`, one table at a time | as constrain; each table waits for lag <= 150 and no dump; cancels itself after 10 min above 2,000 |
+| `constrain --table ... --cutover C` | `ADD CONSTRAINT <t>_legacy_range CHECK (block_number < C) NOT VALID` | 12-20Z; no pg_dump; explorer lag <= 500; DEX tail lag <= 500; roster (A4); boot DDL + fingerprint; manager enabled, its last pass under 10 min old and without error; floors; disk (A6); last dump; per table: plain, only its PK unique, no dependents, xid age; A8: C % W = 0, 1 M <= C - head <= 3 M; a different existing C refuses |
+| `validate --table ...` | `VALIDATE CONSTRAINT`, one table at a time | as constrain; C - explorerLastBlock >= 200,000; no VALIDATE of it already running; each table waits for explorer lag <= 150, no dump and the DEX tail inside its sticky 500 / 350 gate; cancels itself after 10 min above 2,000 explorer lag |
+| `validate --table ... --cancel` | cancels this script's running VALIDATEs of the tables (pg_cancel_backend) and waits for them to end | none; without `--write` it lists them |
 | `swap --table t --cutover C` | the catalog-only swap transaction, then the two first leaves (own transactions), ANALYZE, post-swap checks | as constrain; CHECK validated at C; C - explorerLastBlock >= 200,000; no lock holder older than 10 min; leaf names free |
-| `abort --table ...` | drop the CHECK, or reverse a swap | 12-20Z; no pg_dump; head < C; no detach pending; under the lock: no row >= C |
-| `copyback --table ... --phase ...` | A3 phases swap, suffix, rest, drop | swap: no dump, outside 00:30-05:45Z, legacy attached, head - C <= 1.7 M, explorer stopped; suffix: explorer stopped; rest: lag gates between batches; drop: 12-20Z, no dump |
+| `abort --table ...` | drop the CHECK, or reverse a swap | outside 00:30-05:45Z and 06:00-10:00Z; no pg_dump; no VALIDATE of the table running (checked before every lock attempt too); head < C; no detach pending; under the lock: no row >= C |
+| `copyback --table ...` | the report: C, S, rows, ETAs, cost, what each phase checks, and the `PLAN=` line | read-only |
+| `copyback --plan P --phase ...` | A3 phases swap, suffix, rest, drop on exactly the plan's tables | the plan's C is each table's; swap: no dump, outside 00:30-05:45Z, legacy attached, head - C <= 1.7 M, explorer stopped (--write waits up to 60 s; a dry run only reports it); suffix: explorer stopped; rest: lag gates between batches; drop: 12-20Z, no dump. suffix, rest and drop skip a plan table that is not swapped back |
 | `leafsql --table t --lo N` | prints one leaf's creation | read-only |
 
 Every lock attempt re-checks the window and pg_dump. Every change re-reads
 the catalog under its own lock and refuses if anything moved. Exit codes:
-0 done or a dry run that would proceed; 1 refused or failed; 2 usage; 10
-copy-back swap committed nothing.
+0 done or a dry run that would proceed; 1 refused or failed; 2 usage.
+`copyback --write` with swap or suffix: 11 while any table is swapped back
+with its suffix not copied (the explorer must stay stopped; it prints how
+to resume), else 10 when the run changed nothing (pruning untouched), 1 when
+a table of the plan was not rolled back after another was, 0 when all is
+done.
 
 Mirrored facts: the leaf DDL, reloptions and indexes (`partitionLayout.ts`),
-the consumer watermarks (`ExplorerPartitionManager.ts`), the roster record
-(`RoleRosterReporter.ts`), the schema fingerprint (`PgDatabase.ts`). The
-repo test `src/database/explorerPartitionCutover.test.ts` pins each mirror to
-its source.
+the consumer watermarks, the dump window and the heal band
+(`ExplorerPartitionManager.ts`), the DEX gate lines (`dexLivePriority.ts`),
+the roster record (`RoleRosterReporter.ts`), the schema fingerprint
+(`PgDatabase.ts`), the copy-back key (`CopybackConsumerGate.ts`). The repo
+test `src/database/explorerPartitionCutover.test.ts` pins each mirror to its
+source.
 
 ## 12. Rehearsal
 
@@ -423,7 +567,7 @@ git archive d710c6f backend | tar -x -C <old dir>    # then link <old dir>/backe
 cd backend && node scripts/rehearse-explorer-partitions.mjs --pg-bin <pg16>/bin --workdir <empty dir> \
   --admin-url postgres://<user>:<password>@127.0.0.1:<port>/postgres --pg-log <the server's log file> \
   --old-build <old dir>/backend
-# about 10 min of seeding (kept 3 h as a template), then about 45 min; the report is <workdir>/rehearsal-report.json
+# about 10 min of seeding (kept 3 h as a template), then about 60 min; the report is <workdir>/rehearsal-report.json
 ```
 
 ### 12.1 What ran
@@ -470,76 +614,97 @@ cd backend && node scripts/rehearse-explorer-partitions.mjs --pg-bin <pg16>/bin 
 | 2 | A1 status and plan; A2 prune off, constrain x4, constrain again | the re-run is a no-op |
 | 3 | B validate x4 with the dump loop running | a table that meets a dump waits for the gap, then validates |
 | 4 | E abort of a validated plain table (logs); a fresh plan and a redo at a new C | CHECK dropped; redo at its own C (A8) |
+| 4a | B-stop (cut-2): the redo's VALIDATE of logs waits on a SHARE UPDATE EXCLUSIVE the harness holds, as a scan holds it on the box; abort of logs, then `validate --cancel` (dry run, then `--write`) | abort refuses at once (`logs:validate`) and queues no ACCESS EXCLUSIVE request; the cancel ends the VALIDATE, the running validate reports `cancelled logs`, the CHECK stays NOT VALID; the validate that follows succeeds |
 | 5 | C swap native_transfers, token_transfers, logs; §5 checks between tables | status 0, tail advancing, overview 200, two leaves >= C, EXPLAINs clean |
 | 6 | E abort of a swapped table (token_transfers), the explorer restarted (A7), a fresh C and a redo | no 42P01, no new blocked block |
+| 6a | The redo's validate meets a stalled DEX live tail (cut-1): the DEX indexer stopped, the chain at 60 blocks/s, after the preconditions passed | the start gate waits while the DEX lag is 648 then 1,249, and validates once the restarted indexer is back under 350 |
 | 7 | C swap transactions; a swap re-run; D prune on | the re-run only repeats the post-swap checks |
 | 8 | Post-swap | manager record: four partitioned, no violation; the A1 guard drops nothing; parent `reltuples` >= 0 (A4); `DELETE FROM ONLY` the parent deletes 0; a boot DDL re-apply takes no SHARE or ACCESS EXCLUSIVE lock on the history relations |
 | 8a | A4: a pre-PR-1 api and indexer (d710c6f) beside the swapped store | they boot and serve; their row counts read the parents' `reltuples`, and `pg_stat_statements` shows no exact `COUNT(*)` of a parent; the manager flags the old roster record, and clears once the current indexer is back |
 | 9 | The head crosses C with dumps running | create-ahead keeps leaves ahead; rows land in the first leaves; a transaction re-mined across C behaves as it does today (legacy keeps the old copy); no 23514 |
-| 10 | F copy-back of transactions and native_transfers after C | rows >= S copied with the explorer stopped; a block the restarted explorer re-wrote survives the background copy; the re-mined transaction ends at its new block; tails dropped |
+| 10 | F1-F3 copy-back of transactions and native_transfers after C | F1 prints the PLAN; the pre-stop check passes with the explorer running; a swap without its suffix exits 11 with the resume line; an explorer started then (a reboot's or a deploy's restart, book-9) holds its forward consumers for 45 s while its live tail runs, and they run again once F2, run again, has copied the suffix (exit 0); a block the restarted explorer re-wrote survives the background copy; the re-mined transaction ends at its new block; tails dropped through the PLAN |
 | 11 | Retirement, 25 h later | storage floor, detach, drop for `logs_legacy` and `token_transfers_legacy` inside the band |
 | 12 | Row-level equality with the control store, before retirement and at the end | equal: the four tables row by row inside the retained window, and blocks, token_balances, address_stats, address_relationships, nft_transfers, nft_tokens, nft_sales, contract_creations, alert_fires_dedup, alert_notifications, explorer_gaps, explorer_blocked_blocks |
 | 13 | `pg_restore -j 4` of a dump taken mid-transition | restores, parents partitioned |
 
 ### 12.3 Timings, and what they mean on the box
 
-The final run (2026-10-07, 124 checks, all passed), with the range over the
-two earlier runs of the same cutover day in brackets where it differs.
+The final run after the review fixes (2026-10-07 evening, 133 checks, all
+passed), with the run just before it in brackets where it differs (132 of
+133: its one failure was the order of the PLAN in the exit-11 resume line,
+fixed since). The first version's three runs earlier that day gave the same
+orders of magnitude.
 
 | Step | Rehearsal | On the box |
 |---|---|---|
-| constrain, per table | lock wait 0.6-1.8 ms; ACCESS EXCLUSIVE held 1.3-12 ms | catalog-only and size-independent: the same order once granted. The wait is bounded by the longest open transaction on the table (`lock_timeout` 4 s, 30 attempts) |
-| validate, per table | 24 ms (70 MB heap), 53 ms (177 MB), 219 ms (514 MB), 240 ms (496 MB) [to 305 ms]: cached reads | does not scale from here. One sequential read each of about 1.8, 17, 77 and 79 GB on SATA under live load: the design's 20-60 min for each of the big two stands |
-| validate start gate | waited about 30 s (explorer lag 211 > 150, then a pg_dump) | the same gate; it waits up to 30 min per table |
-| swap, per table | lock wait 0.7-1.2 ms; held 7.6-22.7 ms [7.1-29, once 58 ms when its COMMIT took 52 ms]; commit under 1 ms; legacy `seq_scan` unchanged, so ATTACH did not scan | the same order |
-| first two leaves | 5-12 ms each [to 265 ms], after the swap commits | the same order |
+| constrain, per table | lock wait 0.9-342 ms; ACCESS EXCLUSIVE held 0.68-1.29 s, almost all of it the COMMIT [held 1.2-15 ms, commit under 1 ms]: this run's commits met a WAL flush that took 0.7-1.3 s on this workstation's disk, about seven minutes after two store clones, while a dump that normally takes 2.5 s took 45 s | catalog-only and size-independent, but the hold includes the COMMIT's WAL flush: a slow flush on the box's SATA disk holds the lock as long. The wait is bounded by the longest open transaction on the table (`lock_timeout` 4 s, 30 attempts) |
+| validate, per table | 51 ms (69 MB heap), 115 ms (173 MB), 254 ms (515 MB), 320 ms (486 MB) [24-348 ms]: cached reads | does not scale from here. One sequential read each of about 1.8, 17, 77 and 79 GB on SATA under live load: the design's 20-60 min for each of the big two stands |
+| validate start gate, DEX tail stalled (cut-1) | the DEX indexer stopped while validate measured the xid rate: the start gate waited at DEX lags 648 and 1,249 [691 and 1,291], about 30 s, and validated once the restarted indexer was back under 350 | the same gate; it waits up to 30 min per table |
+| B-stop (cut-2) | logs' VALIDATE held on a lock: abort refused in 180 ms [173 ms] with no ACCESS EXCLUSIVE request; `validate --cancel --write` ended the VALIDATE in 1.1 s; the CHECK stayed NOT VALID | the same; on Linux the session also has `client_connection_check_interval` (this Windows server refused it, 22023, and the log said so) |
+| swap, per table | lock wait 0.3 ms; held 8.3-27 ms [7.4-20 ms]; commit under 1 ms; legacy `seq_scan` unchanged, so ATTACH did not scan | the same order, plus the COMMIT's flush |
+| first two leaves | 5-12 ms each [to 265 ms in the first version's runs], after the swap commits | the same order |
 | `ANALYZE` parent | 0.1-0.4 s | samples legacy and the leaves: seconds to minutes; SHARE UPDATE EXCLUSIVE, blocks nobody |
 | one write step | about 10 s (the xid rate is measured over 10 s); a swap about 15 s with its tail check | the same; A2 about 1 min, C about 2 min per table with §5 |
-| abort | held 2.6 ms (plain), 16.5 ms (swapped) | the same order |
-| copy-back swap | held 8.6 ms (transactions) and 6.2 ms (native_transfers); the explorer stopped 1.1 s [2.0 s] | the stop is the suffix copy: rows >= S at the planning rate, printed by the dry run |
-| copy-back copy | transactions 35-42 k rows/s (suffix, 27,561 [69,480] rows), 77-87 k rows/s (rest); native_transfers 48-56 k rows/s | the script's ETAs plan at 12-25 k rows/s |
-| crossing C | 1,115 s for 1.2 M blocks of bursts; the manager created `logs_p0058` and the other leaves ahead while dumps ran | at the chain's rate: 1.4-2.6 days (§2 row 7) |
-| retirement | storage floor, detach, drop for `logs_legacy` and `token_transfers_legacy`; the DROP held its lock 362 ms on the detached table, which no reader touches | the DROP unlinks up to about 220 GB at once (§3: the mount's `discard` option) |
-| `pg_restore -j 4` of a mid-transition dump | 18.6 s | - |
+| abort | held 6.7 ms (plain), 16.7 ms (swapped) [3.0 and 15.9 ms] | the same order |
+| copy-back swap | held 21.2 ms (transactions) and 6.4 ms (native_transfers) [7.6 and 5.0 ms]; the swap-only run (exit 11) had the explorer down 0.3 s, the resumed run 1.1 s [1.7 s] | the stop is the suffix copy: rows >= S at the planning rate, printed by F1 |
+| copy-back copy | transactions 55,853 rows of suffix at 66 k rows/s [107,052 at 76 k rows/s: explorerRelBlock sat below C, so S = C], 50,410 rows of rest at 71 k rows/s; native_transfers 30,476 rows of rest at 63 k rows/s [53 k] | the script's ETAs plan at 12-25 k rows/s |
+| crossing C | 1,072 s [1,280 s] for 1.2 M blocks of bursts; the manager created `logs_p0058` and the other leaves ahead while dumps ran | at the chain's rate: 1.4-2.6 days (§2 row 7) |
+| retirement | storage floor, detach, drop for `logs_legacy` and `token_transfers_legacy`; 687 s [40 s] from the clock jump, almost all of it both explorers catching up a 236,000-block burst | the DROP unlinks up to about 220 GB at once (§3: the mount's `discard` option) |
+| `pg_restore -j 4` of a mid-transition dump | 132 s [16 s] | - |
 
 ### 12.4 Reads, locks and dumps
 
-- Through the cutover steps themselves (A2, the VALIDATE statements, C x4,
+- Through the cutover steps after B (B-stop, the DEX-stall validate, C x4,
   both aborts, D, post-swap, the boot DDL re-apply, the old build beside the
-  store, the copy-back) the API readers saw no error and no request over
-  217 ms (p50 2-3 ms, p99 about 31 ms).
-- B's phase had 12 slow requests (no error, the longest 4.8 s), all before
-  its first VALIDATE: they came while the explorer re-walked a 500-block
-  healer gap the harness had just injected, and the overview's 2 s race on
-  the chain head timed out against the fake chain. No API query in the
-  database ran over 1 s then.
-- The lock sampler saw no waiter behind any cutover statement. The server
-  log shows one lock wait over 1 s, an autovacuum worker behind the
-  harness's `CREATE DATABASE ... TEMPLATE` while it cloned the stores, before
-  any cutover step; and no deadlock.
-- Dumps: 159 in the run, none failed (median 2.5 s, longest 84 s, during a
-  burst).
-- The only read errors (27 while crossing C; 10 s statement timeouts, 14 of
-  them in the server log) came during the 2,500 blocks/s bursts, 250 times
-  the chain's rate. They were plain key lookups on blocks and transactions
-  waiting on buffer and WAL LWLocks or on the CPU, which is this
-  workstation saturating, not a lock: neither the sampler nor the server log
-  shows a lock wait then. The retirement's own 200,000-block burst gave 6
-  requests over 1 s (the longest 1.6 s) and no error.
+  store, F1, F2 with its exit-11 stop and early restart, the rest copy, F3)
+  the API readers saw no error and no request over 300 ms (p50 2-3 ms, p99
+  about 31 ms).
+- A2 in this run: the readers of each table queued behind its constrain for
+  up to 1.3 s (the slow COMMITs above; the lock sampler and the server log
+  show those waits behind ACCESS EXCLUSIVE, 1.1-1.2 s), and 6 API requests in
+  that window got no answer within the harness's 10 s while the disk was
+  saturated. B's phase had 6 requests over 1 s (no error, the longest 2.8 s)
+  during a dump that took 45 s. In the run before, A2 held each lock for
+  1.2-15 ms, nothing waited, and B saw no slow request.
+- The lock sampler saw no other waiter behind any cutover statement: during
+  B-stop only the VALIDATE itself, waiting on the harness's lock, and no
+  ACCESS EXCLUSIVE request from the refused abort. The server log's other
+  lock waits over 1 s are an autovacuum worker behind the harness's
+  `CREATE DATABASE ... TEMPLATE` while it cloned the stores; no deadlock.
+- Dumps: 175 in the run, none failed (median 2.5 s, longest 88 s, while
+  the head crossed C).
+- The read errors while crossing C (5), during retirement's catch-up (106)
+  and in the comparisons and the restore after it (25) came during the
+  2,500 blocks/s bursts, 250 times the chain's rate, and the catch-up that
+  follows them: plain key lookups and counts waiting on buffer and WAL
+  LWLocks, parallel-worker shutdown or the CPU, which is this workstation
+  saturating, not a lock; neither the sampler nor the server log shows a
+  lock wait then. The run before had 84, 0 and 3 there.
 - Row-level equality with the control store held before retirement
-  (native_transfers 169,175 rows, token_transfers 340,687, logs 491,889,
-  transactions 1,024,217 inside the retained window) and at the end, and so
-  did every derived table compared.
+  (native_transfers 167,121 rows, token_transfers 336,205, logs 485,519,
+  transactions 1,016,476 inside the retained window) and at the end, and so
+  did every derived table compared, after the explorer had restarted in the
+  middle of the copy-back: address_relationships, nft_sales and the alert
+  deliveries equal the control store's, so the held consumers missed nothing.
 
 ### 12.5 What the rehearsal does not show
 
 - **Box I/O.** The tables were under 0.6 GB, on local NVMe, mostly cached:
   VALIDATE, ANALYZE and copy rates do not transfer to the SATA box. The
-  catalog-only steps do: their cost does not depend on size.
+  catalog-only steps do: their cost does not depend on size, apart from the
+  COMMIT's WAL flush (12.3, A2).
 - **Lock waits on the box** depend on its longest transactions on the four
   tables (the explorer's persists, the healer, the api). The rehearsal's
   roles were shorter; `lock_timeout` 4 s and 30 attempts bound the wait,
   and each attempt re-checks the window and pg_dump.
+- **A dead script's VALIDATE.** `client_connection_check_interval` is
+  Linux-only; this Windows server refused it, so a killed script's scan
+  ending within 10 s was not rehearsed. B-stop was.
+- **The box-local pieces.** The pastes run on the box through
+  `explorer-copyback-act.sh` and the deploy guard through the box's own
+  deploy scripts and hook; CI runs both shell scripts
+  (`src/database/planAShellScripts.test.ts`, with stub `pm2`, `systemctl`
+  and `node`, and a scratch git repository), not the rehearsal.
 - **Commit latency.** The roles ran with `synchronous_commit = off` to keep
   up with the bursts; the script's own sessions did not.
 - **Time.** The fake clock jumps, and the manager's band and grace ran on

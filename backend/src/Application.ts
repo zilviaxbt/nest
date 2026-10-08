@@ -41,6 +41,7 @@ import {
 } from "./indexers/core";
 import { ExplorerService, LabelService } from "./services";
 import { ExplorerPartitionManager } from "./services/ExplorerPartitionManager";
+import { CopybackConsumerGate } from "./services/CopybackConsumerGate";
 import {
   AbiRegistry,
   EventDispatcher,
@@ -181,6 +182,8 @@ export class Application {
   private readonly addressBackfiller: AddressBackfiller | undefined;
   /** Explorer Plan A partition maintenance: the explorer role on Postgres only. */
   private readonly partitionManager: ExplorerPartitionManager | undefined;
+  /** Holds the forward consumers while a Plan A copy-back is mid-suffix (amendment A3): the explorer role only. */
+  private readonly copybackGate: CopybackConsumerGate | undefined;
   private readonly apiServer: ApiServer;
   private readonly systemProbe: SystemProbe;
   private readonly peakTracker: PeakTracker;
@@ -1398,6 +1401,20 @@ export class Application {
           ...(explorerPruner ? [explorerPruner] : []),
         ]
       : [];
+    // The forward consumers of the explorer history tables (the partition manager's
+    // CONSUMER_WATERMARKS): start() leaves them to this gate while a Plan A copy-back
+    // has swapped a table back without copying its suffix yet (review book-9).
+    this.copybackGate = runExplorer
+      ? new CopybackConsumerGate({
+          meta: explorerRepos.meta,
+          logger: this.logger,
+          consumers: [
+            ...(this.relationshipAggregator ? [this.relationshipAggregator] : []),
+            ...(nftSaleNormalizer ? [nftSaleNormalizer] : []),
+            ...(alertsEvaluator ? [alertsEvaluator] : []),
+          ],
+        })
+      : undefined;
 
     // Start the API before indexers in single-process mode (see note above).
     // The RPC usage reporter runs in every role so all processes' calls count.
@@ -1491,7 +1508,9 @@ export class Application {
       await this.resolveOpsNotifyConfigAtBoot();
     }
 
+    await this.copybackGate?.prepare();
     for (const startable of this.startables) {
+      if (this.copybackGate?.holds(startable)) continue; // the gate starts it once the copy-back's suffix is copied
       await startable.start();
     }
 
@@ -1534,6 +1553,7 @@ export class Application {
     this.shuttingDown = true;
     this.logger.info("Shutting down");
 
+    this.copybackGate?.stop();
     for (const startable of [...this.startables].reverse()) {
       try {
         await startable.stop();
