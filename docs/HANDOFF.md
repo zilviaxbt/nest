@@ -1,6 +1,7 @@
 # Nest — Engineering Handoff
 
-> **Newest session state lives in [HANDOFF-2026-08-22.md](HANDOFF-2026-08-22.md).**
+> **Newest session state lives in [HANDOFF-2026-10-08.md](HANDOFF-2026-10-08.md).**
+> The repo-root CLAUDE.md lists every dated handoff, newest first.
 >
 > Purpose: let another engineer (or agent) resume this project on a fresh machine
 > with full context. Read this top-to-bottom once, then keep it open as a map.
