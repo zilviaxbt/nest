@@ -7,13 +7,26 @@
  * RUN with --write: running it is an owner decision.
  *
  * WHY. A WETH-pool swap's USD is its WETH leg times the ETH/USD rate
- * (PriceService.valueSwap). Three populations were stored with no rate:
- *   - W1, the live catch-up of 2026-09-15 20:07Z to 09-19 00:07Z (blocks
- *     63,924,933-66,641,529). getNativeUsd() judged the reference pool against
- *     the wall clock, found it more than a day stale and gave null: 8,725,388
- *     of the window's 9,076,346 WETH-pool swaps.
- *   - The gap replays drained during W1 (09-05..09-15, about 5.7M rows) and
- *     after it, valued against a reference more than a day old.
+ * (PriceService.valueSwap). Before PR #115, getNativeUsd() judged the
+ * reference pool against the wall clock and gave null once the pool's last
+ * stored trade was more than a day old. Three populations were stored with
+ * no rate:
+ *   - W1, the swaps of 2026-09-15 20:07Z to 09-19 00:07Z (blocks
+ *     63,924,933-66,641,529, design 3.3): 8,725,388 of the window's 9,076,346
+ *     WETH-pool swaps. The design took W1 for a live catch-up, but GapReplayer
+ *     stored nearly all of it (review b2r2l1-1). The live tail of the
+ *     09-15..09-22 resync skipped ahead, storing only 400-block warmup
+ *     windows and recording the blocks between them as ingest gaps. The
+ *     replayer drained those gaps oldest first in the frozen week of
+ *     09-25..09-30. W1 runs from where it was at about 09-26 01Z, when the
+ *     reference pool's last trade, at the frozen head of 09-25 01:11Z, turned
+ *     a day old, to where it was at 09-30 22:15Z, when the live tail resumed.
+ *     The insert transactions show it: W1's replayed rows carry xmin
+ *     75.0M-79.45M, between the live tail's rows of 09-25 01:11Z (74.30M) and
+ *     of 10-01 04:47Z (79.55M), and they make up 90-100% of the WETH-pool
+ *     targets in each of seven 20,000-block slices.
+ *   - The other gap replays stored while the reference was a day old (about
+ *     5.7M rows of 09-05..09-15, design 3.3).
  *   - Every gap replay since PR #115 (deployed 2026-10-08 05:47Z). b1 judges
  *     the reference at the trade's block time; for an old range it lies in
  *     the trade's future, so a replayed WETH-pool swap is stored without USD
@@ -99,48 +112,62 @@
  * Its cost: a coarse bucket is written once per transaction that touches it
  * rather than once a day. Transactions take a batch's changes in (pair,
  * block, log_index) order, so one pair's swaps share a transaction: blocks
- * 65,000,000-65,009,999 (W1) hold 27,636 targets, which make 13,172 candle
- * writes over 13,108 buckets in 14 transactions. --undo, which cannot fold a
- * swap back out of a high or a low, does rebuild (see UNDO).
+ * 76,950,000-76,959,999 (W2, replayed since #115) hold 29,616 targets, 11,972
+ * of them v4 swaps that get a price_usd (PRICE BASIS), which make about 5,671
+ * candle writes over 5,641 buckets in 15 transactions. --undo, which cannot
+ * fold a swap back out of a high or a low, does rebuild (see UNDO).
  *
  * COST. Each revalued swap is an UPDATE of a `swaps` row and of its archive
- * twin, plus ~0.5 candle, ~0.2 pair_trader_stats and ~0.05 pair_hourly writes
- * (the slice above). The two UPDATEs are not HOT in practice (full pages:
- * nft_sales' keyed UPDATE of #112 was 0.4% HOT), so each writes a new tuple
- * and an entry in every index (6 on swaps, 4 on swap_archive) and leaves a
- * dead tuple for VACUUM. On the box that kind of UPDATE costs ~4 KB of WAL a
- * row (nft_sales' was 4,076 B; a swap_archive INSERT is 4,426 B), so expect
- * ~8-10 KB per revalued swap, against ~314 GB a day the server writes anyway
- * (pg_stat_wal, 2026-09-03..10-08). The closing report gives the run's
- * elapsed time and the server's WAL over it: run a bounded --from-block /
- * --to-block pilot first and extrapolate.
+ * twin, plus ~0.2 candle (none in W1, whose rows get no price_usd), ~0.2
+ * pair_trader_stats and ~0.04 pair_hourly writes (the slice above). The two
+ * UPDATEs are not HOT in practice (full pages: nft_sales' keyed UPDATE of
+ * #112 was 0.4% HOT), so each writes a new tuple and an entry in every index
+ * (6 on swaps, 4 on swap_archive) and leaves a dead tuple for VACUUM. On the
+ * box that kind of UPDATE costs ~4 KB of WAL a row (nft_sales' was 4,076 B; a
+ * swap_archive INSERT is 4,426 B), so expect ~8-10 KB per revalued swap,
+ * against ~314 GB a day the server writes anyway (pg_stat_wal,
+ * 2026-09-03..10-08). The closing report gives the run's elapsed time and the
+ * server's WAL over it: run a bounded --from-block / --to-block pilot first
+ * and extrapolate.
  *
- * PRICE BASIS (priceCheckedAtTrade; review b2r1l2-1). Ingest nulls a WETH
- * swap's `price` when it lies more than 50x off the ratio of the pool row it
- * is handed (priceNearReserveRatio), so a stored price is only as good as
- * that row. A gap replay is handed the row as the replay finds it, days after
- * the trade: the replays of 2026-09-13 nulled 69.8% of their v2 prices, most
- * of them honest (that day's live v2 swaps: 0.6%), and kept dust prints the
- * trade's pool would have refused (2.25e-12 WETH per token in an hour whose
- * median was 1.46e-6). #115 gives a stable-quoted replay no USD price (its
- * 900 s rule), and its follow-up 4 says a replayed WETH price needs that rule
- * or a trade-time state before it carries USD. So price_usd is written only
- * where the price was checked against the pool the trade met:
- *   - W1 (blocks 63,924,933-66,641,529, design 3.3), stored by the live tail
- *     itself, against the pool row as the catch-up had it, like every live
- *     swap of the time (its v2 prices nulled 0.6-2.0%, as live);
- *   - a v4 swap from block 71,826,487 (W2's first) on. The live tail stored
- *     W2's first hours more than a day behind, like W1 (to block 72,085,236,
- *     below the ingest gap it recorded on 09-30 22:15Z), and every other v4
- *     target there is a gap replay since #115, which SwapIndexer checks
- *     against the pool as that swap left it (W2's replays: 0.1% nulled, as
- *     live, and none of 215,685 is 50x off both its neighbours). A replay
- *     before #115 valued W2 at the then-live rate, so none is a target.
- * Every other target (the replays of 08-24..09-15 and 09-19..09-25 on any
- * version, and v2 and v3 replays since #115) gets its amount_usd but no
- * price_usd, so no candle. It keeps its price, and amount_usd set with price
- * set and price_usd NULL is a state ingest never writes on a WETH pool, so a
- * later pass with a trade-time basis can find it.
+ * PRICE BASIS (priceCheckedAtTrade; reviews b2r1l2-1 and b2r2l1-1). Ingest
+ * nulls a WETH swap's `price` when it lies more than 50x off the ratio of the
+ * pool row it is handed (priceNearReserveRatio), so a stored price is only as
+ * good as that row. A gap replay is handed the row as the replay finds it,
+ * days after the trade: PairRepository.updateReserves and updateV3State keep
+ * only the newest block's state, and before #115 every v4 swap was checked
+ * against the row PairService.getKnown caches.
+ *   - The replays of 2026-09-13 nulled 69.8% of their v2 prices, most of them
+ *     honest (that day's live v2 swaps: 0.6%), and kept dust prints the
+ *     trade's pool would have refused (2.25e-12 WETH per token in an hour
+ *     whose median was 1.46e-6).
+ *   - W1's replays were checked against the pool rows as of the frozen head
+ *     (09-25 01:11Z). In seven 20,000-block slices they nulled 6.9% of their
+ *     v2 prices (the warmup windows: 0.7%), and they kept prints such as swap
+ *     65505888-28 on a v2 pool: 3.90e-5 WETH per token between neighbours at
+ *     9.6e-8 and 4.1e-7, which passed only because it lay 49.9x off the
+ *     frozen head's ratio. Priced, it would be the high of its 1h, 4h and 1d
+ *     candles, ~95x the hour's median, and coarse candles are kept forever.
+ * #115 gives a stable-quoted replay no USD price (its 900 s rule), and its
+ * follow-up 4 says a replayed WETH price needs that rule or a trade-time state
+ * before it carries USD. So price_usd is written only where the price was
+ * checked against the pool the trade met: on a v4 pool from block 71,826,487
+ * (W2's first) on. Above block 71,826,526, where the node stopped on 09-25,
+ * W2 was first stored after the live tail resumed on 09-30 22:15Z, and a
+ * replay of it before #115 had a fresh reference and valued it at the
+ * then-live rate. So every v4 target there is a gap replay since #115, its
+ * first hours included (replayed on 10-08 from the low end of the gap row the
+ * live tail recorded on 09-30), and SwapIndexer checks each against the pool
+ * as that swap left it: the post-swap state its Swap event reports, or the
+ * stored row for a swap that reports no active liquidity. In W2's replays
+ * 0.1% are nulled, as live, and none of 215,685 is 50x off both its
+ * neighbours. Every other target (W1, the other replays of 08-24..09-25 on any
+ * version, and the v2 and v3 replays since #115) gets its amount_usd but no
+ * price_usd, so no candle. That includes W1's warmup windows, which the live
+ * tail did check: no stored column tells them from the replays around them.
+ * Such a row keeps its price, and amount_usd set with price set and price_usd
+ * NULL is a state ingest never writes on a WETH pool, so a later pass with a
+ * trade-time or neighbour basis can find it.
  *
  * WHAT A ROW BECOMES (decideRow). The targets are the swaps of pools that
  * have WETH, by address, on one side, with amount_usd NULL, read by block
@@ -211,8 +238,10 @@
  * transactions of at most --tx-rows (1,000..5,000) swaps, and first appends
  * every changed row's key with its old and new values to an UNDO JOURNAL, a
  * new CSV file (default revalue-null-usd-<time>.csv in the working directory;
- * an existing file is refused), flushed to disk before the transaction that
- * applies them. About 110 bytes a row: W1 and the replays make ~1.6 GB.
+ * an existing file is refused). A slice's lines are all on disk, written in
+ * full and flushed, before the transaction that applies them, or the run
+ * ends there (appendToJournal; review b2r2l1-2). About 110 bytes a row: W1
+ * and the replays make ~1.6 GB.
  * The block range defaults to every block in `swaps`, from the safe floor
  * block (THE STORE FLOOR) to 2,000 blocks below the DEX watermark (the margin
  * V4SwapReconciler keeps from the live tail). Reads DEX_DATABASE_URL (swaps, swap_archive, pairs, pair_hourly,
@@ -223,9 +252,10 @@
  *
  * UNDO (--undo <journal>, dry-run unless --write) first reads the whole
  * journal and refuses it, with nothing written, if any line cannot be read
- * (review b2r1l1-3). A torn LAST line is a crash while the forward run
- * appended a slice, whose transaction never ran (the journal is written
- * first), so that line can be removed and the undo rerun. Then:
+ * (review b2r1l1-3). A torn LAST line is a crash, or a disk that filled,
+ * while the forward run appended a slice, whose transaction never ran (a
+ * slice is applied only once all its lines are on disk), so that line can be
+ * removed and the undo rerun. Then:
  *   1. per --tx-rows lines, in one transaction: each swap still holding the
  *      journaled new values gets its old ones back, the archive twin likewise
  *      (also when the raw swap has since been pruned), and pair_hourly and
@@ -258,6 +288,7 @@
  * --from-block).
  */
 
+import { Buffer } from "node:buffer";
 import {
   accessSync,
   constants as fsConstants,
@@ -309,10 +340,12 @@ export const HIGH_MARGIN_BLOCKS = 2_000;
 export const FINE_RETENTION_MARGIN_SEC = 3_600;
 /** A swap this close above an ingest gap waits for the gap (900 s is ~9,000 blocks at ~10/s). */
 export const GAP_GUARD_BLOCKS = 30_000;
-/** W1, the live catch-up (design 3.3): its prices were checked by the live tail itself (PRICE BASIS). */
-export const W1_FIRST_BLOCK = 63_924_933;
-export const W1_LAST_BLOCK = 66_641_529;
-/** W2's first block (design 3.3): from here on a v4 target's price was checked against the pool its trade met. */
+/**
+ * W2's first block (design 3.3): from here on every v4 target is a gap replay
+ * since #115, whose price was checked against the pool as its trade left it
+ * (PRICE BASIS). Below it every target is a replay checked against a later
+ * pool row, W1 included (review b2r2l1-1).
+ */
 export const V4_TRADE_STATE_FROM_BLOCK = 71_826_487;
 /** Bounds of --tx-rows: swaps per transaction. */
 export const MIN_TX_ROWS = 1_000;
@@ -402,12 +435,13 @@ export function ratesFromTrail(trail, wantedTs) {
 
 /**
  * Was this target's stored price dust-checked against the pool its trade met
- * (PRICE BASIS in the header)? W1's were, by the live tail, and so were the
- * v4 targets' from W2's first block on; every other target is a replay
- * checked against a later pool row. `row` is { block, version }.
+ * (PRICE BASIS in the header)? Only a v4 target's from W2's first block on,
+ * checked by a replay since #115 against the pool as the swap left it. Every
+ * other target is a replay checked against a later pool row: W1's, stored in
+ * the frozen week against the rows of 09-25 (review b2r2l1-1), like the rest.
+ * `row` is { block, version }.
  */
 export function priceCheckedAtTrade(row) {
-  if (row.block >= W1_FIRST_BLOCK && row.block <= W1_LAST_BLOCK) return true;
   return row.version === "v4" && row.block >= V4_TRADE_STATE_FROM_BLOCK;
 }
 
@@ -706,6 +740,34 @@ export function parseJournalLine(line) {
     newAmountUsd: num(newUsd, "new_amount_usd"),
     newPriceUsd: num(newPrice, "new_price_usd"),
   };
+}
+
+/**
+ * Append `text` to the undo journal open at `fd`, all of it, and flush it to
+ * disk, or throw (review b2r2l1-2). fs.writeSync returns the bytes it stored
+ * and may store fewer without throwing: once part of a buffer is on disk,
+ * libuv's write loop (uv__fs_write_all) returns that count and drops the error
+ * that stopped it, such as ENOSPC from a disk that filled mid-append. So the
+ * rest is written until none is left, as fs.writeFileSync does: a disk still
+ * full then throws on the next write, and a write that stores nothing throws
+ * here. A slice is applied only once all of its lines are on disk. `io` is
+ * node:fs, or a test's fake.
+ */
+export function appendToJournal(fd, text, io = { writeSync, fsyncSync }) {
+  const bytes = Buffer.from(text, "utf8");
+  for (let done = 0; done < bytes.length; ) {
+    const n = io.writeSync(fd, bytes, done, bytes.length - done);
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new Error(`the undo journal stored ${done} of ${bytes.length} bytes, then nothing`);
+    }
+    done += n;
+  }
+  io.fsyncSync(fd);
+}
+
+/** The forward run's `journal`: each slice's lines appended to the journal at `fd`, whole and on disk. */
+export function journalWriter(fd, io) {
+  return async (lines) => appendToJournal(fd, `${lines.join("\n")}\n`, io);
 }
 
 // ----------------------------------- SQL ------------------------------------
@@ -1637,7 +1699,7 @@ async function undoRun(deps, weth, summary) {
     if (!(err instanceof RefusedError)) throw err;
     throw new RefusedError(
       `${err.message}; nothing was written. A torn last line is a slice the forward run never applied ` +
-        "(it journals each slice before its transaction): remove that line and rerun",
+        "(it applies a slice only once all of its lines are on disk): remove that line and rerun",
     );
   }
   log(`journal read: ${total} lines`);
@@ -1887,7 +1949,8 @@ async function main() {
   };
 
   // The undo journal: a NEW file ("wx" refuses an existing one), opened before
-  // any connection, each slice appended and flushed before its transaction.
+  // any connection, each slice appended whole and flushed before its
+  // transaction (appendToJournal), or the run ends there.
   let journal;
   if (opts.write && opts.undo === null) {
     const journalPath = path.resolve(
@@ -1900,12 +1963,13 @@ async function main() {
       console.error(`ERROR: cannot create the undo journal ${journalPath}: ${err.message}`);
       process.exit(1);
     }
-    writeSync(fd, `${JOURNAL_HEADER}\n`);
-    fsyncSync(fd);
-    journal = async (lines) => {
-      writeSync(fd, `${lines.join("\n")}\n`);
-      fsyncSync(fd);
-    };
+    try {
+      appendToJournal(fd, `${JOURNAL_HEADER}\n`);
+    } catch (err) {
+      console.error(`ERROR: cannot write the undo journal ${journalPath}: ${err.message}`);
+      process.exit(1);
+    }
+    journal = journalWriter(fd);
     console.log(`undo journal: ${journalPath}`);
   }
   let openJournal;
