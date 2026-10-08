@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Pair, Token } from "../types";
 import { KNOWN_NATIVE_USD_V4_POOLS, KNOWN_STABLECOIN_ADDRESSES, PriceService } from "./PriceService";
@@ -764,5 +764,217 @@ describe("PriceService.nativeUsdReferencePool", () => {
       { wrappedNative: WETH, stablecoins: [], trustedFactories: [], minLiquidityNative: 0 } as never,
     );
     expect(await fresh.nativeUsdReferencePool()).toBeNull();
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * The native/USD reference judged at the trade's block time (b1). Design:
+ * batch5/pricing-design.md sections 5 and 7.
+ * ------------------------------------------------------------------------- */
+
+const KNOWN_USDG = KNOWN_STABLECOIN_ADDRESSES[0]; // 0x5fc5…: sorts below this file's WETH
+const E18 = 10n ** 18n;
+const E6 = 10n ** 6n;
+
+const STABLE_SUITE_TOKENS: Token[] = [
+  token(WETH, "WETH", 18),
+  token(TOK, "TOK", 6),
+  token(KNOWN_USDG, "USDG", 6),
+];
+const suiteToken = async (address: string) => STABLE_SUITE_TOKENS.find((t) => t.address === address);
+
+/** A v2 pool of the fixture factory (trusted wherever a reference is wanted). */
+function poolOf(
+  address: string,
+  token0: string,
+  token1: string,
+  reserve0: bigint,
+  reserve1: bigint,
+  over: Partial<Pair> = {},
+): Pair {
+  return {
+    address,
+    token0,
+    token1,
+    factory: FACTORY,
+    createdBlock: 1,
+    reserve0: reserve0.toString(),
+    reserve1: reserve1.toString(),
+    version: "v2",
+    sqrtPriceX96: null,
+    feeTier: 3000,
+    lastBlock: 1,
+    lastTs: Math.floor(Date.now() / 1000) - 60,
+    ...over,
+  };
+}
+
+/** The native/USD reference: 25,000 USDG against 10 WETH, 2,500 USD per WETH. */
+const refPool = (over: Partial<Pair> = {}) =>
+  poolOf("0xref0000000000000000000000000000000000000", KNOWN_USDG, WETH, 25_000n * E6, 10n * E18, over);
+
+describe("PriceService native/USD judged at the trade's block time (b1)", () => {
+  const WALL_MS = Date.UTC(2026, 9, 7, 12, 0, 0);
+  const NOW = WALL_MS / 1000;
+  const DAY = 86_400;
+  /** 0.5 WETH in, 1 TOK out against wethPair()'s 1 WETH : 2 TOK: on the reserve ratio. */
+  const WETH_SWAP = [(5n * 10n ** 17n).toString(), "0", "0", "1000000"] as const;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /**
+   * A service whose reference last traded at `lastTs`, with the wall clock
+   * pinned at WALL_MS. Counts candidate queries (`discover`) and re-reads of
+   * the found pools by address (`reread`): one of the two per reading.
+   */
+  function clockHarness(lastTs: number) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WALL_MS);
+    let ref = refPool({ lastTs });
+    let failNext = false;
+    const calls = { discover: 0, reread: 0 };
+    const service = new PriceService(
+      {
+        listStableCounterparties: async () => {
+          calls.discover += 1;
+          if (failNext) {
+            failNext = false;
+            throw new Error("pairs store unavailable");
+          }
+          return [ref];
+        },
+        getMany: async (addresses: string[]) => {
+          calls.reread += 1;
+          const out = new Map<string, Pair>();
+          if (addresses.includes(ref.address)) out.set(ref.address, ref);
+          return out;
+        },
+        listByToken: async () => {
+          throw new Error("native/USD and a stable-quoted swap never walk the pool graph");
+        },
+      } as never,
+      { get: suiteToken } as never,
+      { wrappedNative: WETH, stablecoins: [], trustedFactories: [FACTORY], minLiquidityNative: 0 } as never,
+    );
+    return {
+      service,
+      calls,
+      readings: () => calls.discover + calls.reread,
+      /** The reference trades again: `usdgPerTenWeth` USDG against 10 WETH, at `at`. */
+      trade: (usdgPerTenWeth: bigint, at: number) => {
+        ref = refPool({ lastTs: at, reserve0: (usdgPerTenWeth * E6).toString() });
+      },
+      failNextDiscovery: () => {
+        failNext = true;
+      },
+    };
+  }
+
+  it("values a catch-up three days behind at the reference its own flushes keep current", async () => {
+    const trade = NOW - 3 * DAY;
+    const h = clockHarness(trade - 10); // the reference's last stored trade, 10 s earlier
+    expect(await h.service.getNativeUsd(trade)).toBe(2500);
+    // The wall clock (the API's) finds that reference three days old: no rate.
+    expect(await h.service.getNativeUsd()).toBeNull();
+  });
+
+  it("leaves a replayed trade unpriced when the reference's state lies two days in its future", async () => {
+    const h = clockHarness(NOW - 60);
+    expect(await h.service.getNativeUsd(NOW - 60 - 2 * DAY)).toBeNull();
+    expect(await h.service.getNativeUsd()).toBe(2500); // the live path is untouched
+  });
+
+  it("draws the bounds at one day behind the trade and 900 s ahead of it", async () => {
+    const L = NOW - 3 * DAY;
+    // A service per probe: probes a second apart would share one reading.
+    expect(await clockHarness(L).service.getNativeUsd(L + DAY)).toBe(2500);
+    expect(await clockHarness(L).service.getNativeUsd(L + DAY + 1)).toBeNull();
+    expect(await clockHarness(L).service.getNativeUsd(L - 900)).toBe(2500);
+    expect(await clockHarness(L).service.getNativeUsd(L - 901)).toBeNull();
+  });
+
+  it("keeps the live path as it was: the wall clock, one reading per 15 s", async () => {
+    const h = clockHarness(NOW - 60);
+    expect(await h.service.getNativeUsd()).toBe(2500);
+    expect(await h.service.getNativeUsd(NOW - 5)).toBe(2500); // the live tail, seconds behind
+    expect(await h.service.nativeUsdReferencePool()).toBe("0xref0000000000000000000000000000000000000");
+    expect(h.readings()).toBe(1);
+    vi.setSystemTime(WALL_MS + 14_999);
+    await h.service.getNativeUsd();
+    expect(h.readings()).toBe(1);
+    vi.setSystemTime(WALL_MS + 15_000);
+    await h.service.getNativeUsd();
+    expect(h.calls).toEqual({ discover: 2, reread: 0 }); // the candidate query keeps its cadence
+  });
+
+  it("keys a reading by chain time too, and a new one reads the reference as stored now", async () => {
+    const t = NOW - 3 * DAY;
+    const h = clockHarness(t - 10);
+    expect(await h.service.getNativeUsd(t)).toBe(2500);
+    expect(await h.service.getNativeUsd(t + 60)).toBe(2500); // within 60 s: the same reading
+    expect(h.readings()).toBe(1);
+    // The catch-up flushes on, and the reference's stored state moves with it.
+    h.trade(26_000n, t + 50);
+    expect(await h.service.getNativeUsd(t + 61)).toBe(2600);
+    expect(await h.service.getNativeUsd(t + 30)).toBe(2600); // the newest valid reading serves
+    expect(h.calls).toEqual({ discover: 1, reread: 1 });
+  });
+
+  it("keeps the live tail's and a gap replay's readings apart instead of recomputing at every switch", async () => {
+    const h = clockHarness(NOW - 60);
+    for (let i = 0; i < 20; i++) {
+      expect(await h.service.getNativeUsd(NOW - 30 + i)).toBe(2500); // live
+      expect(await h.service.getNativeUsd(NOW - 5 * DAY + i)).toBeNull(); // replayed
+    }
+    expect(h.readings()).toBe(2);
+  });
+
+  it("keeps a null reading too, so a replayed range pays one reading rather than one per swap", async () => {
+    const h = clockHarness(NOW - 60);
+    for (let i = 0; i < 60; i++) expect(await h.service.getNativeUsd(NOW - 2 * DAY + i)).toBeNull();
+    expect(h.readings()).toBe(1);
+  });
+
+  it("does not keep a failed reading: the next caller retries", async () => {
+    const h = clockHarness(NOW - 60);
+    h.failNextDiscovery();
+    await expect(h.service.getNativeUsd()).rejects.toThrow("pairs store unavailable");
+    expect(await h.service.getNativeUsd()).toBe(2500);
+  });
+
+  it("judges a missing or non-positive trade time at the wall clock", async () => {
+    const h = clockHarness(NOW - 3 * DAY); // stale against the wall clock
+    expect(await h.service.getNativeUsd(0)).toBeNull();
+    expect(await h.service.getNativeUsd(Number.NaN)).toBeNull();
+    expect(await h.service.getNativeUsd(NOW - 3 * DAY + 5)).toBe(2500);
+  });
+
+  it("values a swap at its block time: a catch-up keeps its USD, a replay of an old range gets none", async () => {
+    const trade = NOW - 3 * DAY;
+    const h = clockHarness(trade - 10);
+    expect(await h.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, trade)).toEqual({
+      price: 0.5,
+      priceUsd: 1250,
+      amountNative: 0.5,
+      amountUsd: 1250,
+    });
+    // Without the block time the same swap is judged at the wall clock: the
+    // 09-15..09-19 hole, every USD figure NULL.
+    expect(await h.service.valueSwap(wethPair(), ...WETH_SWAP)).toEqual({
+      price: 0.5,
+      priceUsd: null,
+      amountNative: 0.5,
+      amountUsd: null,
+    });
+
+    const live = clockHarness(NOW - 60);
+    expect(await live.service.valueSwap(wethPair(), ...WETH_SWAP, undefined, NOW - 2 * DAY)).toEqual({
+      price: 0.5,
+      priceUsd: null,
+      amountNative: 0.5,
+      amountUsd: null,
+    });
   });
 });

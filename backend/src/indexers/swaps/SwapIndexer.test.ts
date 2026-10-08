@@ -868,3 +868,52 @@ describe("SwapIndexer historical valuation (V4SwapReconciler refills)", () => {
     expect(inserted[0]).toMatchObject({ price: null, priceUsd: null, amountNative: 1, amountUsd: 1 });
   });
 });
+
+/**
+ * The native/USD reference is judged against the trade's block time (b1), so
+ * the indexer must hand valueSwap the event's own timestamp, on the live path
+ * (where it decides the rate) and on a refill alike.
+ */
+describe("SwapIndexer passes the trade's block time to the valuation", () => {
+  it("hands valueSwap the event's block time, with and without a historical context", async () => {
+    const seen: Array<{ at: unknown; tradeTs: unknown }> = [];
+    const noop = async () => {};
+    const indexer = new SwapIndexer(
+      { ensure: async () => pair(BASE, WNATIVE) } as never,
+      {
+        valueSwap: async (
+          _p: Pair,
+          _a: string,
+          _b: string,
+          _c: string,
+          _d: string,
+          at?: unknown,
+          tradeTs?: unknown,
+        ) => {
+          seen.push({ at, tradeTs });
+          return { price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 };
+        },
+      } as never,
+      txRepos({
+        swaps: { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) },
+        pairs: { updateSqrtPrice: noop },
+        swapArchive: { insertMany: noop },
+      }),
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      undefined,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+    );
+    const buy = v2({ amount0In: 0n, amount1In: 10n, amount0Out: 100n, amount1Out: 0n });
+
+    await indexer.handleEvent({ ...buy, ts: 1_712_345_678 });
+    await indexer.handleEvent({ ...buy, logIndex: 1, ts: 1_700_000_123 }, { ethUsd: 2000 });
+
+    expect(seen).toEqual([
+      { at: undefined, tradeTs: 1_712_345_678 },
+      { at: { ethUsd: 2000 }, tradeTs: 1_700_000_123 },
+    ]);
+  });
+});

@@ -246,6 +246,9 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       });
     }
 
+    // The block time lets the live path judge the native/USD reference against
+    // the trade rather than the wall clock (a catch-up days behind keeps its
+    // USD; a gap replay of an old range is not valued at today's rate).
     let valuation = await this.priceService.valueSwap(
       tradeTimePair ?? pair,
       amounts.amount0In,
@@ -253,6 +256,7 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       amounts.amount0Out,
       amounts.amount1Out,
       at,
+      event.ts,
     );
     // No trade-time reserves to dust-check the execution price against (only
     // today's): an unchecked price could set a candle's high/low forever.
