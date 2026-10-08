@@ -111,8 +111,8 @@ const buyX = (block: number, ts: number) =>
   v2Swap(XU, block, ts, TRADER_A, { amount0In: 0n, amount1In: 250n * E6, amount0Out: 100n * E18, amount1Out: 0n });
 
 /**
- * The window the W2 replay drains: the reference trades at 2,400, 2,410 and
- * 2,420 in its first ten seconds, then the swaps the rate is for.
+ * A window like those the W2 replay drains: the reference trades at 2,400,
+ * 2,410 and 2,420 in its first ten seconds, then the swaps the rate is for.
  */
 const WINDOW: DecodedEvent[] = [
   refTrade(100, T0, 2_400n),
@@ -125,7 +125,8 @@ const WINDOW: DecodedEvent[] = [
 
 /**
  * A fresh store holding the tokens and `pools`, with the real services over
- * it. `historical: false` builds the indexer without a rate source (b1 alone).
+ * it. `historical: false` builds the indexer without a rate source, as it
+ * was wired before this change.
  * `reads` counts the rate source's calls and the reference reads under it.
  */
 async function setup(
