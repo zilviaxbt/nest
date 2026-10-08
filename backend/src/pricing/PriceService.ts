@@ -824,9 +824,10 @@ export class PriceService {
    * previous batch flush — fine here: FACTOR=50 is a 50x band, and no real pool
    * moves anywhere near that in 5 seconds. The check targets 100x+ artifacts.
    * A v4 swap brings the pool as that swap left it instead (SwapIndexer), since
-   * the cached v4 row never expires. A gap replay is handed today's row; the
-   * stable-quoted branch then stores no price rather than check one against
-   * it (valueStableQuoted).
+   * the cached v4 row never expires, and so does a v3 swap on a pool without
+   * WETH, since a v3 row's balances are read at the chain head. A gap replay
+   * is handed today's row; the stable-quoted branch then stores no price
+   * rather than check one against it (valueStableQuoted).
    */
   private async priceNearReserveRatio(pair: Pair, quoteToken: string, price: number): Promise<boolean> {
     const FACTOR = 50;
@@ -844,11 +845,12 @@ export class PriceService {
 
   /**
    * Value a swap: execution price of the non-native token and traded volume.
-   * Without `at` it is valued at the pool the caller passes (as stored, or
-   * for a v4 swap as that swap left it), at the rate whose reference is fresh
-   * at `tradeTs`, the trade's block time (see getNativeUsd; omitted, the wall
-   * clock). A stable-quoted price is checked only against a pool state from
-   * no more than 900 s after `tradeTs` (valueStableQuoted). With `at` (a
+   * Without `at` it is valued at the pool the caller passes (as stored, or as
+   * the swap left it: every v4 swap, and a v3 swap on a pool without WETH),
+   * at the rate whose reference is fresh at `tradeTs`, the trade's block time
+   * (see getNativeUsd; omitted, the wall clock). A stable-quoted price is
+   * checked only against a pool state from no more than 900 s after
+   * `tradeTs` (valueStableQuoted). With `at` (a
    * refill of an old swap) nothing current may leak in: the rate is
    * `at.ethUsd`, the dust check runs against the trade-time reserves the
    * caller put on `pair`, and a non-native pair gets no routed native/USD
@@ -966,7 +968,10 @@ export class PriceService {
    *    against today's row, a replayed print was kept or dropped by how far
    *    the token had moved since: an honest one dropped after a move of more
    *    than 50x, a dust print far off its own pool kept when today's matched.
-   *    A v4 swap brings its own post-swap state, stamped with its time.
+   *    A v3 or v4 swap brings its own post-swap state, stamped with its time
+   *    (SwapIndexer). This rule cannot date a v3 row: its reserves are token
+   *    balances read at the chain head, at discovery and by V3StateRefresher,
+   *    under a last_ts that follows its swaps.
    *  - price is the token1-per-token0 ratio, of these same net legs.
    * A stable whose token row is not indexed yet has no decimals to read its
    * leg with (the 18 fallback would misstate 6-decimal USDG by 10^12), so the

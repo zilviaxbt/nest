@@ -197,15 +197,17 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         ? this.v3Amounts(event)
         : this.v2Amounts(event);
 
-    // The pool as this trade left it (v4 only), which the valuation's dust
-    // check runs against on the live path and on a refill alike. The live
-    // path cannot use the row getKnown serves instead: it is cached with no
-    // expiry, so a pool initialized while the indexer runs stays at its
-    // Initialize-time zero reserves there (every dust print passed; in review
-    // a 1-wei buy against 1 raw USDG was stored at $1e12), and one first read
-    // after a restart keeps that read's reserves (an honest price after a
-    // move of more than 50x was dropped).
+    // The pool as this trade left it, which the valuation's dust check runs
+    // against instead of the stored row: for every v4 swap, on the live path
+    // and on a refill alike, and for a v3 swap on a pool without WETH (below).
+    // The live v4 path cannot use the row getKnown serves instead: it is
+    // cached with no expiry, so a pool initialized while the indexer runs
+    // stays at its Initialize-time zero reserves there (every dust print
+    // passed; in review a 1-wei buy against 1 raw USDG was stored at $1e12),
+    // and one first read after a restart keeps that read's reserves (an
+    // honest price after a move of more than 50x was dropped).
     let tradeTimePair: Pair | null = null;
+    const v3WithoutWeth = isV3 && pair.token0 !== this.wnative && pair.token1 !== this.wnative;
     if (isV4) {
       // Post-swap state rides on every v4 Swap: price always; virtual reserves
       // whenever the pool reports active liquidity (a custom-accounting hook
@@ -256,6 +258,32 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         logIndex: event.logIndex,
         ts: event.ts,
       });
+      // A v3 row cannot be the pool a stable-quoted price is checked against
+      // (on a pool without WETH that valuation is the only one reading the
+      // state). Its reserves are token balances read at the chain head, when
+      // the pool is first stored and then only by V3StateRefresher, which
+      // re-reads recently created pools only, while its last_ts follows the
+      // swaps: a pool a gap replay first stores, or one quiet since its last
+      // re-read, holds today's balances under a time that looks like the
+      // trade's. A v3 Swap reports the pool's post-swap price and active
+      // liquidity, with v4's Q64.96 math, so the check uses that state, as on
+      // v4. The row keeps its balances, and a WETH pool's check keeps the row.
+      if (v3WithoutWeth) {
+        const reserves = v4VirtualReserves(
+          this.toBigInt(event.args.liquidity),
+          this.toBigInt(event.args.sqrtPriceX96),
+        );
+        if (reserves) {
+          tradeTimePair = {
+            ...pair,
+            reserve0: reserves.reserve0.toString(),
+            reserve1: reserves.reserve1.toString(),
+            sqrtPriceX96: String(event.args.sqrtPriceX96),
+            lastBlock: event.block,
+            lastTs: event.ts,
+          };
+        }
+      }
     }
 
     // The block time lets the live path judge the native/USD reference against
@@ -272,9 +300,13 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     );
     // A refill with no trade-time reserves to dust-check the execution price
     // against (only today's): an unchecked price could set a candle's
-    // high/low forever. A live swap without them is checked against the row,
-    // which a stable-quoted swap accepts only from within 900 s after it.
+    // high/low forever. A live v2 or v4 swap without them is checked against
+    // the row, which a stable-quoted swap accepts only from within 900 s
+    // after it. A v3 row's balances carry no time of their own, so a v3 swap
+    // on a pool without WETH that reports no active liquidity gets no USD
+    // price; its USD stays.
     if (at && !tradeTimePair) valuation = { ...valuation, price: null, priceUsd: null };
+    if (v3WithoutWeth && !tradeTimePair) valuation = { ...valuation, priceUsd: null };
 
     const baseIsToken0 = this.baseIsToken0(pair.token0, pair.token1);
 

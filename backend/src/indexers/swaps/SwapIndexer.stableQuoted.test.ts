@@ -21,7 +21,8 @@ import { SwapIndexer } from "./SwapIndexer";
  * a catch-up three days behind the wall clock, so every USD figure here also
  * depends on the reference being judged at the trade's block time (b1). The
  * review cases at the end cover a v2 round trip of the stable, the dust check
- * on v4 pools, and the windows after a skip-ahead past a day.
+ * on v4 and v3 pools (live and in a gap replay), a gap replay over a v2 pool,
+ * and the windows after a skip-ahead past a day.
  */
 
 const WETH = "0x0bd7d308f8e1639fab988df18a8011f41eacad73";
@@ -99,9 +100,10 @@ const EVENTS: DecodedEvent[] = [
 /**
  * A fresh store holding the tokens and `pools`, with the real PairService,
  * PriceService and rollups over it. `v4Managers` admits v4 swaps from those
- * PoolManagers (none by default, as for the v2 batch).
+ * PoolManagers (none by default, as for the v2 batch). `contracts` answers the
+ * pool reads for a pool the batch discovers (by default none is read).
  */
-async function setup(pools: readonly Pair[] = POOLS, v4Managers: string[] = []) {
+async function setup(pools: readonly Pair[] = POOLS, v4Managers: string[] = [], contracts: unknown = {}) {
   const env = makeEnv();
   for (const [address, symbol, decimals] of [
     [WETH, "WETH", 18],
@@ -120,11 +122,12 @@ async function setup(pools: readonly Pair[] = POOLS, v4Managers: string[] = []) 
     trustedFactories: [FACTORY],
     minLiquidityNative: 0,
   } as never);
-  // Every pool here is stored, so resolving one never reaches the chain.
+  // Unless `contracts` says otherwise, every pool here is stored, so resolving
+  // one never reaches the chain.
   const pairService = new PairService(
     env.repos.pairs,
     { ensure: async () => undefined } as never,
-    {} as never,
+    contracts as never,
     new NoopLogger(),
     { trustedFactories: [FACTORY], mode: "observe" },
   );
@@ -435,6 +438,125 @@ describe("SwapIndexer flush of a gap replay over a v2 pool quoted in USDG", () =
     // still checks it: the honest price is kept and the dust print dropped.
     const { q } = await replay(xuStored(10_000n, 25_000n, 99, tradeTs - 5));
     expect(q("SELECT price_usd FROM swaps ORDER BY block")).toEqual([{ price_usd: 2.5 }, { price_usd: null }]);
+  });
+});
+
+describe("SwapIndexer flush over a v3 pool quoted in USDG: the 50x check uses the pool as the swap left it", () => {
+  const XU3 = "0xa000000000000000000000000000000000000009";
+  const Q96 = 1n << 96n;
+  /** sqrtPriceX96 at `usdgPerX` USDG per X (raw ratio usdgPerX × 1e6 / 1e18). */
+  const sqrtAt = (usdgPerX: number) => BigInt(Math.floor(Math.sqrt((usdgPerX * 1e6) / 1e18) * 2 ** 96));
+  /** Active liquidity with 25,000 USDG of virtual reserve at `usdgPerX`. */
+  const liquidityAt = (usdgPerX: number) => (25_000n * E6 * Q96) / sqrtAt(usdgPerX);
+  const now = Math.floor(Date.now() / 1000);
+  /** Ten days ago, when X traded at 2.5 USDG. A gap replay drains that range today. */
+  const tradeTs = now - 10 * 86_400;
+
+  /** A v3 Swap at `ts`: `amount0` / `amount1` from the pool's side (positive = paid in), and its post-swap state. */
+  function v3Swap(block: number, ts: number, trader: string, amount0: bigint, amount1: bigint, usdgPerX: number): DecodedEvent {
+    return {
+      abi: "UniswapV3Pool",
+      event: "Swap",
+      contract: XU3,
+      block,
+      ts,
+      txHash: `0x${block.toString(16).padStart(64, "0")}`,
+      logIndex: 0,
+      args: {
+        sender: trader,
+        recipient: trader,
+        amount0,
+        amount1,
+        sqrtPriceX96: sqrtAt(usdgPerX),
+        liquidity: liquidityAt(usdgPerX),
+        tick: 0n,
+      },
+    } as unknown as DecodedEvent;
+  }
+
+  /** X/USDG as a v3 row: its reserves are the pool's token balances, at its price `usdgPerX`. */
+  const xu3 = (x: bigint, usdg: bigint, usdgPerX: number, lastBlock: number, lastTs: number): Pair => ({
+    ...pool(XU3, X, USDG, x * E18, usdg * E6),
+    version: "v3",
+    sqrtPriceX96: sqrtAt(usdgPerX).toString(),
+    lastBlock,
+    lastTs,
+  });
+
+  const REPLAYED = [
+    // A buys 100 X for 250 USDG, on the pool's 2.5 then.
+    v3Swap(100, tradeTs, TRADER_A, -100n * E18, 250n * E6, 2.5),
+    // An exact-output buy of 1e9 wei of X, rounded up to 1 raw USDG: 1,000 USDG per X, 400x the pool then.
+    v3Swap(101, tradeTs + 1, TRADER_B, -1_000_000_000n, 1n, 2.5),
+  ];
+
+  /**
+   * The range replayed over a store holding `stored` and the reference (which
+   * traded a minute ago), with the chain head's X/USDG pool being `head`: what
+   * the pool's own reads answer when the replay first meets it.
+   */
+  async function replay(stored: readonly Pair[], head: Pair) {
+    const contracts = {
+      getPoolState: async () => ({
+        version: "v3",
+        token0: X,
+        token1: USDG,
+        factory: FACTORY,
+        reserve0: BigInt(head.reserve0),
+        reserve1: BigInt(head.reserve1),
+        sqrtPriceX96: BigInt(head.sqrtPriceX96 ?? "0"),
+        feeTier: 3000,
+      }),
+      poolRegistration: async () => ({ status: "registered" }),
+    };
+    const s = await setup([{ ...POOLS[0], lastBlock: 1_000_000, lastTs: now - 60 }, ...stored], [], contracts);
+    // LogPoller resolves a window's unknown pools first, at its first block and last time.
+    await s.pairService.ensureMany([XU3], 100, tradeTs + 1, 4);
+    for (const e of REPLAYED) await s.indexer.handleEvent(e);
+    await s.indexer.flush();
+    return s;
+  }
+
+  it("checks a replayed trade on a pool the replay itself stores against the trade's state, not the head's balances", async () => {
+    // Created inside the skipped range and quiet since: the replay stores the
+    // pool with the chain head's balances under the window's own time, and no
+    // v3 swap rewrites them. After X rose 100x, judged against those, the
+    // honest print was dropped and the dust print kept; with X flat, the reverse.
+    for (const head of [xu3(1_000n, 250_000n, 250, 0, 0), xu3(10_000n, 25_000n, 2.5, 0, 0)]) {
+      const { q } = await replay([], head);
+      expect(q(`SELECT reserve1, last_ts FROM pairs WHERE address = '${XU3}'`)).toEqual([
+        { reserve1: head.reserve1, last_ts: tradeTs + 1 },
+      ]);
+      expect(q("SELECT block, price_usd, amount_usd FROM swaps ORDER BY block")).toEqual([
+        { block: 100, price_usd: 2.5, amount_usd: 250 },
+        { block: 101, price_usd: null, amount_usd: 0.000001 },
+      ]);
+      expect(q(`SELECT DISTINCT open, high, low, close FROM candles WHERE pair = '${XU3}'`)).toEqual([
+        { open: 2.5, high: 2.5, low: 2.5, close: 2.5 },
+      ]);
+    }
+  });
+
+  it("checks a replayed trade on a pool that has traded since against the trade's state too, so it scores", async () => {
+    // Stored a minute ago, after X rose 100x: no longer the pool the trade met.
+    const today = xu3(1_000n, 250_000n, 250, 1_000_000, now - 60);
+    const { q, pnl } = await replay([today], today);
+    expect(q("SELECT block, price_usd FROM swaps ORDER BY block")).toEqual([
+      { block: 100, price_usd: 2.5 },
+      { block: 101, price_usd: null },
+    ]);
+    expect(new Map(pnl()).get(`${TRADER_A}|${X}`)).toMatchObject({ trade_count: 1, priced_trade_count: 1 });
+  });
+
+  it("keeps an honest price on a live pool whose stored balances date from before a 100x move", async () => {
+    // V3StateRefresher re-reads only recently created pools, so an older one
+    // keeps the balances it was first stored with, while its last_ts and
+    // price follow its swaps.
+    const { indexer, q } = await setup([POOLS[0], xu3(10_000n, 25_000n, 250, 99, T - 10)]);
+    // X now trades at 250: a buy of 1 X for 250 USDG.
+    await indexer.handleEvent(v3Swap(100, T, TRADER_A, -1n * E18, 250n * E6, 250));
+    await indexer.flush();
+    expect(q("SELECT price_usd, amount_usd FROM swaps")).toEqual([{ price_usd: 250, amount_usd: 250 }]);
   });
 });
 

@@ -894,6 +894,108 @@ describe("SwapIndexer historical valuation (V4SwapReconciler refills)", () => {
 });
 
 /**
+ * A v3 row's reserves are the pool's token balances, read at the chain head
+ * when the pool is first stored and again only by V3StateRefresher, while its
+ * last_ts follows the pool's swaps. On a pool without WETH, which the
+ * stable-quoted valuation band-checks, the swap's own post-swap state stands
+ * in for the row, as on v4. A v3 WETH pool keeps the stored row.
+ */
+describe("SwapIndexer valuation state for v3 swaps", () => {
+  const Q96 = 1n << 96n;
+  const OTHER = "0xcccc000000000000000000000000000000000000";
+  /** The pool as stored: balances read long after the trade, under a last_ts its swaps keep current. */
+  const stored = (token0: string, token1: string): Pair => ({
+    ...pair(token0, token1),
+    version: "v3",
+    reserve0: "1",
+    reserve1: "1",
+    sqrtPriceX96: (Q96 * 1000n).toString(),
+    lastBlock: 99,
+    lastTs: 1_700_000_000,
+  });
+
+  function v3Swap(liquidity: bigint): DecodedEvent {
+    return {
+      abi: "UniswapV3Pool",
+      event: "Swap",
+      contract: POOL,
+      block: 100,
+      ts: 1_700_000_100,
+      txHash: "0xtx",
+      logIndex: 0,
+      args: { amount0: -10n, amount1: 20n, recipient: TRADER, sqrtPriceX96: Q96, liquidity, tick: 0n },
+    } as unknown as DecodedEvent;
+  }
+
+  function harness(row: Pair) {
+    const valued: Pair[] = [];
+    const inserted: Swap[] = [];
+    const noop = async () => {};
+    const indexer = new SwapIndexer(
+      { ensure: async () => row } as never,
+      {
+        valueSwap: async (p: Pair) => {
+          valued.push(p);
+          return { price: 2, priceUsd: 2, amountNative: 1, amountUsd: 1 };
+        },
+      } as never,
+      txRepos({
+        swaps: {
+          insertMany: async (rows: Swap[]) => {
+            inserted.push(...rows);
+            return rows.map((r) => r.id);
+          },
+        },
+        pairs: { updateSqrtPrice: noop },
+        swapArchive: { insertMany: noop },
+      }),
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      undefined,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+    );
+    return { indexer, valued, inserted };
+  }
+
+  it("values a swap on a pool without WETH against its own post-swap state, at its block and time", async () => {
+    const { indexer, valued } = harness(stored(BASE, OTHER));
+    await indexer.handleEvent(v3Swap(10n ** 21n));
+    // L = 1e21 at sqrtP = 1.0: both virtual reserves equal L.
+    expect(valued[0]).toMatchObject({
+      address: POOL,
+      version: "v3",
+      reserve0: (10n ** 21n).toString(),
+      reserve1: (10n ** 21n).toString(),
+      sqrtPriceX96: Q96.toString(),
+      lastBlock: 100,
+      lastTs: 1_700_000_100,
+    });
+  });
+
+  it("gives a swap on a pool without WETH that reports no active liquidity no USD price, keeping its USD", async () => {
+    const row = stored(BASE, OTHER);
+    const { indexer, valued, inserted } = harness(row);
+    await indexer.handleEvent(v3Swap(0n));
+    await indexer.flush();
+    expect(valued[0]).toBe(row);
+    expect(inserted[0]).toMatchObject({ price: 2, priceUsd: null, amountNative: 1, amountUsd: 1 });
+  });
+
+  it("keeps valuing a WETH pool's swap against the stored row, with or without active liquidity", async () => {
+    for (const liquidity of [10n ** 21n, 0n]) {
+      const row = stored(BASE, WNATIVE);
+      const { indexer, valued, inserted } = harness(row);
+      await indexer.handleEvent(v3Swap(liquidity));
+      await indexer.flush();
+      expect(valued[0]).toBe(row);
+      expect(inserted[0]).toMatchObject({ price: 2, priceUsd: 2 });
+    }
+  });
+});
+
+/**
  * The native/USD reference is judged against the trade's block time (b1), so
  * the indexer must hand valueSwap the event's own timestamp, on the live path
  * (where it decides the rate) and on a refill alike.
