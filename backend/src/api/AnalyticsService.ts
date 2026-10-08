@@ -1,4 +1,4 @@
-import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
+import type { IngestGapRow, IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
 import { AUTOMATED_CRITERIA, DEMO_PIN_ROW, demoPinAddress } from "../services/automatedTrader";
 import { computeDeployerHistory, deployerTier, DEPLOYER_SCORE_CRITERIA } from "../services/deployerScore";
 import {
@@ -362,6 +362,17 @@ const INTERVALS: Record<string, number> = {
   "1d": 86400,
 };
 
+/** One listable-pairs read, with the ingest-gap ledger read just before it (see AnalyticsService.sharedListable). */
+interface ListableRead {
+  readonly pairs: readonly Pair[];
+  /**
+   * Every unresolved ingest gap, read before `pairs`, or the error that read
+   * failed with. Only a confirmed build uses it, so only a confirmed build
+   * fails on that error.
+   */
+  readonly owed: readonly IngestGapRow[] | Error;
+}
+
 /**
  * Read/query layer for the API. Composes repositories + PriceService into the
  * DTOs the frontend consumes. Kept separate from HTTP concerns so the same logic
@@ -400,7 +411,8 @@ export class AnalyticsService {
   /**
    * The listable-pairs read in flight, if any. Every pairs() build starts with
    * that read: every pair quoted in a listed asset (up to 500k rows on
-   * production) plus a batched token read for the stablecoin check. It is the
+   * production) plus a batched token read for the stablecoin check, after the
+   * owed ranges the confirmed gate needs (see readListable). It is the
    * largest read in a build; a whole cold GET /pairs?sort=liquidity&limit=50
    * took 16 s on production on 2026-10-07. Builds that overlap the read share
    * it rather than each issuing their own, and a version filter is applied to
@@ -410,7 +422,7 @@ export class AnalyticsService {
    * Sharing therefore adds no staleness, and the list is held no longer than
    * the builds using it (nest-api restarts at 1000 MB).
    */
-  private listableInflight: Promise<readonly Pair[]> | undefined;
+  private listableInflight: Promise<ListableRead> | undefined;
 
   // Per-query search cache. Typeahead re-fires the same normalized query from
   // many clients at once; a few seconds of staleness collapses those into one
@@ -481,17 +493,39 @@ export class AnalyticsService {
   }
 
   /**
-   * {@link listablePairs}, shared by every build that overlaps the read (see
-   * {@link listableInflight}). Read-only, because several builds may hold the
-   * same array: each one sorts its own copy.
+   * {@link listablePairs} with the owed ranges read first, shared by every
+   * build that overlaps the read (see {@link listableInflight}). Read-only,
+   * because several builds may hold the same array: each one sorts its own
+   * copy.
    */
-  private sharedListablePairs(): Promise<readonly Pair[]> {
+  private sharedListable(): Promise<ListableRead> {
     if (this.listableInflight) return this.listableInflight;
-    const pending: Promise<readonly Pair[]> = this.listablePairs().finally(() => {
+    const pending: Promise<ListableRead> = this.readListable().finally(() => {
       if (this.listableInflight === pending) this.listableInflight = undefined;
     });
     this.listableInflight = pending;
     return pending;
+  }
+
+  /**
+   * The ledger first, then the pools, for the confirmed gate. GapReplayer
+   * deletes a range only after its replay is flushed, so a range missing from
+   * this read is already in the pool read after it. Read the other way round,
+   * a range whose replay finished between the two reads was gone from the
+   * ledger while the pool read still held its pools' pre-replay reserves, and
+   * the confirmed list ranked a drained pool at WETH it no longer held. A
+   * build that joins this read in flight could not read the ledger before it
+   * at all, so every read takes it: about 1,300 rows on production on
+   * 2026-10-07.
+   */
+  private async readListable(): Promise<ListableRead> {
+    let owed: readonly IngestGapRow[] | Error;
+    try {
+      owed = await this.repos.ingestGaps.listAll();
+    } catch (err) {
+      owed = err instanceof Error ? err : new Error(String(err));
+    }
+    return { pairs: await this.listablePairs(), owed };
   }
 
   private now(): number {
@@ -786,7 +820,7 @@ export class AnalyticsService {
     confirmed = false,
   ): Promise<PairDTO[]> {
     const stats = await this.dayStats();
-    const listable = await this.sharedListablePairs();
+    const { pairs: listable, owed } = await this.sharedListable();
     // The version filter and the reserve gate run before the pre-sort and the
     // DTO slice below, so the limit × 4 budget goes only to pairs the caller
     // can use. Filtering the finished list instead would leave the DeFi
@@ -794,10 +828,14 @@ export class AnalyticsService {
     // branch makes a fresh array to sort, because other builds may hold the
     // shared one.
     const wanted = versions ? new Set<PairVersion>(versions) : undefined;
-    // The owed ranges are a small table (about 1,300 rows on production on
-    // 2026-10-07), read only for a confirmed build. A routine skip-ahead near
-    // the head does not count, or every pool not traded since would drop out.
-    const owedThrough = confirmed ? owedThroughBlock(await this.repos.ingestGaps.listAll(), this.now()) : null;
+    // The owed ranges as they stood before the pool read (see readListable).
+    // A routine skip-ahead near the head does not count, or every pool not
+    // traded since would drop out.
+    let owedThrough: number | null = null;
+    if (confirmed) {
+      if (owed instanceof Error) throw owed;
+      owedThrough = owedThroughBlock(owed, this.now());
+    }
     const candidates =
       wanted || confirmed
         ? listable.filter(

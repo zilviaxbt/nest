@@ -37,19 +37,26 @@ import type { Pair } from "../types";
  * is back. Two hours covers that window and the drain after it. A range longer
  * than an hour of chain (36,000 blocks at about 10 a second) is an outage, not
  * a skip, and counts at once.
+ *
+ * The length is the row's as it stands, the blocks still owed: GapReplayer
+ * raises from_block as it drains, and ingest_gaps keeps no length from when
+ * the range was recorded. So once replay has brought an outage under two
+ * hours old down to 36,000 owed blocks, it is left out like a skip of that
+ * size, until it is replayed or turns two hours old. Counting it until it is
+ * replayed would need that recorded length stored, a schema change.
  */
 export const ROUTINE_SKIP_MAX_AGE_SECONDS = 2 * 60 * 60;
 export const ROUTINE_SKIP_MAX_BLOCKS = 36_000;
 
 /**
  * Whether the gate leaves `gap` out as a routine skip-ahead: pending, recorded
- * less than {@link ROUTINE_SKIP_MAX_AGE_SECONDS} ago, and at most
- * {@link ROUTINE_SKIP_MAX_BLOCKS} long. Its blocks are owed the way the live
- * tail's own lag is. Counted, it gated every pool not traded since the skip:
- * a build just after one could list nothing at all, and while GapReplayer was
- * busy with a long range the list held only pools traded since. The cost is
- * that a pool drained inside such a range keeps its old reserves until the
- * range is replayed or ages past the limit.
+ * less than {@link ROUTINE_SKIP_MAX_AGE_SECONDS} ago, and with at most
+ * {@link ROUTINE_SKIP_MAX_BLOCKS} blocks still owed. Its blocks are owed the
+ * way the live tail's own lag is. Counted, it gated every pool not traded
+ * since the skip: a build just after one could list nothing at all, and while
+ * GapReplayer was busy with a long range the list held only pools traded
+ * since. The cost is that a pool drained inside such a range keeps its old
+ * reserves until the range is replayed or ages past the limit.
  */
 export function isRoutineSkip(gap: IngestGapRow, nowSec: number): boolean {
   return (

@@ -6,7 +6,7 @@ import type {
   IMetaRepository,
   IPairRepository,
 } from "../interfaces";
-import { dexHeadLeadBlocks, DEX_LIVE_LAG_YIELD_BLOCKS } from "../indexer/dexLivePriority";
+import { checkDexLiveTail, dexHeadLeadBlocks } from "../indexer/dexLivePriority";
 import type { Pair } from "../types";
 
 /**
@@ -81,8 +81,13 @@ export class V3StateRefresher implements ILifecycle {
     if (!this.running || this.inFlight) return;
     this.inFlight = true;
     try {
-      const lead = await dexHeadLeadBlocks(this.client, this.meta);
-      if (lead != null && lead > DEX_LIVE_LAG_YIELD_BLOCKS) {
+      // The shared sticky gate every DB or RPC job consults, not a one-off
+      // look at the lag. A skip-ahead leaves the tail about 440 blocks behind,
+      // under the 500 yield line, and the gate holds every gated job until the
+      // tail is back to 350; a one-off look let this pass and its deep pass (a
+      // table scan and up to 300 more reads) run inside that catch-up.
+      const { lead, behind } = await checkDexLiveTail(this.client, this.meta);
+      if (behind) {
         this.logger.debug("V3 refresh skipped — live lag high", { lag: lead });
         return;
       }
@@ -111,6 +116,7 @@ export class V3StateRefresher implements ILifecycle {
 
       let refreshed = 0;
       let unchanged = 0;
+      let stoppedBehind = false;
       for (const pool of pools) {
         if (!this.running) break;
         try {
@@ -128,6 +134,15 @@ export class V3StateRefresher implements ILifecycle {
             unchanged++;
             continue;
           }
+          // Each read goes to whichever endpoint answers it then, so the check
+          // at the start of the pass says nothing about the endpoint behind
+          // these: the breaker can go back to a lagging node mid-pass while the
+          // fallback fails. Checked again before every write, after the reads
+          // it would write, and a failed check writes nothing (the catch below).
+          if (await this.headBehindWatermark()) {
+            stoppedBehind = true;
+            break;
+          }
           await this.pairs.updateV3State(pool.address, sqrtPriceX96, reserve0, reserve1, pool.lastBlock, pool.lastTs);
           refreshed++;
         } catch (err) {
@@ -137,10 +152,22 @@ export class V3StateRefresher implements ILifecycle {
           });
         }
       }
-      this.logger.debug("V3 state refreshed", { refreshed, unchanged, scanned: pools.length, deep: deep.length });
+      this.logger.debug("V3 state refreshed", {
+        refreshed,
+        unchanged,
+        scanned: pools.length,
+        deep: deep.length,
+        stoppedBehind,
+      });
     } finally {
       this.inFlight = false;
     }
+  }
+
+  /** Whether the endpoint answering now is behind the DEX watermark ({@link dexHeadLeadBlocks}). */
+  private async headBehindWatermark(): Promise<boolean> {
+    const lead = await dexHeadLeadBlocks(this.client, this.meta);
+    return lead !== null && lead < 0;
   }
 }
 

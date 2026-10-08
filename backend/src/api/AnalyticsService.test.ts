@@ -529,20 +529,108 @@ describe("AnalyticsService.pairs confirmed reserves", () => {
     expect(addresses(await service.pairs(10, "liquidity", undefined, true))).toEqual([LIVE_V2, LIVE_V3]);
   });
 
-  it("reads the owed ranges only for a confirmed build, and caches that list under its own key", async () => {
+  it("reads the owed ranges just before each pool read, and caches a confirmed list under its own key", async () => {
     const { repos, service } = await setup();
     const gapReads = vi.spyOn(repos.ingestGaps, "listAll");
     const reads = vi.spyOn(repos.pairs, "listByQuote");
 
     const plain = await service.pairs(10, "liquidity", ["v2", "v3"]);
-    expect(gapReads).not.toHaveBeenCalled();
-
     const confirmed = await service.pairs(10, "liquidity", ["v2", "v3"], true);
     expect(confirmed).not.toBe(plain);
     expect(await service.pairs(10, "liquidity", ["v3", "v2"], true)).toBe(confirmed);
     expect(await service.pairs(10, "liquidity", ["v2", "v3"])).toBe(plain);
-    expect(gapReads).toHaveBeenCalledTimes(1);
+    // Every pool read takes the ledger first, so a confirmed build can join any of them.
     expect(reads).toHaveBeenCalledTimes(2);
+    expect(gapReads).toHaveBeenCalledTimes(2);
+    expect(gapReads.mock.invocationCallOrder[0]).toBeLessThan(reads.mock.invocationCallOrder[0]);
+    expect(reads.mock.invocationCallOrder[0]).toBeLessThan(gapReads.mock.invocationCallOrder[1]);
+    expect(gapReads.mock.invocationCallOrder[1]).toBeLessThan(reads.mock.invocationCallOrder[1]);
+  });
+
+  /** GapReplayer finishing PENDING_GAP: the Sync that drained BEFORE_PENDING is flushed, then the row is deleted. */
+  async function replayPendingGap(repos: IRepositories): Promise<void> {
+    await repos.pairs.updateReserves(BEFORE_PENDING, "0", "0", 180, 1_700_000_100);
+    await repos.ingestGaps.delete(PENDING_GAP.fromBlock, PENDING_GAP.toBlock);
+  }
+
+  it("keeps a pool out when its range is replayed during the pool read", async () => {
+    // The gate read the ledger after the pools. A range finished between the
+    // two reads was gone from the ledger while the pool read held its pools'
+    // pre-replay reserves, so the confirmed list ranked a drained pool first at
+    // WETH it no longer held, and the BFF cached that for a minute.
+    const { repos, price } = await setup();
+    await repos.ingestGaps.delete(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    vi.spyOn(repos.pairs, "listByQuote").mockImplementationOnce(async (quote, limit) => {
+      const snapshot = await read(quote, limit);
+      await replayPendingGap(repos);
+      return snapshot;
+    });
+    const lp = () => makeService(repos, {}, price).pairs(10, "liquidity", ["v2", "v3"], true);
+
+    expect(addresses(await lp())).toEqual([BEFORE_PARKED, AT_GAP_END, LIVE_V2, LIVE_V3]);
+    // The next build sees the replay and ranks the drained pool by what it holds.
+    expect((await lp()).map((r) => [r.address, r.liquidityUsd])).toEqual([
+      [BEFORE_PARKED, 2_800_000],
+      [AT_GAP_END, 2_400_000],
+      [LIVE_V2, 200_000],
+      [LIVE_V3, 160_000],
+      [BEFORE_PENDING, 0],
+    ]);
+  });
+
+  it("keeps a pool out when a confirmed build joins a pool read taken before its range was replayed", async () => {
+    // A build sharing a read already in flight has no ledger read of its own
+    // from before that read began: reading the ledger first in the build
+    // itself would see the range gone and confirm the pool from the older read.
+    const { repos, price } = await setup();
+    await repos.ingestGaps.delete(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+    const service = makeService(repos, {}, price);
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reads = vi.spyOn(repos.pairs, "listByQuote").mockImplementationOnce(async (quote, limit) => {
+      const snapshot = await read(quote, limit);
+      await held;
+      return snapshot;
+    });
+
+    const plain = service.pairs(10, "liquidity", ["v2", "v3"]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await replayPendingGap(repos);
+    const confirmed = service.pairs(10, "liquidity", ["v2", "v3"], true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    expect(addresses(await confirmed)).toEqual([BEFORE_PARKED, AT_GAP_END, LIVE_V2, LIVE_V3]);
+    await plain;
+    // It joined the plain build's read.
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails only the confirmed builds when the ledger read before a shared pool read fails", async () => {
+    const { repos, price } = await setup();
+    const service = makeService(repos, {}, price);
+    vi.spyOn(repos.ingestGaps, "listAll").mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    const reads = vi.spyOn(repos.pairs, "listByQuote").mockImplementation(async (quote, limit) => {
+      // Hold the read open so both builds share it.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return read(quote, limit);
+    });
+
+    const [plain, confirmed] = await Promise.allSettled([
+      service.pairs(10, "liquidity", ["v2", "v3"]),
+      service.pairs(10, "liquidity", ["v2", "v3"], true),
+    ]);
+    expect(plain.status).toBe("fulfilled");
+    expect(confirmed).toMatchObject({ status: "rejected", reason: { message: "canceling statement due to statement timeout" } });
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    // The next confirmed build reads the ledger again.
+    expect(addresses(await service.pairs(10, "liquidity", ["v2", "v3"], true))).toEqual([LIVE_V2, LIVE_V3]);
   });
 
   it("leaves a routine skip-ahead out, so a skip near the head does not empty the list", async () => {

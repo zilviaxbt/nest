@@ -116,9 +116,21 @@ function observeLiveLag(lag: number): boolean {
  * caller should yield now. No watermark yet ⇒ false, as in the blocking form.
  */
 export async function isDexLiveTailBehind(client: IChainClient, meta: IMetaRepository): Promise<boolean> {
-  const lag = await dexLiveLagBlocks(client, meta);
-  if (lag === null) return false;
-  return observeLiveLag(lag);
+  return (await checkDexLiveTail(client, meta)).behind;
+}
+
+/**
+ * {@link isDexLiveTailBehind} for a job that also needs the sign of the lead
+ * ({@link dexHeadLeadBlocks}): the same single look, folded into the same
+ * sticky gate, returned with the unclamped lead.
+ */
+export async function checkDexLiveTail(
+  client: IChainClient,
+  meta: IMetaRepository,
+): Promise<{ lead: number | null; behind: boolean }> {
+  const lead = await dexHeadLeadBlocks(client, meta);
+  if (lead === null) return { lead, behind: false };
+  return { lead, behind: observeLiveLag(Math.max(0, lead)) };
 }
 
 export async function waitWhileDexLiveLagHigh(

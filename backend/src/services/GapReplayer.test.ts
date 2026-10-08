@@ -4,6 +4,7 @@ import type { BackfillUpdate, IBackfillTracker, IngestGap } from "../interfaces"
 import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../indexer/dexLivePriority";
 import type { ExplorerLagGateStatus } from "../indexer/explorerLagGate";
 import type { ReplayStatusMetrics } from "../monitoring/types";
+import { BeyondHeadError } from "../rpc/FailoverChainClient";
 import type { AppConfig } from "../types";
 import { GapReplayer, MAX_CHUNK_ATTEMPTS, newestGap } from "./GapReplayer";
 
@@ -126,25 +127,36 @@ function harness(opts: {
   onHead?: (call: number) => void;
   /** Error message thrown by failAlways chunks. */
   failMessage?: string;
-  /** The DEX watermark, and the chain head before `lag` (default 1,000). */
+  /** The DEX watermark, and the chain head before `lag` (default 1,000; setHead() moves the head alone). */
   head?: number;
+  /**
+   * Refuse a chunk reaching past the chain head with BeyondHeadError, as
+   * FailoverChainClient does for any block the endpoint in use has not reached.
+   */
+  beyondHead?: boolean;
 }) {
   const store = gapStore(opts.gaps);
   const head = opts.head ?? 1_000;
+  let chainHead = head;
   const ranges: Array<[number, number]> = [];
   const failed = new Set<number>();
   const attemptsByFrom = new Map<number, number>();
   let headCalls = 0;
   let explorerGateCalls = 0;
+  let ingestCalls = 0;
   let clock = 1_790_000_000_000;
 
   const replayer: GapReplayer = new GapReplayer(
     store.repo,
     {
       ingestRange: async (from: number, to: number) => {
+        // A replayer that re-picks a refused range at once never yields to the
+        // timers, so the test would hang instead of failing.
+        if (++ingestCalls > 10_000) throw new Error("runaway replay loop");
         opts.onIngest?.(from, to);
         const attempt = (attemptsByFrom.get(from) ?? 0) + 1;
         attemptsByFrom.set(from, attempt);
+        if (opts.beyondHead && to > chainHead) throw new BeyondHeadError("primary", to, chainHead);
         if (opts.failAlways?.has(from)) throw new Error(opts.failMessage ?? "node cannot serve this range");
         if (opts.failTimes && attempt <= (opts.failTimes.get(from) ?? 0)) {
           throw new Error("getLogs blew up");
@@ -162,7 +174,7 @@ function harness(opts: {
         opts.onHead?.(headCalls);
         const lagged =
           opts.lagClearsAfter !== undefined && headCalls > opts.lagClearsAfter ? 0 : (opts.lag ?? 0);
-        return head + lagged;
+        return chainHead + lagged;
       },
     } as never,
     { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? head : undefined) } as never,
@@ -197,6 +209,10 @@ function harness(opts: {
     },
     tick: (ms: number) => {
       clock += ms;
+    },
+    /** Move the chain head the client reports, leaving the DEX watermark where it is. */
+    setHead: (block: number) => {
+      chainHead = block;
     },
     get now() {
       return clock;
@@ -404,13 +420,15 @@ describe("GapReplayer", () => {
     expect(h.store.rows).toEqual([]);
   });
 
-  it("keeps the range in hand when the newer one lies past the chain head", async () => {
-    // A lagging node the breaker went back to cannot serve the newer range yet:
-    // switching to it would fail each chunk until it parked.
+  it("keeps the range in hand when the newer one lies past the chain head, and leaves that one owed", async () => {
+    // A lagging node the breaker went back to cannot serve the newer range yet
+    // and refuses it, as the real client does. Once the range in hand is done
+    // the newer one is refused at its first chunk and waits for the head.
     let recorded = false;
     const h = harness({
       gaps: [gap(1_000, 1_999)],
       head: 9_000,
+      beyondHead: true,
       onIngest: (from) => {
         if (from === 1_000 && !recorded) {
           recorded = true;
@@ -420,9 +438,104 @@ describe("GapReplayer", () => {
     });
     await h.run();
 
-    expect(h.ranges.slice(0, 10)).toEqual(Array.from({ length: 10 }, (_, i) => [1_000 + i * 100, 1_099 + i * 100]));
-    expect(h.ranges[10]).toEqual([9_000, 9_049]);
+    expect(h.ranges).toEqual(Array.from({ length: 10 }, (_, i) => [1_000 + i * 100, 1_099 + i * 100]));
     expect(h.store.parks).toEqual([]);
+    expect(h.store.rows).toEqual([{ ...gap(9_000, 9_049), status: "pending" }]);
+
+    // The next pass, with the head past it, replays it.
+    h.setHead(9_100);
+    await h.run();
+    expect(h.ranges.at(-1)).toEqual([9_000, 9_049]);
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it("never parks a range past the chain head, and drains the older ranges meanwhile", async () => {
+    // The breaker went back to a node at 9,000 while the fallback was failing.
+    // The live tail had skipped ahead on the fallback, so the newest range ends
+    // past that node's head, and so does the watermark (9,400), which the
+    // live-lag gate reads as no lag at all. The newest range is picked first and
+    // refused at its first chunk. Counted as a failure, ten refusals parked it,
+    // and the DeFi list's reserve gate counts a parked range at once and until
+    // an operator re-queues it.
+    const h = harness({ gaps: [gap(1_000, 1_199), gap(9_000, 9_049)], head: 9_400, beyondHead: true });
+    h.setHead(9_000);
+    await h.run();
+
+    expect(h.store.parks).toEqual([]);
+    expect(h.attemptsByFrom.get(9_000)).toBe(1);
+    expect(h.ranges).toEqual([
+      [1_000, 1_099],
+      [1_100, 1_199],
+    ]);
+    expect(h.store.rows).toEqual([{ ...gap(9_000, 9_049), status: "pending" }]);
+
+    h.setHead(9_450);
+    await h.run();
+    expect(h.ranges.at(-1)).toEqual([9_000, 9_049]);
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it("sets a range aside when the head falls behind it mid-drain, and parks none of it", async () => {
+    // Reachable when it was picked, then the breaker goes back to a node short
+    // of the rest. Counted as failures, the refused chunk was carved out and
+    // parked, and then the range's tail.
+    let fell = false;
+    const h = harness({
+      gaps: [gap(1_000, 1_299)],
+      head: 2_000,
+      beyondHead: true,
+      onIngest: (from) => {
+        if (from === 1_100 && !fell) {
+          fell = true;
+          h.setHead(1_050);
+        }
+      },
+    });
+    await h.run();
+
+    expect(h.ranges).toEqual([[1_000, 1_099]]);
+    expect(h.store.parks).toEqual([]);
+    expect(h.store.rows).toEqual([{ ...gap(1_100, 1_299), status: "pending" }]);
+
+    h.setHead(2_000);
+    await h.run();
+    expect(h.ranges).toEqual([
+      [1_000, 1_099],
+      [1_100, 1_199],
+      [1_200, 1_299],
+    ]);
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it("goes back to a range set aside this pass as soon as the head reaches it", async () => {
+    // The newest range is refused, so the long one drains; once the head passes
+    // the newer one, the five-chunk check hands it the turn within the pass.
+    const h = harness({
+      gaps: [gap(1_000, 1_999), gap(9_000, 9_049)],
+      head: 9_400,
+      beyondHead: true,
+      onIngest: (from) => {
+        if (from === 1_200) h.setHead(9_450);
+      },
+    });
+    h.setHead(9_000);
+    await h.run();
+
+    expect(h.ranges).toEqual([
+      [1_000, 1_099],
+      [1_100, 1_199],
+      [1_200, 1_299],
+      [1_300, 1_399],
+      [1_400, 1_499],
+      [9_000, 9_049],
+      [1_500, 1_599],
+      [1_600, 1_699],
+      [1_700, 1_799],
+      [1_800, 1_899],
+      [1_900, 1_999],
+    ]);
+    expect(h.store.parks).toEqual([]);
+    expect(h.store.rows).toEqual([]);
   });
 
   it("does nothing when no gaps are pending", async () => {

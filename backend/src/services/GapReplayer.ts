@@ -20,6 +20,7 @@ import {
   type IExplorerLagGate,
 } from "../indexer/explorerLagGate";
 import type { ReplayGateMetrics, ReplayStatusMetrics } from "../monitoring/types";
+import { BeyondHeadError } from "../rpc/FailoverChainClient";
 import type { AppConfig } from "../types";
 
 /**
@@ -43,7 +44,9 @@ const IDLE_POLL_MS = 60_000;
  * every gap behind it silently stops replaying. Only the failing chunk is
  * sidelined (2026-10-06): seven blocks the restored node cannot serve sit
  * inside a 5M-block range, and parking the row's whole remainder would have
- * sidelined ~346k healthy blocks behind them. Exported for the parking test.
+ * sidelined ~346k healthy blocks behind them. A block past the endpoint's head
+ * is not a failure and is never counted (see drain()). Exported for the
+ * parking test.
  */
 export const MAX_CHUNK_ATTEMPTS = 10;
 
@@ -285,15 +288,19 @@ export class GapReplayer implements ILifecycle {
 
   /** Drain every pending gap once. Public so it can be driven directly under test. */
   public async runOnce(): Promise<void> {
+    // Ranges the endpoint in use has not reached yet, by top block: drain()
+    // sets one aside at the first block it is refused, and it waits out the
+    // rest of this pass while older ranges drain. The next pass tries it again.
+    const unreached = new Set<number>();
     while (this.running) {
       // Re-list each round: drain() re-keys its row as it advances, and new
       // gaps recorded mid-pass should be picked up before going idle. A parked
       // gap drops out of list(), so the loop moves on to the next range.
       await this.reportBacklog();
-      const gap = newestGap(await this.gaps.list());
+      const gap = newestGap((await this.gaps.list()).filter((g) => !unreached.has(g.toBlock)));
       if (!gap) return;
       try {
-        await this.drain(gap);
+        await this.drain(gap, unreached);
       } finally {
         this.replay.rangeEnded();
       }
@@ -341,8 +348,11 @@ export class GapReplayer implements ILifecycle {
     }
   }
 
-  /** Replay one gap chunk-by-chunk, persisting progress after every chunk. */
-  private async drain(gap: IngestGap): Promise<void> {
+  /**
+   * Replay one gap chunk-by-chunk, persisting progress after every chunk. A
+   * range the endpoint has not reached goes into `unreached` (see runOnce()).
+   */
+  private async drain(gap: IngestGap, unreached: Set<number>): Promise<void> {
     // The REPLAY chunk, not the live one. Using logChunkSize here meant any
     // gap smaller than a chunk got a single gate check and then no yield point
     // for its entire range — see gapReplayChunkSize in config/env.ts for the
@@ -408,6 +418,21 @@ export class GapReplayer implements ILifecycle {
       try {
         await this.ingester.ingestRange(from, to);
       } catch (err) {
+        // A block the endpoint has not reached: FailoverChainClient refuses it
+        // rather than answer an empty log list. Nothing is wrong with the
+        // range; the head is behind it, as on a lagging node the breaker went
+        // back to while the fallback was failing. Counted as a failure, ten of
+        // these parked it, a fresh skip-ahead included, and a parked range
+        // waits for an operator while the DeFi list's reserve gate counts it.
+        if (err instanceof BeyondHeadError) {
+          unreached.add(gap.toBlock);
+          this.logger.info("Skipped range lies past the chain head; set aside until the head reaches it", {
+            from,
+            to: gap.toBlock,
+            head: err.head,
+          });
+          return;
+        }
         attempts += 1;
         if (attempts >= MAX_CHUNK_ATTEMPTS) {
           const error = err instanceof Error ? err.message : String(err);
@@ -499,6 +524,8 @@ export class GapReplayer implements ILifecycle {
             to: gap.toBlock,
             newestPendingTo: backlog.newestPendingTo,
           });
+          // If it was set aside earlier in this pass, the head has reached it now.
+          unreached.delete(backlog.newestPendingTo);
           return;
         }
       }
@@ -508,9 +535,9 @@ export class GapReplayer implements ILifecycle {
   /**
    * Whether the endpoint in use has reached `block`, which a newer range must
    * have before this one is set aside for it. A range past that head (a
-   * lagging node the breaker went back to) would fail chunk after chunk until
-   * it parked, so the range in hand keeps going instead. False when the head
-   * read fails.
+   * lagging node the breaker went back to) would be refused at its first
+   * chunk, so the range in hand keeps going instead. False when the head read
+   * fails.
    */
   private async headReached(block: number): Promise<boolean> {
     try {

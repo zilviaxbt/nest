@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Contracts } from "../chain";
-import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
+import {
+  DEX_LIVE_LAG_RESUME_BLOCKS,
+  dexLiveLagGateStatus,
+  isDexLiveTailBehind,
+  META_DEX_LAST_BLOCK,
+  resetLiveLagGateForTests,
+} from "../indexer/dexLivePriority";
+import { LIVE_WARMUP_BLOCKS } from "../indexer/LogPoller";
 import type { IChainClient, IRepositories } from "../interfaces";
 import { makeEnv, NoopLogger } from "../test/kit";
 import type { Pair, PairVersion } from "../types";
@@ -22,7 +29,10 @@ import { DEEP_PASS_EVERY, V3StateRefresher } from "./V3StateRefresher";
  *  - write only the pools whose state changed, so re-reading a window of
  *    mostly quiet pools adds no write churn;
  *  - read nothing while the chain head is behind the DEX watermark, because
- *    an endpoint that far back answers with state older than the stored one.
+ *    an endpoint that far back answers with state older than the stored one,
+ *    and write nothing read once the endpoint answering falls behind it
+ *    mid-pass;
+ *  - run no pass while the shared sticky live-lag gate holds the other jobs.
  */
 
 const WETH = "0x000000000000000000000000000000000000beef";
@@ -67,12 +77,18 @@ function chain(state: Record<string, PoolState>) {
 }
 
 /**
- * `passes` refresh passes on one refresher, the chain head at `head`. start()
- * also schedules the timed passes; fake timers keep them from firing.
+ * `passes` refresh passes on one refresher, the chain head at `head` (or
+ * whatever `client` reports). start() also schedules the timed passes; fake
+ * timers keep them from firing.
  */
-async function run(repos: IRepositories, contracts: Contracts, maxPools: number, opts: { passes?: number; head?: number } = {}) {
+async function run(
+  repos: IRepositories,
+  contracts: Contracts,
+  maxPools: number,
+  opts: { passes?: number; head?: number; client?: IChainClient } = {},
+) {
   vi.useFakeTimers();
-  const client = { getBlockNumber: async () => opts.head ?? 0 } as unknown as IChainClient;
+  const client = opts.client ?? ({ getBlockNumber: async () => opts.head ?? 0 } as unknown as IChainClient);
   const refresher = new V3StateRefresher(repos.pairs, contracts, 20_000, maxPools, client, repos.meta, new NoopLogger(), WETH);
   await refresher.start();
   for (let i = 0; i < (opts.passes ?? 1); i++) {
@@ -85,6 +101,7 @@ describe("V3StateRefresher", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    resetLiveLagGateForTests();
   });
 
   it("re-reads an established V3 pool that is trading, however many pairs were created after it", async () => {
@@ -189,5 +206,83 @@ describe("V3StateRefresher", () => {
     await run(repos, contracts, 10, { head: 10_040 });
     expect(reads).toEqual([current]);
     expect(await repos.pairs.get(current)).toMatchObject({ sqrtPriceX96: "100", reserve1: e18(80n).toString(), lastBlock: 9_990 });
+  });
+
+  it("writes nothing read once the endpoint answering falls behind the watermark mid-pass", async () => {
+    // The pass starts on an endpoint at 10,040, the fallback. From the second
+    // pool on, every call reaches a node at 9,000 that the breaker went back to
+    // on reachability while the fallback was failing, and its state is older
+    // than the stored one. Checked only when the pass started, the refresher
+    // wrote that node's slot0 and balances over pools 2 and 3, and later passes
+    // skipped (head below the watermark), so they stayed until the node caught up.
+    const { repos } = makeEnv();
+    await repos.meta.setNumber(META_DEX_LAST_BLOCK, 10_000);
+    const pools = [addr(0xa1), addr(0xa2), addr(0xa3)];
+    const stored = { sqrtPriceX96: "200", reserve0: "0", reserve1: e18(50n).toString(), lastBlock: 9_990 };
+    for (const [i, address] of pools.entries()) {
+      await repos.pairs.upsert(pool(address, "v3", 9_000 + i, NOW - i, stored));
+    }
+    const lagging = { head: 9_000, sqrt: 100n, weth: 80n };
+    let endpoint = { head: 10_040, sqrt: 200n, weth: 50n };
+    let switched = false;
+    const client = { getBlockNumber: async () => endpoint.head } as unknown as IChainClient;
+    const contracts = {
+      getSqrtPriceX96: async (address: string) => {
+        if (address === pools[1] && !switched) {
+          switched = true;
+          endpoint = lagging;
+        }
+        return endpoint.sqrt;
+      },
+      getBalanceOf: async (token: string) => (token === WETH ? e18(endpoint.weth) : 0n),
+    } as unknown as Contracts;
+    const state = async () =>
+      Promise.all(
+        pools.map(async (a) => {
+          const p = await repos.pairs.get(a);
+          return [p?.sqrtPriceX96, p?.reserve1];
+        }),
+      );
+
+    await run(repos, contracts, 10, { client });
+    expect(await state()).toEqual(pools.map(() => ["200", e18(50n).toString()]));
+
+    // An endpoint past the watermark again: the next pass writes what it reads.
+    endpoint = { head: 10_060, sqrt: 300n, weth: 60n };
+    await run(repos, contracts, 10, { client });
+    expect(await state()).toEqual(pools.map(() => ["300", e18(60n).toString()]));
+  });
+
+  it("runs no pass, deep pass included, while the shared live-lag gate holds", async () => {
+    // A skip-ahead leaves the tail LIVE_WARMUP_BLOCKS + 40 confirmations (440)
+    // behind: under the 500 yield line, above the 350 the sticky gate waits for
+    // before it releases every other gated job. Looking at the lag alone, the
+    // refresher ran its window, its deep pass's table scan and their reads
+    // inside that catch-up.
+    const { repos } = makeEnv();
+    const W = 100_000;
+    await repos.meta.setNumber(META_DEX_LAST_BLOCK, W);
+    await repos.pairs.upsert(pool(addr(0xa1), "v3", 10, NOW));
+    let head = W + 1_600;
+    const client = { getBlockNumber: async () => head } as unknown as IChainClient;
+    expect(await isDexLiveTailBehind(client, repos.meta)).toBe(true);
+    head = W + LIVE_WARMUP_BLOCKS + 40;
+    const recent = vi.spyOn(repos.pairs, "listRecentlyActive");
+    const deep = vi.spyOn(repos.pairs, "listDeepestByQuote");
+    const { contracts, reads } = chain({});
+
+    await run(repos, contracts, 10, { client });
+    expect(recent).not.toHaveBeenCalled();
+    expect(deep).not.toHaveBeenCalled();
+    expect(reads).toEqual([]);
+    expect(dexLiveLagGateStatus().suppressed).toBe(true);
+
+    // Back to the resume line: the gate releases and the pass runs, deep pass first.
+    head = W + DEX_LIVE_LAG_RESUME_BLOCKS;
+    await run(repos, contracts, 10, { client });
+    expect(recent).toHaveBeenCalledTimes(1);
+    expect(deep).toHaveBeenCalledTimes(1);
+    expect(reads).toEqual([addr(0xa1)]);
+    expect(dexLiveLagGateStatus().suppressed).toBe(false);
   });
 });
