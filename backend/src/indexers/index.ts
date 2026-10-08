@@ -1,5 +1,5 @@
 import type { IEventHandler, ILogger, IMetrics, IRepositories } from "../interfaces";
-import type { PriceService } from "../pricing";
+import type { IHistoricalNativeUsd, PriceService } from "../pricing";
 import type {
   PairService,
   CandleRollupService,
@@ -50,6 +50,11 @@ export interface IndexerDeps {
   readonly v4PoolManagers?: string[];
   /** Verified-PnL clamp rollup (Top Traders) — rides the swap transaction. */
   readonly clampPnl?: ClampPnlRollupService;
+  /**
+   * The native/USD rate at past moments: a swap whose reference state lies in
+   * its future (a gap replay of an old range) is valued at its own time's rate.
+   */
+  readonly historicalRates?: Pick<IHistoricalNativeUsd, "ratesAt">;
   readonly metrics?: IMetrics;
   readonly logger: ILogger;
 }
@@ -72,6 +77,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
     wrappedNative,
     v4PoolManagers,
     clampPnl,
+    historicalRates,
     metrics,
     logger,
   } = deps;
@@ -91,6 +97,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
       wrappedNative,
       v4PoolManagers ?? [],
       clampPnl,
+      historicalRates,
     ),
   ];
 }

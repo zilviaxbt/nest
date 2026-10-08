@@ -11,7 +11,14 @@ import type { ClampPnlRollupService } from "../../services/ClampPnlRollupService
 import type { TraderRollupService } from "../../services/TraderRollupService";
 import type { VolumeRollupService } from "../../services/VolumeRollupService";
 import type { PairService } from "../../services";
-import type { HistoricalValuation, PriceService } from "../../pricing";
+import {
+  HISTORICAL_RATE_MAX_AGE_SEC,
+  valuationAtRate,
+  type DeferredRate,
+  type HistoricalValuation,
+  type IHistoricalNativeUsd,
+  type PriceService,
+} from "../../pricing";
 import type { DecodedEvent, Pair, Swap } from "../../types";
 import { mapWithConcurrency } from "../../utils/concurrency";
 import { v4Amounts, v4SyntheticAddress, v4VirtualReserves } from "../v4/v4Identity";
@@ -25,6 +32,8 @@ const V4_ABI = "UniswapV4PoolManager";
 const FLUSH_CONCURRENCY = 8;
 /** At most one unknown-pool drop line per this interval (a trapped hot pool drops thousands an hour). */
 const UNKNOWN_POOL_LOG_INTERVAL_MS = 60_000;
+/** At most one line per this interval on swaps valued at their own time's rate (a replay runs for hours). */
+const TRADE_RATE_LOG_INTERVAL_MS = 10 * 60_000;
 
 /** Directional amounts as the V2 `amountXIn/Out` convention. */
 interface Directional {
@@ -48,6 +57,11 @@ interface PendingSwap {
    * pages over the same trader.
    */
   baseToken: string;
+  /**
+   * Set while the swap's figures that need a native/USD rate wait for the
+   * trade's own rate (a gap replay of an old range); see valueAtTradeRate.
+   */
+  rateDeferred?: DeferredRate;
 }
 
 /** Chain-latest V3 sqrtPriceX96 observed for one pool within the current batch. */
@@ -93,6 +107,10 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   /** v4 swaps dropped since boot because their pool was not in `pairs` (see handleEvent). */
   private v4UnknownPoolCount = 0;
   private v4UnknownPoolLoggedAt = 0;
+  /** Swaps valued at their own time's rate since boot, and those that found none (valueAtTradeRate). */
+  private tradeRateValued = 0;
+  private tradeRateUnpriced = 0;
+  private tradeRateLoggedAt = 0;
 
   constructor(
     private readonly pairService: PairService,
@@ -116,6 +134,11 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     v4Managers: string[] = [],
     // Verified-PnL clamp rollup (Top Traders) — rides the same transaction.
     private readonly clampPnl?: ClampPnlRollupService,
+    // The native/USD rate at past moments (HistoricalNativeUsd). A swap whose
+    // reference state lies in its future (a gap replay of an old range) is
+    // valued at its own time's rate from it at flush; without it such a swap
+    // keeps no USD on WETH pools and no native amount on stable-quoted ones.
+    private readonly historicalRates?: Pick<IHistoricalNativeUsd, "ratesAt">,
   ) {
     this.logger = logger.child("swap-indexer");
     this.wnative = wrappedNative.toLowerCase();
@@ -207,6 +230,10 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     // and one first read after a restart keeps that read's reserves (an
     // honest price after a move of more than 50x was dropped).
     let tradeTimePair: Pair | null = null;
+    // A v3 WETH pool's post-swap state. The valuation checks only a replayed
+    // swap's price against it (the reference lies in the trade's future);
+    // the live tail's price keeps the stored row's check.
+    let v3WethState: Pair | undefined;
     const v3WithoutWeth = isV3 && pair.token0 !== this.wnative && pair.token1 !== this.wnative;
     if (isV4) {
       // Post-swap state rides on every v4 Swap: price always; virtual reserves
@@ -267,28 +294,30 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       // re-read, holds today's balances under a time that looks like the
       // trade's. A v3 Swap reports the pool's post-swap price and active
       // liquidity, with v4's Q64.96 math, so the check uses that state, as on
-      // v4. The row keeps its balances, and a WETH pool's check keeps the row.
-      if (v3WithoutWeth) {
-        const reserves = v4VirtualReserves(
-          this.toBigInt(event.args.liquidity),
-          this.toBigInt(event.args.sqrtPriceX96),
-        );
-        if (reserves) {
-          tradeTimePair = {
-            ...pair,
-            reserve0: reserves.reserve0.toString(),
-            reserve1: reserves.reserve1.toString(),
-            sqrtPriceX96: String(event.args.sqrtPriceX96),
-            lastBlock: event.block,
-            lastTs: event.ts,
-          };
-        }
+      // v4. The row keeps its balances, and a live WETH pool's check keeps the
+      // row; a replayed WETH swap is checked against the state (v3WethState).
+      const reserves = v4VirtualReserves(
+        this.toBigInt(event.args.liquidity),
+        this.toBigInt(event.args.sqrtPriceX96),
+      );
+      if (reserves) {
+        const state: Pair = {
+          ...pair,
+          reserve0: reserves.reserve0.toString(),
+          reserve1: reserves.reserve1.toString(),
+          sqrtPriceX96: String(event.args.sqrtPriceX96),
+          lastBlock: event.block,
+          lastTs: event.ts,
+        };
+        if (v3WithoutWeth) tradeTimePair = state;
+        else v3WethState = state;
       }
     }
 
     // The block time lets the live path judge the native/USD reference against
     // the trade rather than the wall clock (a catch-up days behind keeps its
-    // USD; a gap replay of an old range is not valued at today's rate).
+    // USD; a gap replay of an old range is not valued at today's rate, but
+    // at its own time's, at flush: valueAtTradeRate).
     let valuation = await this.priceService.valueSwap(
       tradeTimePair ?? pair,
       amounts.amount0In,
@@ -297,6 +326,7 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       amounts.amount1Out,
       at,
       event.ts,
+      v3WethState,
     );
     // A refill with no trade-time reserves to dust-check the execution price
     // against (only today's): an unchecked price could set a candle's
@@ -333,6 +363,7 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       },
       baseIsToken0: baseIsToken0,
       baseToken: (baseIsToken0 ? pair.token0 : pair.token1).toLowerCase(),
+      rateDeferred: valuation.rateDeferred,
     });
   }
 
@@ -413,6 +444,9 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     const pending = [...byId.values()];
     this.pending = [];
     try {
+      // Before anything is written, so the swap row, its archive row and
+      // every rollup below carry the same figures.
+      await this.valueAtTradeRate(pending);
       const batch = pending.map((p) => p.swap);
       // ONE transaction for the insert + all four derived writes. The insert
       // reports which rows were genuinely NEW (the swaps PK dedupes re-ingested
@@ -453,6 +487,67 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       // the rollups.
       this.pending = pending.concat(this.pending);
       throw err;
+    }
+  }
+
+  /**
+   * Values the swaps PriceService left to their own time's rate (rateDeferred:
+   * a gap replay of an old range, whose native/USD reference state lies in
+   * its future) at that rate, before the flush writes them. The rate is
+   * HistoricalNativeUsd's rule (the median of the latest five reference
+   * trades of at least 0.01 WETH within 900 s at or before the trade) over
+   * the reference pool's stored trades and this batch's own: a replayed
+   * window stores the reference pool's trades of the same stretch in the
+   * same flush, and they count. A swap with no such trade stays unpriced.
+   *
+   * One read per cluster of trade times, not per swap: a cluster ends where
+   * two times lie more than 900 s apart, which no sample spans, so a replay
+   * chunk pays one read. A read that fails fails the flush, as a failed write
+   * does, and the kept batch is valued again on the retry. A reference trade
+   * a later flush stores counts only for that flush's swaps: one in the next
+   * replay chunk with the same second as this chunk's last swaps, or one still
+   * being dispatched when the live loop's flush took part of this chunk.
+   */
+  private async valueAtTradeRate(pending: PendingSwap[]): Promise<void> {
+    const source = this.historicalRates;
+    if (!source) return;
+    const deferred = pending.filter((p) => p.rateDeferred);
+    if (deferred.length === 0) return;
+
+    const batch = pending.map((p) => p.swap);
+    const rates = new Map<number, number | null>();
+    for (const span of tradeTimeClusters(deferred.map((p) => p.swap.ts))) {
+      for (const [ts, rate] of await source.ratesAt(span, batch)) rates.set(ts, rate);
+    }
+
+    let unpriced = 0;
+    for (const p of deferred) {
+      const s = p.swap;
+      const rate = rates.get(s.ts) ?? null;
+      if (rate === null) unpriced++;
+      const v = valuationAtRate(
+        {
+          price: s.price,
+          priceUsd: s.priceUsd,
+          amountNative: s.amountNative,
+          amountUsd: s.amountUsd,
+          rateDeferred: p.rateDeferred,
+        },
+        rate,
+      );
+      p.swap = { ...s, price: v.price, priceUsd: v.priceUsd, amountNative: v.amountNative, amountUsd: v.amountUsd };
+      p.rateDeferred = undefined;
+    }
+
+    this.tradeRateValued += deferred.length - unpriced;
+    this.tradeRateUnpriced += unpriced;
+    const now = Date.now();
+    if (now - this.tradeRateLoggedAt >= TRADE_RATE_LOG_INTERVAL_MS) {
+      this.tradeRateLoggedAt = now;
+      this.logger.info("replayed swaps valued at their own time's ETH/USD rate", {
+        valuedSinceBoot: this.tradeRateValued,
+        withoutRateSinceBoot: this.tradeRateUnpriced,
+      });
     }
   }
 
@@ -551,4 +646,20 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       return 0n;
     }
   }
+}
+
+/**
+ * Distinct trade times, ascending, split wherever two lie more than
+ * HISTORICAL_RATE_MAX_AGE_SEC apart. A rate at `t` samples reference trades
+ * from [t − 900 s, t] only, so no trade can serve both sides of such a split,
+ * and each cluster's read covers no more than its own stretch.
+ */
+function tradeTimeClusters(ts: readonly number[]): number[][] {
+  const out: number[][] = [];
+  for (const t of [...new Set(ts)].sort((a, b) => a - b)) {
+    const cluster = out[out.length - 1];
+    if (cluster && t - cluster[cluster.length - 1] <= HISTORICAL_RATE_MAX_AGE_SEC) cluster.push(t);
+    else out.push([t]);
+  }
+  return out;
 }

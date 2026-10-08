@@ -1,0 +1,528 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it } from "vitest";
+
+import type { ISwapRepository } from "../../interfaces";
+import { HistoricalNativeUsd, KNOWN_STABLECOIN_ADDRESSES, PriceService, type UnstoredTrade } from "../../pricing";
+import { CandleRollupService } from "../../services/CandleRollupService";
+import { ClampPnlRollupService } from "../../services/ClampPnlRollupService";
+import { PairService } from "../../services/PairService";
+import { TraderRollupService } from "../../services/TraderRollupService";
+import { VolumeRollupService } from "../../services/VolumeRollupService";
+import { NoopLogger, makeEnv } from "../../test/kit";
+import type { DecodedEvent, Pair } from "../../types";
+import { createFeatureIndexers } from "..";
+import { v4SyntheticAddress } from "../v4/v4Identity";
+import { SwapIndexer } from "./SwapIndexer";
+
+/**
+ * A gap replay of an old range, end to end (pricing design b1', section 5):
+ * the native/USD reference's stored state lies days in the replayed trades'
+ * future, so PriceService leaves their rate to the flush, and the flush
+ * values them at their own time's rate, HistoricalNativeUsd's rule over the
+ * stored reference trades and the window's own. The real PriceService,
+ * HistoricalNativeUsd and rollups run over an in-memory SQLite store.
+ */
+
+const WETH = "0x0bd7d308f8e1639fab988df18a8011f41eacad73";
+const USDG = KNOWN_STABLECOIN_ADDRESSES[0];
+const TOK = "0x0abc000000000000000000000000000000000000"; // below WETH: TOK/WETH has WETH as token1
+const X = "0x1234000000000000000000000000000000000000"; // below USDG: X/USDG has USDG as token1
+const FACTORY = "0xfac0000000000000000000000000000000000000";
+const REF = "0xa000000000000000000000000000000000000001"; // WETH/USDG: the native/USD reference
+const TW = "0xa000000000000000000000000000000000000004"; // TOK/WETH
+const QUIET = "0xa000000000000000000000000000000000000005"; // TOK/WETH, untouched since before the range
+const XU = "0xa000000000000000000000000000000000000002"; // X/USDG
+const TRADER_A = `0x${"a1".repeat(20)}`;
+const TRADER_C = `0x${"c3".repeat(20)}`;
+const TRADER_D = `0x${"d4".repeat(20)}`;
+const E18 = 10n ** 18n;
+const E6 = 10n ** 6n;
+const NOW = Math.floor(Date.now() / 1000);
+/** The replayed range: ten days ago, on an hour boundary so its trades share every bucket. */
+const T0 = Math.floor((NOW - 10 * 86_400) / 3_600) * 3_600;
+
+/** A v2 pool of the trusted factory, stored after its trade at `lastBlock` / `lastTs`. */
+function pool(
+  address: string,
+  token0: string,
+  token1: string,
+  reserve0: bigint,
+  reserve1: bigint,
+  lastTs: number,
+  lastBlock = 1_000_000,
+): Pair {
+  return {
+    address,
+    token0,
+    token1,
+    factory: FACTORY,
+    createdBlock: 1,
+    reserve0: reserve0.toString(),
+    reserve1: reserve1.toString(),
+    version: "v2",
+    sqrtPriceX96: null,
+    feeTier: 3000,
+    lastBlock,
+    lastTs,
+  };
+}
+
+/** As the live tail left them a minute ago: the reference at 2,500 USD per WETH. */
+const REF_TODAY = pool(REF, WETH, USDG, 10n * E18, 25_000n * E6, NOW - 60);
+/** A WETH pool that has traded since the range (its row is today's). */
+const TW_TODAY = pool(TW, TOK, WETH, 1_000n * E18, 1n * E18, NOW - 60);
+/** A WETH pool last stored before the range and quiet since: its row is the pool the range's trades met. */
+const QUIET_BEFORE = pool(QUIET, TOK, WETH, 1_000n * E18, 1n * E18, T0 - 100, 99);
+/** X/USDG as of today, at 2.5 USDG per X. */
+const XU_TODAY = pool(XU, X, USDG, 10_000n * E18, 25_000n * E6, NOW - 60);
+const POOLS = [REF_TODAY, TW_TODAY, QUIET_BEFORE, XU_TODAY];
+
+/** A V2 Swap log at `block` and chain time `ts`. */
+function v2Swap(
+  contract: string,
+  block: number,
+  ts: number,
+  trader: string,
+  legs: { amount0In: bigint; amount1In: bigint; amount0Out: bigint; amount1Out: bigint },
+  logIndex = 0,
+): DecodedEvent {
+  return {
+    abi: "UniswapV2Pair",
+    event: "Swap",
+    contract,
+    block,
+    ts,
+    txHash: `0x${block.toString(16).padStart(62, "0")}${logIndex.toString(16).padStart(2, "0")}`,
+    logIndex,
+    args: { ...legs, sender: trader, to: trader },
+  } as unknown as DecodedEvent;
+}
+
+/** The reference trades: 1 WETH sold for `usdg` USDG, a rate of `usdg` USD per WETH. */
+const refTrade = (block: number, ts: number, usdg: bigint) =>
+  v2Swap(REF, block, ts, TRADER_D, { amount0In: E18, amount1In: 0n, amount0Out: 0n, amount1Out: usdg * E6 });
+/** 100 TOK bought for 0.1 WETH on `contract` (0.001 WETH per TOK). */
+const buyTok = (contract: string, block: number, ts: number, trader = TRADER_C, logIndex = 0) =>
+  v2Swap(contract, block, ts, trader, { amount0In: 0n, amount1In: E18 / 10n, amount0Out: 100n * E18, amount1Out: 0n }, logIndex);
+/** 100 X bought for 250 USDG (2.5 USDG per X). */
+const buyX = (block: number, ts: number) =>
+  v2Swap(XU, block, ts, TRADER_A, { amount0In: 0n, amount1In: 250n * E6, amount0Out: 100n * E18, amount1Out: 0n });
+
+/**
+ * The window the W2 replay drains: the reference trades at 2,400, 2,410 and
+ * 2,420 in its first ten seconds, then the swaps the rate is for.
+ */
+const WINDOW: DecodedEvent[] = [
+  refTrade(100, T0, 2_400n),
+  refTrade(105, T0 + 5, 2_410n),
+  refTrade(110, T0 + 10, 2_420n),
+  buyTok(QUIET, 112, T0 + 12),
+  buyTok(TW, 113, T0 + 13, TRADER_A),
+  buyX(114, T0 + 14),
+];
+
+/**
+ * A fresh store holding the tokens and `pools`, with the real services over
+ * it. `historical: false` builds the indexer without a rate source (b1 alone).
+ * `reads` counts the rate source's calls and the reference reads under it.
+ */
+async function setup(
+  opts: { pools?: readonly Pair[]; historical?: boolean; v4Managers?: string[]; failReads?: number; viaFactory?: boolean } = {},
+) {
+  const env = makeEnv();
+  for (const [address, symbol, decimals] of [
+    [WETH, "WETH", 18],
+    [USDG, "USDG", 6],
+    [TOK, "TOK", 18],
+    [X, "XXX", 18],
+  ] as const) {
+    await env.repos.tokens.upsert({ address, symbol, name: symbol, decimals, totalSupply: "0", firstSeenBlock: 1 });
+  }
+  for (const p of opts.pools ?? POOLS) await env.repos.pairs.upsert(p);
+
+  const prices = new PriceService(env.repos.pairs, env.repos.tokens, {
+    wrappedNative: WETH,
+    stablecoins: [],
+    trustedFactories: [FACTORY],
+    minLiquidityNative: 0,
+  } as never);
+  const pairService = new PairService(
+    env.repos.pairs,
+    { ensure: async () => undefined } as never,
+    {} as never,
+    new NoopLogger(),
+    { trustedFactories: [FACTORY], mode: "observe" },
+  );
+  const reads = { ratesAt: 0, priceTrail: 0, spans: [] as number[][] };
+  let failReads = opts.failReads ?? 0;
+  const trail: Pick<ISwapRepository, "priceTrail"> = {
+    priceTrail: async (pair, span, o) => {
+      reads.priceTrail += 1;
+      if (failReads > 0) {
+        failReads -= 1;
+        throw new Error("statement timeout");
+      }
+      return env.repos.swaps.priceTrail(pair, span, o);
+    },
+  };
+  const rates = new HistoricalNativeUsd({ referencePool: (atTs) => prices.nativeUsdReferencePool(atTs), swaps: trail });
+  const counted = {
+    ratesAt: (ts: readonly number[], unstored?: readonly UnstoredTrade[]) => {
+      reads.ratesAt += 1;
+      reads.spans.push([...ts]);
+      return rates.ratesAt(ts, unstored);
+    },
+  };
+  const historicalRates = opts.historical === false ? undefined : counted;
+  const rollups = {
+    candleRollup: new CandleRollupService(env.repos.candles),
+    volumeRollup: new VolumeRollupService(env.repos.pairHourly),
+    traderRollup: new TraderRollupService(env.repos.traderStats, env.repos.pairs, WETH),
+    clampPnl: new ClampPnlRollupService(),
+  };
+  const indexer = opts.viaFactory
+    ? createFeatureIndexers({
+        repositories: env.repos,
+        pairService,
+        priceService: prices,
+        ...rollups,
+        wrappedNative: WETH,
+        v4PoolManagers: opts.v4Managers ?? [],
+        historicalRates,
+        logger: new NoopLogger(),
+      }).find((i): i is SwapIndexer => i instanceof SwapIndexer)!
+    : new SwapIndexer(
+        pairService,
+        prices,
+        env.repos,
+        rollups.candleRollup,
+        rollups.volumeRollup,
+        rollups.traderRollup,
+        undefined,
+        new NoopLogger(),
+        WETH,
+        opts.v4Managers ?? [],
+        rollups.clampPnl,
+        historicalRates,
+      );
+
+  const q = (sql: string) => env.db.db.prepare(sql).all() as Array<Record<string, unknown>>;
+  /** HistoricalNativeUsd over the store as it is now, with nothing held back. */
+  const storedRate = async (ts: number) =>
+    (await new HistoricalNativeUsd({ referencePool: (atTs) => prices.nativeUsdReferencePool(atTs), swaps: env.repos.swaps }).ratesAt([ts])).get(ts) ?? null;
+  const pnl = () =>
+    new Map(
+      (env.db.db.prepare("SELECT * FROM trader_pnl").all() as Array<Record<string, unknown> & { trader: string; token: string }>).map(
+        (r) => [`${r.trader}|${r.token}`, r] as const,
+      ),
+    );
+  return { env, prices, indexer, reads, q, storedRate, pnl };
+}
+
+/** `events` handled and flushed as one batch. */
+async function ingest(events: readonly DecodedEvent[], opts: Parameters<typeof setup>[0] = {}) {
+  const s = await setup(opts);
+  for (const e of events) await s.indexer.handleEvent(e);
+  await s.indexer.flush();
+  return s;
+}
+
+/**
+ * The trader seed's own accounting (scripts/seed-trader-pnl.mjs) over the
+ * archive rows a flush wrote, as SwapIndexer.stableQuoted.test.ts runs it.
+ */
+function seedAccumulate(archive: Array<Record<string, unknown>>, pools: readonly Pair[]): Map<string, Record<string, number>> {
+  const script = readFileSync(resolve(__dirname, "../../../scripts/seed-trader-pnl.mjs"), "utf8");
+  const rule = /const base = ([^;]+);/.exec(script)?.[1];
+  const from = script.indexOf("function apply(row)");
+  const to = script.indexOf("/** Walk chronologically");
+  if (!rule || from < 0 || to < from) throw new Error("seed-trader-pnl.mjs no longer has the shape this test reads");
+  const poolToken = new Map(
+    pools.map((p) => [p.address, runInNewContext(rule, { t0: p.token0, t1: p.token1, WNATIVE: WETH }) as string]),
+  );
+  const acc = new Map<string, Record<string, number>>();
+  const apply = runInNewContext(`${script.slice(from, to)}; apply`, { acc, poolToken, dirty: null, unmappedPools: 0 }) as (
+    row: Record<string, unknown>,
+  ) => void;
+  for (const row of archive) apply(row);
+  return acc;
+}
+
+/** The rate the window's swaps at T0 + 12..14 trade at: the median of 2,400, 2,410 and 2,420. */
+const WINDOW_RATE = 2_410;
+
+describe("SwapIndexer flush of a gap replay: swaps valued at their own time's ETH/USD rate (b1')", () => {
+  it("values a replayed window at the rate its own reference trades set, the rate HistoricalNativeUsd reads once they are stored", async () => {
+    const { q, storedRate } = await ingest(WINDOW);
+    const rows = q("SELECT block, pair, price, price_usd, amount_native, amount_usd, ts FROM swaps ORDER BY block");
+    const byBlock = new Map(rows.map((r) => [r.block, r]));
+    // The rate at the swap's own time, read over the final store, is the one it was valued at.
+    const rate = await storedRate(T0 + 12);
+    expect(rate).toBeCloseTo(WINDOW_RATE, 9);
+    const quiet = byBlock.get(112)!;
+    expect(quiet.amount_usd).toBe((quiet.amount_native as number) * rate!);
+    expect(quiet.price_usd).toBe((quiet.price as number) * rate!);
+    expect(quiet.amount_usd).toBeCloseTo(241, 9);
+    expect(quiet.price_usd).toBeCloseTo(2.41, 12);
+    // Each reference trade is valued at the rate of its own moment, itself included.
+    for (const block of [100, 105, 110]) {
+      const r = byBlock.get(block)!;
+      expect(r.amount_usd).toBe((r.amount_native as number) * (await storedRate(r.ts as number))!);
+    }
+    expect(byBlock.get(100)!.amount_usd).toBeCloseTo(2_400, 6);
+    // Not today's 2,500.
+    expect(byBlock.get(110)!.amount_usd).toBeCloseTo(WINDOW_RATE, 6);
+  });
+
+  it("writes the same figures to the archive and to every rollup the flush feeds", async () => {
+    const { q, pnl } = await ingest(WINDOW);
+    const swaps = q("SELECT block, log_index, amount_usd, amount_native, price_usd FROM swaps ORDER BY block");
+    const archive = q("SELECT block, log_index, amount_usd, amount_native, price_usd FROM swap_archive ORDER BY block");
+    expect(archive).toEqual(swaps);
+    expect(q(`SELECT open, high, low, close, volume FROM candles WHERE pair = '${QUIET}' AND interval_sec = 60`)).toEqual([
+      { open: 0.001 * WINDOW_RATE, high: 0.001 * WINDOW_RATE, low: 0.001 * WINDOW_RATE, close: 0.001 * WINDOW_RATE, volume: 0.1 * WINDOW_RATE },
+    ]);
+    const hourly = new Map(q("SELECT pair, volume_usd, volume_native FROM pair_hourly").map((r) => [r.pair, r]));
+    expect(hourly.get(QUIET)).toEqual({ pair: QUIET, volume_usd: 0.1 * WINDOW_RATE, volume_native: 0.1 });
+    expect(q(`SELECT trader, buy_volume_usd FROM pair_trader_stats WHERE pair = '${QUIET}'`)).toEqual([
+      { trader: TRADER_C, buy_volume_usd: 0.1 * WINDOW_RATE },
+    ]);
+    expect(pnl().get(`${TRADER_C}|${TOK}`)).toMatchObject({
+      bought_usd: 0.1 * WINDOW_RATE,
+      bought_qty: 100,
+      position_qty: 100,
+      trade_count: 1,
+      priced_trade_count: 1,
+    });
+  });
+
+  it("keeps seed/live parity: the seed's own accounting over the replay's archive equals the live trader_pnl", async () => {
+    const { q, pnl } = await ingest(WINDOW);
+    const seeded = seedAccumulate(
+      q("SELECT trader, pair, side, amount_usd, price_usd, ts, block FROM swap_archive ORDER BY block, log_index"),
+      POOLS,
+    );
+    const live = pnl();
+    expect([...seeded.keys()].sort()).toEqual([...live.keys()].sort());
+    for (const [key, r] of live) {
+      const s = seeded.get(key)!;
+      expect([s.boughtQty, s.boughtUsd, s.soldQty, s.soldUsd, s.positionQty, s.realizedPnl, s.tradeCount, s.pricedTradeCount]).toEqual([
+        r.bought_qty,
+        r.bought_usd,
+        r.sold_qty,
+        r.sold_usd,
+        r.position_qty,
+        r.realized_pnl,
+        r.trade_count,
+        r.priced_trade_count,
+      ]);
+    }
+    // The replayed buy scored: it has a USD price at its own time's rate.
+    expect(live.get(`${TRADER_C}|${TOK}`)?.priced_trade_count).toBe(1);
+  });
+
+  it("leaves a replayed swap with no reference trade in the 900 s before it unpriced, as it was", async () => {
+    const lonely = [refTrade(100, T0 - 901, 2_400n), buyTok(QUIET, 112, T0)];
+    const { q, pnl } = await ingest(lonely);
+    expect(q(`SELECT price, price_usd, amount_native, amount_usd FROM swaps WHERE pair = '${QUIET}'`)).toEqual([
+      { price: 0.001, price_usd: null, amount_native: 0.1, amount_usd: null },
+    ]);
+    expect(q(`SELECT COUNT(*) AS n FROM candles WHERE pair = '${QUIET}'`)).toEqual([{ n: 0 }]);
+    expect(pnl().get(`${TRADER_C}|${TOK}`)).toMatchObject({ trade_count: 1, priced_trade_count: 0 });
+    // The reference trade 901 s earlier is still valued at its own moment.
+    expect(q(`SELECT amount_usd FROM swaps WHERE pair = '${REF}'`)).toEqual([{ amount_usd: 2_400 }]);
+  });
+
+  it("gives a WETH pool that has traded since its USD at the rate but no USD price: its row is today's", async () => {
+    const { q, pnl } = await ingest(WINDOW);
+    expect(q(`SELECT price, price_usd, amount_usd FROM swaps WHERE pair = '${TW}'`)).toEqual([
+      { price: 0.001, price_usd: null, amount_usd: 0.1 * WINDOW_RATE },
+    ]);
+    expect(q(`SELECT COUNT(*) AS n FROM candles WHERE pair = '${TW}'`)).toEqual([{ n: 0 }]);
+    expect(pnl().get(`${TRADER_A}|${TOK}`)).toMatchObject({ trade_count: 1, priced_trade_count: 0 });
+  });
+
+  it("gives a replayed USDG-pool trade its native amount at the window's rate, and keeps its USD from the leg", async () => {
+    const { q } = await ingest(WINDOW);
+    expect(q(`SELECT price, price_usd, amount_native, amount_usd FROM swaps WHERE pair = '${XU}'`)).toEqual([
+      { price: 2.5, price_usd: null, amount_native: 250 / WINDOW_RATE, amount_usd: 250 },
+    ]);
+    expect(q(`SELECT volume_usd, volume_native FROM pair_hourly WHERE pair = '${XU}'`)).toEqual([
+      { volume_usd: 250, volume_native: 250 / WINDOW_RATE },
+    ]);
+  });
+
+  it("is b1 exactly without a rate source: no USD on WETH pools, no native amount on USDG pools", async () => {
+    const { q, reads } = await ingest(WINDOW, { historical: false });
+    expect(q("SELECT block, price_usd, amount_native, amount_usd FROM swaps ORDER BY block")).toEqual([
+      { block: 100, price_usd: null, amount_native: 1, amount_usd: null },
+      { block: 105, price_usd: null, amount_native: 1, amount_usd: null },
+      { block: 110, price_usd: null, amount_native: 1, amount_usd: null },
+      { block: 112, price_usd: null, amount_native: 0.1, amount_usd: null },
+      { block: 113, price_usd: null, amount_native: 0.1, amount_usd: null },
+      { block: 114, price_usd: null, amount_native: null, amount_usd: 250 },
+    ]);
+    expect(reads.ratesAt).toBe(0);
+  });
+
+  it("reads the rates once per flush, not once per swap", async () => {
+    const many = [...WINDOW, ...Array.from({ length: 50 }, (_, i) => buyTok(QUIET, 200 + i, T0 + 15 + i, TRADER_C))];
+    const { reads, q } = await ingest(many);
+    expect(reads).toMatchObject({ ratesAt: 1, priceTrail: 1 });
+    expect(q(`SELECT COUNT(*) AS n FROM swaps WHERE pair = '${QUIET}' AND amount_usd IS NOT NULL`)).toEqual([{ n: 51 }]);
+  });
+
+  it("reads two stretches more than 900 s apart separately, each over its own span", async () => {
+    const later = T0 + 6 * 3_600;
+    const { reads, q } = await ingest([
+      ...WINDOW,
+      refTrade(5_000, later, 2_600n),
+      buyTok(QUIET, 5_001, later + 1, TRADER_C, 1),
+    ]);
+    expect(reads.ratesAt).toBe(2);
+    expect(reads.spans.map((span) => [Math.min(...span), Math.max(...span)])).toEqual([
+      [T0, T0 + 14],
+      [later, later + 1],
+    ]);
+    expect(q("SELECT amount_usd FROM swaps WHERE block = 5001")).toEqual([{ amount_usd: 0.1 * 2_600 }]);
+  });
+
+  it("counts a reference trade the store already holds once, as a replay over ingested blocks meets it", async () => {
+    // The window's first part was ingested already (a skip-ahead recorded a
+    // little early); the replay brings those trades again with the rest.
+    const s = await setup();
+    const head = [refTrade(100, T0, 2_400n), refTrade(105, T0 + 5, 2_410n), refTrade(110, T0 + 10, 2_420n), refTrade(111, T0 + 11, 2_500n)];
+    for (const e of head) await s.indexer.handleEvent(e);
+    await s.indexer.flush();
+    for (const e of [...head, buyTok(QUIET, 112, T0 + 12)]) await s.indexer.handleEvent(e);
+    await s.indexer.flush();
+    // Once each, the median of four is the mean of the middle two prices; twice, it would be 2,420.
+    const rate = 2 / (1 / 2_410 + 1 / 2_420);
+    expect(s.q(`SELECT amount_usd FROM swaps WHERE pair = '${QUIET}'`)).toEqual([{ amount_usd: 0.1 * rate }]);
+    expect(await s.storedRate(T0 + 12)).toBe(rate);
+  });
+
+  it("is wired by createFeatureIndexers: the SwapIndexer it builds values a replay from the rate source it is given", async () => {
+    const { q, reads } = await ingest(WINDOW, { viaFactory: true });
+    expect(reads.ratesAt).toBe(1);
+    expect(q(`SELECT amount_usd FROM swaps WHERE pair = '${QUIET}'`)).toEqual([{ amount_usd: 0.1 * WINDOW_RATE }]);
+  });
+
+  it("fails the flush when the rate read fails, keeps the batch, and values it on the retry", async () => {
+    const s = await setup({ failReads: 1 });
+    for (const e of WINDOW) await s.indexer.handleEvent(e);
+    await expect(s.indexer.flush()).rejects.toThrow("statement timeout");
+    expect(s.q("SELECT COUNT(*) AS n FROM swaps")).toEqual([{ n: 0 }]);
+    await s.indexer.flush();
+    expect(s.q(`SELECT amount_usd FROM swaps WHERE pair = '${QUIET}'`)).toEqual([{ amount_usd: 0.1 * WINDOW_RATE }]);
+    expect(s.q(`SELECT trade_count FROM trader_pnl WHERE trader = '${TRADER_C}'`)).toEqual([{ trade_count: 1 }]);
+  });
+});
+
+describe("SwapIndexer flush keeps the live tail and catch-ups as b1 values them (b1')", () => {
+  /** The rows two indexers store for `events`, one with the rate source and one without. */
+  async function both(events: readonly DecodedEvent[], pools: readonly Pair[]) {
+    const withSource = await ingest(events, { pools });
+    const without = await ingest(events, { pools, historical: false });
+    const select = "SELECT * FROM swaps ORDER BY block, log_index";
+    return { withSource, rows: withSource.q(select), b1: without.q(select) };
+  }
+
+  it("stores the live tail's swaps byte for byte as b1 does, with no historical read", async () => {
+    const live = [refTrade(100, NOW - 30, 2_490n), buyTok(TW, 101, NOW - 29), buyX(102, NOW - 28)];
+    const { withSource, rows, b1 } = await both(live, POOLS);
+    expect(rows).toEqual(b1);
+    expect(withSource.reads.ratesAt).toBe(0);
+    expect(rows.find((r) => r.pair === TW)?.amount_usd).toBe(0.1 * 2_500);
+  });
+
+  it("stores a catch-up three days behind byte for byte as b1 does, with no historical read", async () => {
+    const t = NOW - 3 * 86_400;
+    const pools = [{ ...REF_TODAY, lastBlock: 99, lastTs: t - 10 }, { ...TW_TODAY, lastBlock: 99, lastTs: t - 10 }, XU_TODAY];
+    const catchUp = [buyTok(TW, 100, t), refTrade(101, t + 1, 2_420n), buyTok(TW, 102, t + 2, TRADER_A), buyX(103, t + 3)];
+    const { withSource, rows, b1 } = await both(catchUp, pools);
+    expect(rows).toEqual(b1);
+    expect(withSource.reads.ratesAt).toBe(0);
+    expect(rows.find((r) => r.block === 100)?.amount_usd).toBe(0.1 * 2_500);
+  });
+
+  it("values a flush holding live and replayed swaps each at its own rate", async () => {
+    const live = [buyTok(TW, 1_000_100, NOW - 30, TRADER_A)];
+    const s = await setup();
+    for (const e of [...live, ...WINDOW]) await s.indexer.handleEvent(e);
+    await s.indexer.flush();
+    expect(s.q("SELECT block, amount_usd FROM swaps WHERE block IN (112, 1000100) ORDER BY block")).toEqual([
+      { block: 112, amount_usd: 0.1 * WINDOW_RATE },
+      { block: 1_000_100, amount_usd: 0.1 * 2_500 },
+    ]);
+    // The read covers the replayed stretch only.
+    expect(s.reads.spans).toEqual([[T0, T0 + 5, T0 + 10, T0 + 12, T0 + 13, T0 + 14]]);
+  });
+});
+
+describe("SwapIndexer flush of a gap replay over v3 and v4 WETH pools (b1')", () => {
+  const Q96 = 1n << 96n;
+  /** sqrtPriceX96 at `wethPerTok` WETH per TOK (both 18 decimals; TOK is token0). */
+  const sqrtAt = (wethPerTok: number) => BigInt(Math.floor(Math.sqrt(wethPerTok) * 2 ** 96));
+  const SQRT = sqrtAt(0.001);
+  /** Active liquidity with 1 WETH of virtual reserve at 0.001 WETH per TOK (1,000 TOK). */
+  const L = (E18 * Q96) / SQRT;
+
+  it("checks a replayed v3 swap against the state it reports, not the head's balances, and prices it", async () => {
+    const TW3 = "0xa000000000000000000000000000000000000009";
+    // The row holds today's balances: TOK fell 100x since, to 0.00001 WETH.
+    const today: Pair = { ...pool(TW3, TOK, WETH, 100_000n * E18, 1n * E18, NOW - 60), version: "v3", sqrtPriceX96: sqrtAt(0.00001).toString() };
+    const v3Buy: DecodedEvent = {
+      abi: "UniswapV3Pool",
+      event: "Swap",
+      contract: TW3,
+      block: 112,
+      ts: T0 + 12,
+      txHash: `0x${"70".repeat(32)}`,
+      logIndex: 0,
+      args: { sender: TRADER_C, recipient: TRADER_C, amount0: -100n * E18, amount1: E18 / 10n, sqrtPriceX96: SQRT, liquidity: L, tick: 0n },
+    } as unknown as DecodedEvent;
+    const pools = [REF_TODAY, today];
+    const { q, pnl } = await ingest([...WINDOW.slice(0, 3), v3Buy], { pools });
+    expect(q(`SELECT price, price_usd, amount_usd FROM swaps WHERE pair = '${TW3}'`)).toEqual([
+      { price: 0.001, price_usd: 0.001 * WINDOW_RATE, amount_usd: 0.1 * WINDOW_RATE },
+    ]);
+    expect(pnl().get(`${TRADER_C}|${TOK}`)).toMatchObject({ priced_trade_count: 1 });
+    // The live tail keeps the row's check: the same print today, 100x off that pool, is dropped.
+    const live = await ingest([{ ...v3Buy, block: 1_000_100, ts: NOW - 30 }], { pools });
+    expect(live.q(`SELECT price, price_usd, amount_usd FROM swaps WHERE pair = '${TW3}'`)).toEqual([
+      { price: null, price_usd: null, amount_usd: 0.1 * 2_500 },
+    ]);
+  });
+
+  it("prices a replayed v4 swap against the state it reports, though the stored row is today's", async () => {
+    const MANAGER = "0x8366a39cc670b4001a1121b8f6a443a643e40951";
+    const POOL_ID = `0x${"cd".repeat(32)}`;
+    const TW4 = v4SyntheticAddress(POOL_ID);
+    const today: Pair = {
+      ...pool(TW4, TOK, WETH, 100_000n * E18, 1n * E18, NOW - 60),
+      factory: "0x0000000000000000000000000000000000000000",
+      version: "v4",
+      sqrtPriceX96: sqrtAt(0.00001).toString(),
+      poolId: POOL_ID,
+    };
+    // The swapper's deltas: 100 TOK received, 0.1 WETH paid in.
+    const v4Buy: DecodedEvent = {
+      abi: "UniswapV4PoolManager",
+      event: "Swap",
+      contract: MANAGER,
+      block: 112,
+      ts: T0 + 12,
+      txHash: `0x${"74".repeat(32)}`,
+      logIndex: 0,
+      args: { id: POOL_ID, sender: TRADER_C, amount0: 100n * E18, amount1: -(E18 / 10n), sqrtPriceX96: SQRT, liquidity: L, tick: 0n, fee: 3000 },
+    } as unknown as DecodedEvent;
+    const { q, pnl } = await ingest([...WINDOW.slice(0, 3), v4Buy], { pools: [REF_TODAY, today], v4Managers: [MANAGER] });
+    expect(q(`SELECT price, price_usd, amount_usd FROM swaps WHERE pair = '${TW4}'`)).toEqual([
+      { price: 0.001, price_usd: 0.001 * WINDOW_RATE, amount_usd: 0.1 * WINDOW_RATE },
+    ]);
+    expect(pnl().get(`${TRADER_C}|${TOK}`)).toMatchObject({ priced_trade_count: 1 });
+  });
+});
