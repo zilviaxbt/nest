@@ -1,4 +1,4 @@
-import type { IngestGap } from "../interfaces";
+import type { IngestGapRow } from "../interfaces";
 import type { Pair } from "../types";
 
 /**
@@ -17,17 +17,56 @@ import type { Pair } from "../types";
  *   parked) lies after the pool's last recorded block, so a Sync, Burn or Swap
  *   in that range may have changed its reserves unseen. On production on
  *   2026-10-07, 27 official v2 pools showed about 104 WETH each from before
- *   such a range. Their liquidity had been pulled inside it.
+ *   such a range. Their liquidity had been pulled inside it. A routine
+ *   skip-ahead is left out of this test (see {@link isRoutineSkip}).
  *
  * A confirmed list keeps neither. A gated pool comes back once its range is
- * replayed or it trades after the range. A V3 pool's stored balances are, in
- * addition, only as fresh as V3StateRefresher's last read.
+ * replayed or it trades after the range. For a V3 pool, last_block says
+ * nothing about its balances, because no event writes them: a pool whose last
+ * swap reached the DB through replay comes back with the balances read before
+ * the range. V3StateRefresher's re-read of the deepest stored V3 pools is what
+ * corrects those.
  */
 
-/** The last block any unresolved ingest gap reaches, or null when no block is owed. */
-export function owedThroughBlock(gaps: Iterable<Pick<IngestGap, "toBlock">>): number | null {
+/**
+ * How old and how long a pending range may be and still count as a routine
+ * skip-ahead. The live tail skips ahead when a slow stretch leaves it more
+ * than 1,500 blocks behind: a restart, or a flush that takes 5 to 12 minutes
+ * in the daily 07:00-07:50Z host-snapshot window. That range is a few thousand
+ * blocks, and GapReplayer drains it ahead of every older range once the tail
+ * is back. Two hours covers that window and the drain after it. A range longer
+ * than an hour of chain (36,000 blocks at about 10 a second) is an outage, not
+ * a skip, and counts at once.
+ */
+export const ROUTINE_SKIP_MAX_AGE_SECONDS = 2 * 60 * 60;
+export const ROUTINE_SKIP_MAX_BLOCKS = 36_000;
+
+/**
+ * Whether the gate leaves `gap` out as a routine skip-ahead: pending, recorded
+ * less than {@link ROUTINE_SKIP_MAX_AGE_SECONDS} ago, and at most
+ * {@link ROUTINE_SKIP_MAX_BLOCKS} long. Its blocks are owed the way the live
+ * tail's own lag is. Counted, it gated every pool not traded since the skip:
+ * a build just after one could list nothing at all, and while GapReplayer was
+ * busy with a long range the list held only pools traded since. The cost is
+ * that a pool drained inside such a range keeps its old reserves until the
+ * range is replayed or ages past the limit.
+ */
+export function isRoutineSkip(gap: IngestGapRow, nowSec: number): boolean {
+  return (
+    gap.status === "pending" &&
+    nowSec - gap.createdTs < ROUTINE_SKIP_MAX_AGE_SECONDS &&
+    gap.toBlock - gap.fromBlock + 1 <= ROUTINE_SKIP_MAX_BLOCKS
+  );
+}
+
+/**
+ * The last block any unresolved ingest gap reaches, routine skips aside
+ * ({@link isRoutineSkip} at `nowSec`), or null when no such block is owed.
+ */
+export function owedThroughBlock(gaps: Iterable<IngestGapRow>, nowSec: number): number | null {
   let last: number | null = null;
   for (const gap of gaps) {
+    if (isRoutineSkip(gap, nowSec)) continue;
     if (last === null || gap.toBlock > last) last = gap.toBlock;
   }
   return last;

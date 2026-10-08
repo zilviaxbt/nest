@@ -719,9 +719,10 @@ export class AnalyticsService {
    *
    * `confirmed` keeps only pools whose stored reserves the DB can stand behind
    * (see pairReserveGate.ts): no self-announced pool, and no pool last seen
-   * before a block range the indexer still owes. The DeFi LP list asks for it,
-   * because it ranks pools and quotes deposits from those reserves. It is also
-   * applied before the limit, and a confirmed list has its own cache key.
+   * before a block range the indexer still owes, a routine skip-ahead aside.
+   * The DeFi LP list asks for it, because it ranks pools and quotes deposits
+   * from those reserves. It is also applied before the limit, and a confirmed
+   * list has its own cache key.
    */
   public async pairs(
     limit = 100,
@@ -794,8 +795,9 @@ export class AnalyticsService {
     // shared one.
     const wanted = versions ? new Set<PairVersion>(versions) : undefined;
     // The owed ranges are a small table (about 1,300 rows on production on
-    // 2026-10-07), read only for a confirmed build.
-    const owedThrough = confirmed ? owedThroughBlock(await this.repos.ingestGaps.listAll()) : null;
+    // 2026-10-07), read only for a confirmed build. A routine skip-ahead near
+    // the head does not count, or every pool not traded since would drop out.
+    const owedThrough = confirmed ? owedThroughBlock(await this.repos.ingestGaps.listAll(), this.now()) : null;
     const candidates =
       wanted || confirmed
         ? listable.filter(

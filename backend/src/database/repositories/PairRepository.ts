@@ -47,6 +47,7 @@ export class PairRepository {
   private readonly updateSqrtPriceStmt: Statement;
   private readonly listStmt: Statement;
   private readonly recentlyActiveStmt: Statement;
+  private readonly deepestByQuoteStmt: Statement;
   private readonly byTokenStmt: Statement;
   private readonly byQuoteStmt: Statement;
   private readonly countStmt: Statement;
@@ -85,6 +86,15 @@ export class PairRepository {
     `);
     this.listStmt = db.prepare(`SELECT * FROM pairs ORDER BY created_block DESC LIMIT ?`);
     this.recentlyActiveStmt = db.prepare(`SELECT * FROM pairs WHERE version = ? ORDER BY last_ts DESC LIMIT ?`);
+    // Reserves are decimal TEXT without leading zeros, so ordering by length and
+    // then bytewise is numeric order (the Postgres twin orders the same way).
+    this.deepestByQuoteStmt = db.prepare(`
+      SELECT * FROM pairs
+      WHERE version = @version AND (token0 = @quote OR token1 = @quote)
+      ORDER BY length(CASE WHEN token0 = @quote THEN reserve0 ELSE reserve1 END) DESC,
+        (CASE WHEN token0 = @quote THEN reserve0 ELSE reserve1 END) DESC
+      LIMIT @limit
+    `);
     // Cap results — WETH alone has tens of thousands of pools; loading them all
     // for every price walk freezes the Nest event loop for minutes.
     this.byTokenStmt = db.prepare(`
@@ -178,6 +188,11 @@ export class PairRepository {
   /** Twin of PgDexRepositories.listRecentlyActive. */
   public listRecentlyActive(version: PairVersion, limit: number): Pair[] {
     return (this.recentlyActiveStmt.all(version, limit) as PairRow[]).map(toPair);
+  }
+
+  /** Twin of PgDexRepositories.listDeepestByQuote. */
+  public listDeepestByQuote(version: PairVersion, quote: string, limit: number): Pair[] {
+    return (this.deepestByQuoteStmt.all({ version, quote: quote.toLowerCase(), limit }) as PairRow[]).map(toPair);
   }
 
   public listByToken(token: string): Pair[] {

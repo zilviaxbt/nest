@@ -120,6 +120,15 @@ export interface IPairRepository {
    * and it is meant for the refresher's cadence, not for request paths.
    */
   listRecentlyActive(version: PairVersion, limit: number): Promise<Pair[]>;
+  /**
+   * The `limit` pairs of one version quoted in `quote` with the largest stored
+   * reserve of `quote`, deepest first, compared as numbers: the other pools
+   * V3StateRefresher re-reads, so that a deep pool which has stopped trading,
+   * or whose last swap came through gap replay, cannot keep balances it no
+   * longer holds. Like listRecentlyActive, one sequential scan with a top-N
+   * sort, for the refresher's cadence and not for request paths.
+   */
+  listDeepestByQuote(version: PairVersion, quote: string, limit: number): Promise<Pair[]>;
   /** All pairs that include the given token address (capped; for pricing). */
   listByToken(token: string): Promise<Pair[]>;
   /** Optional: pairs-by-token cache counters (PG only; absent on stores without the cache). */

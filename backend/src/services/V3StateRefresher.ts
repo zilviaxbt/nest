@@ -6,7 +6,20 @@ import type {
   IMetaRepository,
   IPairRepository,
 } from "../interfaces";
-import { dexLiveLagBlocks, DEX_LIVE_LAG_YIELD_BLOCKS } from "../indexer/dexLivePriority";
+import { dexHeadLeadBlocks, DEX_LIVE_LAG_YIELD_BLOCKS } from "../indexer/dexLivePriority";
+import type { Pair } from "../types";
+
+/**
+ * How many of the deepest stored V3 pools a deep pass re-reads (never more
+ * than the pool cap), and how often one runs: on the first pass and every
+ * DEEP_PASS_EVERY passes after, about once a minute at the 20 s default. The
+ * DeFi LP list shows 50 pools, and the gate in front of it can skip some of
+ * the deepest. A deep pass reads up to 100 pools besides the recency window,
+ * and its query is one more scan of the pairs table, so once a minute keeps
+ * that to a fraction of the window's cost. Exported for the tests.
+ */
+export const DEEPEST_V3_POOLS = 100;
+export const DEEP_PASS_EVERY = 3;
 
 /**
  * Keeps Uniswap V3 pools' on-chain state fresh.
@@ -19,14 +32,20 @@ import { dexLiveLagBlocks, DEX_LIVE_LAG_YIELD_BLOCKS } from "../indexer/dexLiveP
  * accurate. RPC volume is bounded by the pool cap and the shared RPC semaphore.
  * Only a pool whose state changed is written.
  *
- * A pool outside the window whose liquidity moves without a swap keeps its
- * stored balances until its next swap brings it back in.
+ * Every few passes it also re-reads the deepest stored V3 pools by
+ * wrapped-native reserve, the ones liquidity rankings put on top. Without
+ * that, a pool outside the recency window kept balances it no longer held:
+ * one that stopped trading, or one whose last swap reached the DB through gap
+ * replay with that swap's old timestamp. Replay writes a V3 pool's price,
+ * never its balances.
  */
 export class V3StateRefresher implements ILifecycle {
   private readonly logger: ILogger;
   private running = false;
   private inFlight = false;
   private timer: NodeJS.Timeout | undefined;
+  /** Passes that got past the lag checks, for the deep-pass cadence. */
+  private passes = 0;
 
   constructor(
     private readonly pairs: IPairRepository,
@@ -36,6 +55,8 @@ export class V3StateRefresher implements ILifecycle {
     private readonly client: IChainClient,
     private readonly meta: IMetaRepository,
     logger: ILogger,
+    /** The wrapped native token. Deep pools are ranked by their stored reserve of it. */
+    private readonly wrappedNative: string,
   ) {
     this.logger = logger.child("v3-refresher");
   }
@@ -60,9 +81,16 @@ export class V3StateRefresher implements ILifecycle {
     if (!this.running || this.inFlight) return;
     this.inFlight = true;
     try {
-      const lag = await dexLiveLagBlocks(this.client, this.meta);
-      if (lag != null && lag > DEX_LIVE_LAG_YIELD_BLOCKS) {
-        this.logger.debug("V3 refresh skipped — live lag high", { lag });
+      const lead = await dexHeadLeadBlocks(this.client, this.meta);
+      if (lead != null && lead > DEX_LIVE_LAG_YIELD_BLOCKS) {
+        this.logger.debug("V3 refresh skipped — live lag high", { lag: lead });
+        return;
+      }
+      // A head below the watermark is an endpoint behind blocks the DB already
+      // reflects. Its slot0 and balances are older than the stored ones, and
+      // the write below would land, because it passes the pool's own last_block.
+      if (lead != null && lead < 0) {
+        this.logger.debug("V3 refresh skipped — chain head behind the DEX watermark", { behind: -lead });
         return;
       }
 
@@ -72,7 +100,12 @@ export class V3StateRefresher implements ILifecycle {
       // been created after it than the bound read. On production on 2026-10-07
       // all ten of the deepest official V3 pools were outside it, so their
       // balances stayed as first stored, up to 92x off.
-      const pools = await this.pairs.listRecentlyActive("v3", this.maxPools);
+      const recent = await this.pairs.listRecentlyActive("v3", this.maxPools);
+      const deep =
+        this.passes++ % DEEP_PASS_EVERY === 0
+          ? await this.pairs.listDeepestByQuote("v3", this.wrappedNative, Math.min(DEEPEST_V3_POOLS, this.maxPools))
+          : [];
+      const pools = withoutRepeats(recent, deep);
 
       if (pools.length === 0) return;
 
@@ -104,9 +137,16 @@ export class V3StateRefresher implements ILifecycle {
           });
         }
       }
-      this.logger.debug("V3 state refreshed", { refreshed, unchanged, scanned: pools.length });
+      this.logger.debug("V3 state refreshed", { refreshed, unchanged, scanned: pools.length, deep: deep.length });
     } finally {
       this.inFlight = false;
     }
   }
+}
+
+/** `first`, then each pool of `then` that `first` does not hold, by address. */
+function withoutRepeats(first: Pair[], then: Pair[]): Pair[] {
+  if (then.length === 0) return first;
+  const seen = new Set(first.map((p) => p.address));
+  return [...first, ...then.filter((p) => !seen.has(p.address))];
 }

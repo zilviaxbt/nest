@@ -5,6 +5,7 @@ import { makeEnv } from "../test/kit";
 import type { DexConfig, LaunchConfig, Pair, PairVersion, Token } from "../types";
 import type { PriceService } from "../pricing";
 import { AnalyticsService, type PairDTO } from "./AnalyticsService";
+import { ROUTINE_SKIP_MAX_AGE_SECONDS, ROUTINE_SKIP_MAX_BLOCKS } from "./pairReserveGate";
 
 /**
  * Read-path behavior over the real SQLite adapter:
@@ -544,7 +545,35 @@ describe("AnalyticsService.pairs confirmed reserves", () => {
     expect(reads).toHaveBeenCalledTimes(2);
   });
 
+  it("leaves a routine skip-ahead out, so a skip near the head does not empty the list", async () => {
+    // LogPoller skips ahead whenever a slow stretch leaves the live tail more
+    // than 1,500 blocks behind (a restart, a slow flush in the daily
+    // host-snapshot window) and records [cursor, target - 400]. Counted, that
+    // range gated every pool not traded since the skip, so a build just after
+    // one listed nothing at all.
+    const { repos, price } = await setup();
+    const now = Math.floor(Date.now() / 1000);
+    const lp = () => makeService(repos, {}, price).pairs(10, "liquidity", ["v2", "v3"], true);
+    const skip = { fromBlock: 500, toBlock: 3_000 };
+
+    await repos.ingestGaps.record({ ...skip, createdTs: now - 60 });
+    expect(addresses(await lp())).toEqual([LIVE_V2, LIVE_V3]);
+
+    // Owed for the whole grace period, it counts like any other range.
+    await repos.ingestGaps.delete(skip.fromBlock, skip.toBlock);
+    await repos.ingestGaps.record({ ...skip, createdTs: now - ROUTINE_SKIP_MAX_AGE_SECONDS });
+    expect(await lp()).toEqual([]);
+
+    // So does a fresh range longer than an hour of chain: an outage, not a skip.
+    await repos.ingestGaps.delete(skip.fromBlock, skip.toBlock);
+    await repos.ingestGaps.record({ fromBlock: 500, toBlock: 500 + ROUTINE_SKIP_MAX_BLOCKS, createdTs: now - 60 });
+    expect(await lp()).toEqual([]);
+  });
+
   it("takes a pool back once nothing is owed after it, but never a self-announced one", async () => {
+    // The gate goes by last_block. For BEFORE_PARKED, a V3 pool, that says
+    // nothing about its balances, which no event writes: correcting those is
+    // V3StateRefresher's re-read of the deepest stored V3 pools (see its tests).
     const { repos, price } = await setup();
     await repos.ingestGaps.delete(PENDING_GAP.fromBlock, PENDING_GAP.toBlock);
     await repos.ingestGaps.delete(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);

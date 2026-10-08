@@ -126,8 +126,11 @@ function harness(opts: {
   onHead?: (call: number) => void;
   /** Error message thrown by failAlways chunks. */
   failMessage?: string;
+  /** The DEX watermark, and the chain head before `lag` (default 1,000). */
+  head?: number;
 }) {
   const store = gapStore(opts.gaps);
+  const head = opts.head ?? 1_000;
   const ranges: Array<[number, number]> = [];
   const failed = new Set<number>();
   const attemptsByFrom = new Map<number, number>();
@@ -159,10 +162,10 @@ function harness(opts: {
         opts.onHead?.(headCalls);
         const lagged =
           opts.lagClearsAfter !== undefined && headCalls > opts.lagClearsAfter ? 0 : (opts.lag ?? 0);
-        return 1_000 + lagged;
+        return head + lagged;
       },
     } as never,
-    { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? 1_000 : undefined) } as never,
+    { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? head : undefined) } as never,
     { indexer: { logChunkSize: CHUNK * 8, gapReplayChunkSize: CHUNK, pollIntervalMs: 5 } } as AppConfig,
     { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never,
     opts.tracker,
@@ -359,6 +362,67 @@ describe("GapReplayer", () => {
       [500, 549],
     ]);
     expect(h.store.rows).toEqual([]);
+  });
+
+  it("sets a long range aside for a newer one recorded while it drains, then finishes it", async () => {
+    // A skip-ahead lands while a long range is in hand (the pending
+    // 71,826,487-76,866,217 range is about eight days of replay). The new range
+    // used to wait for the whole of it, and the DeFi list's reserve gate counts
+    // a skip still owed after two hours. Now the newer range goes first within
+    // five chunks, and the long range resumes from its advanced key.
+    let recorded = false;
+    const h = harness({
+      gaps: [gap(1_000, 1_999)],
+      head: 10_000,
+      onIngest: (from) => {
+        if (from === 1_000 && !recorded) {
+          recorded = true;
+          void h.store.repo.record(gap(9_000, 9_049));
+        }
+      },
+    });
+    await h.run();
+
+    expect(h.ranges).toEqual([
+      [1_000, 1_099],
+      [1_100, 1_199],
+      [1_200, 1_299],
+      [1_300, 1_399],
+      [1_400, 1_499],
+      [9_000, 9_049],
+      [1_500, 1_599],
+      [1_600, 1_699],
+      [1_700, 1_799],
+      [1_800, 1_899],
+      [1_900, 1_999],
+    ]);
+    expect(h.store.advances).toContainEqual([1_400, 1_999, 1_500]);
+    expect(h.store.deletes).toEqual([
+      [9_000, 9_049],
+      [1_900, 1_999],
+    ]);
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it("keeps the range in hand when the newer one lies past the chain head", async () => {
+    // A lagging node the breaker went back to cannot serve the newer range yet:
+    // switching to it would fail each chunk until it parked.
+    let recorded = false;
+    const h = harness({
+      gaps: [gap(1_000, 1_999)],
+      head: 9_000,
+      onIngest: (from) => {
+        if (from === 1_000 && !recorded) {
+          recorded = true;
+          void h.store.repo.record(gap(9_000, 9_049));
+        }
+      },
+    });
+    await h.run();
+
+    expect(h.ranges.slice(0, 10)).toEqual(Array.from({ length: 10 }, (_, i) => [1_000 + i * 100, 1_099 + i * 100]));
+    expect(h.ranges[10]).toEqual([9_000, 9_049]);
+    expect(h.store.parks).toEqual([]);
   });
 
   it("does nothing when no gaps are pending", async () => {

@@ -39,10 +39,27 @@ export async function dexLiveLagBlocks(
   client: IChainClient,
   meta: IMetaRepository,
 ): Promise<number | null> {
+  const lead = await dexHeadLeadBlocks(client, meta);
+  return lead === null ? null : Math.max(0, lead);
+}
+
+/**
+ * The client's head minus the DEX watermark, NOT clamped, or null if the
+ * watermark is missing. Negative means the endpoint answering is behind blocks
+ * the DB already reflects: a lagging node the breaker went back to while the
+ * fallback was failing, or a restart onto a node still catching up. A job that
+ * reads chain state at the head and writes it over stored rows must not run
+ * then, since it would write older state over newer. {@link dexLiveLagBlocks}
+ * reads 0 there.
+ */
+export async function dexHeadLeadBlocks(
+  client: IChainClient,
+  meta: IMetaRepository,
+): Promise<number | null> {
   const last = await meta.getNumber(META_DEX_LAST_BLOCK);
   if (last === undefined) return null;
   const head = await client.getBlockNumber();
-  return Math.max(0, head - last);
+  return head - last;
 }
 
 /**

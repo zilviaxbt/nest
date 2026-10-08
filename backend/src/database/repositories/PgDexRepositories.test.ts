@@ -374,6 +374,24 @@ describe("PgPairRepository.listRecentlyActive", () => {
   });
 });
 
+describe("PgPairRepository.listDeepestByQuote", () => {
+  it("ranks one version's pairs in the quote by that side's stored reserve, compared as a number", async () => {
+    // V3StateRefresher's second pool choice. Reserves are decimal TEXT with no
+    // leading zeros, so length first and then bytewise ("C") order is numeric
+    // order, the same as the SQLite twin's, with no cast of 300k rows.
+    const { statements, repos } = fakeRepos();
+    await repos.pairs.listDeepestByQuote("v3", "0x0BD7D308F8E1639FAB988DF18A8011F41EACAD73", 100);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text.replace(/\s+/g, " ").trim()).toBe(
+      "SELECT * FROM pairs WHERE version = $1 AND (token0 = $2 OR token1 = $2) " +
+        "ORDER BY length(CASE WHEN token0 = $2 THEN reserve0 ELSE reserve1 END) DESC, " +
+        '(CASE WHEN token0 = $2 THEN reserve0 ELSE reserve1 END) COLLATE "C" DESC LIMIT $3',
+    );
+    expect(statements[0].params).toEqual(["v3", "0x0bd7d308f8e1639fab988df18a8011f41eacad73", 100]);
+  });
+});
+
 describe("PgSwapArchiveRepository.keysInBlockRange", () => {
   it("reads only (block, log_index) over one inclusive block window (idx_swap_archive_block_logi)", async () => {
     const { statements, repos } = fakeReposWithRows([
