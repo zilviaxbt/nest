@@ -29,6 +29,7 @@ import type {
   TraderPnlRow,
 } from "../types";
 import { rawToNumber } from "../utils";
+import { owedThroughBlock, reservesConfirmed } from "./pairReserveGate";
 import { canonicalPairVersions, pairDtoVersion } from "./pairVersions";
 
 const DAY = 86400;
@@ -715,16 +716,24 @@ export class AnalyticsService {
    * v2 and v3, because v4 pools have no contract to add liquidity to. A
    * filtered list is cached under its own key. Without a filter, or with all
    * three versions named, the key and the response are the unfiltered ones.
+   *
+   * `confirmed` keeps only pools whose stored reserves the DB can stand behind
+   * (see pairReserveGate.ts): no self-announced pool, and no pool last seen
+   * before a block range the indexer still owes. The DeFi LP list asks for it,
+   * because it ranks pools and quotes deposits from those reserves. It is also
+   * applied before the limit, and a confirmed list has its own cache key.
    */
   public async pairs(
     limit = 100,
     sort: "volume" | "liquidity" | "recent" = "volume",
     versions?: readonly PairVersion[],
+    confirmed = false,
   ): Promise<PairDTO[]> {
     const only = canonicalPairVersions(versions);
     // A filter that names no known version keeps nothing; it never widens.
     if (only?.length === 0) return [];
-    const cacheKey = only ? `${sort}|${limit}|${only.join(",")}` : `${sort}|${limit}`;
+    const filterKey = (only ? `|${only.join(",")}` : "") + (confirmed ? "|confirmed" : "");
+    const cacheKey = `${sort}|${limit}${filterKey}`;
     const nowMs = Date.now();
     const cached = this.pairsListCache.get(cacheKey);
 
@@ -736,7 +745,7 @@ export class AnalyticsService {
       if (!this.pairsListRefreshing.has(cacheKey)) {
         this.pairsListRefreshing.add(cacheKey);
         setImmediate(() => {
-          void this.computePairs(limit, sort, only)
+          void this.computePairs(limit, sort, only, confirmed)
             .then((value) => {
               this.pairsListCache.set(cacheKey, { at: Date.now(), value });
             })
@@ -756,7 +765,7 @@ export class AnalyticsService {
     const inflight = this.pairsListInflight.get(cacheKey);
     if (inflight) return inflight;
 
-    const pending = this.computePairs(limit, sort, only)
+    const pending = this.computePairs(limit, sort, only, confirmed)
       .then((result) => {
         this.pairsListCache.set(cacheKey, { at: Date.now(), value: result });
         return result;
@@ -773,18 +782,26 @@ export class AnalyticsService {
     limit: number,
     sort: "volume" | "liquidity" | "recent",
     versions?: readonly PairVersion[],
+    confirmed = false,
   ): Promise<PairDTO[]> {
     const stats = await this.dayStats();
     const listable = await this.sharedListablePairs();
-    // The version filter runs before the pre-sort and the DTO slice below, so
-    // the limit × 4 budget goes only to pairs the caller can use. Filtering the
-    // finished list instead would leave the DeFi surface empty: on production
-    // the 200 deepest pools are all v4. Either branch makes a fresh array to
-    // sort, because other builds may hold the shared one.
+    // The version filter and the reserve gate run before the pre-sort and the
+    // DTO slice below, so the limit × 4 budget goes only to pairs the caller
+    // can use. Filtering the finished list instead would leave the DeFi
+    // surface empty: on production the 200 deepest pools are all v4. Either
+    // branch makes a fresh array to sort, because other builds may hold the
+    // shared one.
     const wanted = versions ? new Set<PairVersion>(versions) : undefined;
-    const candidates = wanted
-      ? listable.filter((p) => wanted.has(pairDtoVersion(p)))
-      : listable.slice();
+    // The owed ranges are a small table (about 1,300 rows on production on
+    // 2026-10-07), read only for a confirmed build.
+    const owedThrough = confirmed ? owedThroughBlock(await this.repos.ingestGaps.listAll()) : null;
+    const candidates =
+      wanted || confirmed
+        ? listable.filter(
+            (p) => (!wanted || wanted.has(pairDtoVersion(p))) && (!confirmed || reservesConfirmed(p, owedThrough)),
+          )
+        : listable.slice();
     const ethUsd = await this.price.getNativeUsd();
 
     // Cheap pre-sort so we only build expensive price DTOs for the top slice.

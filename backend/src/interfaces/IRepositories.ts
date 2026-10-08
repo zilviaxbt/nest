@@ -3,6 +3,7 @@ import type {
   Launch,
   LaunchOutcome,
   Pair,
+  PairVersion,
   Swap,
   Token,
   TraderLeaderboardRow,
@@ -111,6 +112,14 @@ export interface IPairRepository {
   /** Update only a V3 pool's spot price (cheap, applied per swap). */
   updateSqrtPrice(address: string, sqrtPriceX96: string, block: number, ts: number): Promise<void>;
   list(limit?: number): Promise<Pair[]>;
+  /**
+   * The `limit` pairs of one version with the newest activity (last_ts),
+   * newest first: the pools V3StateRefresher re-reads. No index serves this
+   * order, so it is one sequential scan with a top-N sort. On production on
+   * 2026-10-07 that planned cheaper than the newest-created read it replaced,
+   * and it is meant for the refresher's cadence, not for request paths.
+   */
+  listRecentlyActive(version: PairVersion, limit: number): Promise<Pair[]>;
   /** All pairs that include the given token address (capped; for pricing). */
   listByToken(token: string): Promise<Pair[]>;
   /** Optional: pairs-by-token cache counters (PG only; absent on stores without the cache). */

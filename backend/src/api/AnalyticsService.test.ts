@@ -456,3 +456,106 @@ describe("AnalyticsService.pairs version filter", () => {
     expect(reads).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("AnalyticsService.pairs confirmed reserves", () => {
+  /**
+   * The DeFi LP list (`confirmed`) ranks only pools whose stored reserves the
+   * DB can stand behind. On production (2026-10-07) 37 of the 50 rows it would
+   * otherwise list held under 0.01 WETH: 27 official v2 pools stored at ~104
+   * WETH from before a block range the indexer still owes, their liquidity
+   * pulled inside it, and pools that named themselves as their own factory
+   * and held no WETH at all.
+   */
+  const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  const weth = (n: number) => (BigInt(n) * 10n ** 18n).toString();
+  const FACTORY = addr(0xfac0);
+
+  // Owed ranges: one pending, one parked. Parked blocks are owed too.
+  const PENDING_GAP = { fromBlock: 150, toBlock: 200 };
+  const PARKED_GAP = { fromBlock: 350, toBlock: 400 };
+
+  const SELF_ANNOUNCED = addr(0x9101); // its own factory; reserves from its own Syncs
+  const BEFORE_PENDING = addr(0x9102); // last seen before the pending gap
+  const BEFORE_PARKED = addr(0x9103); // past the pending gap, before the parked one
+  const AT_GAP_END = addr(0x9104); // last seen at the last owed block
+  const LIVE_V2 = addr(0x9105);
+  const LIVE_V3 = addr(0x9106);
+
+  async function setup() {
+    const { repos } = makeEnv();
+    await repos.tokens.upsert(token(WETH, "WETH"));
+    const pools = [
+      [SELF_ANNOUNCED, "v2", 900, 500, SELF_ANNOUNCED],
+      [BEFORE_PENDING, "v2", 800, 120, FACTORY],
+      [BEFORE_PARKED, "v3", 700, 300, FACTORY],
+      [AT_GAP_END, "v2", 600, PARKED_GAP.toBlock, FACTORY],
+      [LIVE_V2, "v2", 50, 450, FACTORY],
+      [LIVE_V3, "v3", 40, PARKED_GAP.toBlock + 1, FACTORY],
+    ] as const;
+    for (const [i, [address, version, reserve, lastBlock, factory]] of pools.entries()) {
+      const base = addr(0x3000 + i);
+      await repos.tokens.upsert(token(base, `C${i}`));
+      await repos.pairs.upsert({ ...pair(address, base), version, factory, reserve1: weth(reserve), lastBlock });
+    }
+    await repos.ingestGaps.record({ ...PENDING_GAP, createdTs: 1 });
+    await repos.ingestGaps.record({ ...PARKED_GAP, createdTs: 1 });
+    await repos.ingestGaps.park(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+    const price = {
+      ...rollupPrice(),
+      pairLiquidity: async (p: Pair) => {
+        const native = (Number(BigInt(p.reserve1) / 10n ** 15n) / 1_000) * 2;
+        return { native, usd: native * 2_000 };
+      },
+    } as unknown as PriceService;
+    return { repos, price, service: makeService(repos, {}, price) };
+  }
+
+  const addresses = (rows: PairDTO[]) => rows.map((r) => r.address);
+
+  it("drops self-announced pools and pools last seen before an owed block range", async () => {
+    const { service } = await setup();
+
+    expect(addresses(await service.pairs(10, "liquidity", ["v2", "v3"], true))).toEqual([LIVE_V2, LIVE_V3]);
+    // Without the gate every pool ranks by its stored reserve, as before.
+    expect(addresses(await service.pairs(10, "liquidity", ["v2", "v3"]))).toEqual([
+      SELF_ANNOUNCED,
+      BEFORE_PENDING,
+      BEFORE_PARKED,
+      AT_GAP_END,
+      LIVE_V2,
+      LIVE_V3,
+    ]);
+    expect(addresses(await service.pairs(10, "liquidity", undefined, true))).toEqual([LIVE_V2, LIVE_V3]);
+  });
+
+  it("reads the owed ranges only for a confirmed build, and caches that list under its own key", async () => {
+    const { repos, service } = await setup();
+    const gapReads = vi.spyOn(repos.ingestGaps, "listAll");
+    const reads = vi.spyOn(repos.pairs, "listByQuote");
+
+    const plain = await service.pairs(10, "liquidity", ["v2", "v3"]);
+    expect(gapReads).not.toHaveBeenCalled();
+
+    const confirmed = await service.pairs(10, "liquidity", ["v2", "v3"], true);
+    expect(confirmed).not.toBe(plain);
+    expect(await service.pairs(10, "liquidity", ["v3", "v2"], true)).toBe(confirmed);
+    expect(await service.pairs(10, "liquidity", ["v2", "v3"])).toBe(plain);
+    expect(gapReads).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it("takes a pool back once nothing is owed after it, but never a self-announced one", async () => {
+    const { repos, price } = await setup();
+    await repos.ingestGaps.delete(PENDING_GAP.fromBlock, PENDING_GAP.toBlock);
+    await repos.ingestGaps.delete(PARKED_GAP.fromBlock, PARKED_GAP.toBlock);
+
+    const replayed = makeService(repos, {}, price);
+    expect(addresses(await replayed.pairs(10, "liquidity", ["v2", "v3"], true))).toEqual([
+      BEFORE_PENDING,
+      BEFORE_PARKED,
+      AT_GAP_END,
+      LIVE_V2,
+      LIVE_V3,
+    ]);
+  });
+});

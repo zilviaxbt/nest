@@ -784,7 +784,12 @@ export class NestIndexer implements IndexerPort {
     // once v4 was dropped here. A backend older than the parameter ignores it
     // and sends that plain top 50, which the guard below empties: the list that
     // backend always produced, never a v4 row.
-    const path = `/pairs?sort=liquidity&limit=${DEFI_POOL_LIMIT}&versions=${DEFI_POOL_VERSIONS}`;
+    // `confirmed=1` keeps only pools whose stored reserves the backend can stand
+    // behind, because the list ranks pools and quotes deposits from them. On
+    // production, 37 of the 50 rows without it held under 0.01 WETH: drained
+    // pools last seen before blocks the indexer still owes, and self-announced
+    // pools with no factory behind them. A backend that has `versions` has it.
+    const path = `/pairs?sort=liquidity&limit=${DEFI_POOL_LIMIT}&versions=${DEFI_POOL_VERSIONS}&confirmed=1`;
     let data = await this.getJson<NestPair[]>(path);
     // A failed or empty read is retried once, uncached, on the same raw path. A
     // cold backend build can outlast the 15 s timeout, and the retry joins it.

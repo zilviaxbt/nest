@@ -93,7 +93,7 @@ Base URL: `http://localhost:<PORT>/api`
 | `GET /tokens?limit`                       | Tokens ranked by 24h volume                   |
 | `GET /tokens/:address`                    | Token detail + its pairs                      |
 | `GET /tokens/:address/swaps?limit`        | Recent trades for a token                     |
-| `GET /pairs?limit&sort=volume\|liquidity\|recent&versions` | Pairs list; optional `versions=v2,v3` keeps only those AMM versions, applied before `limit` (unknown version = 400) |
+| `GET /pairs?limit&sort=volume\|liquidity\|recent&versions&confirmed` | Pairs list; optional `versions=v2,v3` keeps only those AMM versions (unknown version = 400); optional `confirmed=1` keeps only pools whose stored reserves the DB can stand behind: no self-announced pool, and no pool last seen before an unresolved ingest gap (other values = 400). Both apply before `limit` |
 | `GET /pairs/:address`                     | Pair detail (price, liquidity, volume, +/-)   |
 | `GET /pairs/:address/swaps?limit`         | Recent trades for a pair                      |
 | `GET /pairs/:address/candles?interval&limit` | OHLC candles (`1m,5m,15m,1h,4h,1d`)        |

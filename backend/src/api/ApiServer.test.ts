@@ -1133,14 +1133,14 @@ describe("normalizeListedTokenSort", () => {
   });
 });
 
-describe("ApiServer /pairs versions filter", () => {
+describe("ApiServer /pairs versions and confirmed filters", () => {
   let booted: Awaited<ReturnType<typeof bootServer>> | undefined;
-  let calls: Array<{ limit: number; sort: string; versions: readonly string[] | undefined }>;
+  let calls: Array<{ limit: number; sort: string; versions: readonly string[] | undefined; confirmed: boolean }>;
   const PAIR = pairDto(tokenDto(A, null), tokenDto(WETH, null));
 
   const analytics = {
-    pairs: async (limit: number, sort: string, versions?: readonly string[]) => {
-      calls.push({ limit, sort, versions });
+    pairs: async (limit: number, sort: string, versions: readonly string[] | undefined, confirmed: boolean) => {
+      calls.push({ limit, sort, versions, confirmed });
       return [structuredClone(PAIR)];
     },
   } as unknown as AnalyticsService;
@@ -1157,14 +1157,14 @@ describe("ApiServer /pairs versions filter", () => {
 
   const get = (query = "") => fetch(`${booted!.base}/api/pairs${query}`);
 
-  it("asks for every version when the parameter is absent or blank, as before it existed", async () => {
+  it("asks for every version, ungated, when the parameters are absent or blank, as before they existed", async () => {
     expect((await get()).status).toBe(200);
     expect((await get("?sort=liquidity&limit=50")).status).toBe(200);
-    expect((await get("?versions=")).status).toBe(200);
+    expect((await get("?versions=&confirmed=")).status).toBe(200);
     expect(calls).toEqual([
-      { limit: 100, sort: "volume", versions: undefined },
-      { limit: 50, sort: "liquidity", versions: undefined },
-      { limit: 100, sort: "volume", versions: undefined },
+      { limit: 100, sort: "volume", versions: undefined, confirmed: false },
+      { limit: 50, sort: "liquidity", versions: undefined, confirmed: false },
+      { limit: 100, sort: "volume", versions: undefined, confirmed: false },
     ]);
   });
 
@@ -1187,6 +1187,24 @@ describe("ApiServer /pairs versions filter", () => {
       const res = await get(query);
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: "versions may name only v2, v3 and v4" });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("hands the service the reserve gate for confirmed=1, the DeFi LP list's query", async () => {
+    expect((await get("?sort=liquidity&limit=50&versions=v2,v3&confirmed=1")).status).toBe(200);
+    expect((await get("?confirmed=0")).status).toBe(200);
+    expect(calls).toEqual([
+      { limit: 50, sort: "liquidity", versions: ["v2", "v3"], confirmed: true },
+      { limit: 100, sort: "volume", versions: undefined, confirmed: false },
+    ]);
+  });
+
+  it("refuses any other confirmed value with a 400 and builds nothing", async () => {
+    for (const query of ["?confirmed=true", "?confirmed=yes", "?confirmed=2", "?confirmed=1&confirmed=1", "?confirmed[a]=1"]) {
+      const res = await get(query);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "confirmed may be only 1 or 0" });
     }
     expect(calls).toEqual([]);
   });

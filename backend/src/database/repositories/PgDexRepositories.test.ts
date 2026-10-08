@@ -361,6 +361,19 @@ describe("PgPairRepository.listByQuote", () => {
   });
 });
 
+describe("PgPairRepository.listRecentlyActive", () => {
+  it("reads one version's pairs by newest activity under LIMIT, not by creation order", async () => {
+    // V3StateRefresher's pool choice. Picking among the newest-created pairs
+    // instead left every established V3 pool's balances frozen at discovery.
+    const { statements, repos } = fakeRepos();
+    await repos.pairs.listRecentlyActive("v3", 200);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toBe("SELECT * FROM pairs WHERE version = $1 ORDER BY last_ts DESC LIMIT $2");
+    expect(statements[0].params).toEqual(["v3", 200]);
+  });
+});
+
 describe("PgSwapArchiveRepository.keysInBlockRange", () => {
   it("reads only (block, log_index) over one inclusive block window (idx_swap_archive_block_logi)", async () => {
     const { statements, repos } = fakeReposWithRows([

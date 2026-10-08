@@ -46,6 +46,7 @@ export class PairRepository {
   private readonly updateV3StateStmt: Statement;
   private readonly updateSqrtPriceStmt: Statement;
   private readonly listStmt: Statement;
+  private readonly recentlyActiveStmt: Statement;
   private readonly byTokenStmt: Statement;
   private readonly byQuoteStmt: Statement;
   private readonly countStmt: Statement;
@@ -83,6 +84,7 @@ export class PairRepository {
       WHERE address = @address AND @lastBlock >= last_block
     `);
     this.listStmt = db.prepare(`SELECT * FROM pairs ORDER BY created_block DESC LIMIT ?`);
+    this.recentlyActiveStmt = db.prepare(`SELECT * FROM pairs WHERE version = ? ORDER BY last_ts DESC LIMIT ?`);
     // Cap results — WETH alone has tens of thousands of pools; loading them all
     // for every price walk freezes the Nest event loop for minutes.
     this.byTokenStmt = db.prepare(`
@@ -171,6 +173,11 @@ export class PairRepository {
 
   public list(limit = 1000): Pair[] {
     return (this.listStmt.all(limit) as PairRow[]).map(toPair);
+  }
+
+  /** Twin of PgDexRepositories.listRecentlyActive. */
+  public listRecentlyActive(version: PairVersion, limit: number): Pair[] {
+    return (this.recentlyActiveStmt.all(version, limit) as PairRow[]).map(toPair);
   }
 
   public listByToken(token: string): Pair[] {

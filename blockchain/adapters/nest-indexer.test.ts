@@ -67,7 +67,7 @@ describe("NestIndexer.fetchDefiPools", () => {
     vi.restoreAllMocks();
   });
 
-  it("asks the backend for the deepest v2/v3 pools, filtered before its limit", async () => {
+  it("asks the backend for the deepest v2/v3 pools with confirmed reserves, filtered before its limit", async () => {
     const calls = stubBackend([nestPair(V2_POOL, "v2"), nestPair(V3_POOL, "v3")]);
 
     const pools = await indexer().fetchDefiPools();
@@ -75,7 +75,7 @@ describe("NestIndexer.fetchDefiPools", () => {
     expect(calls).toHaveLength(1);
     const { url } = calls[0];
     expect(url.origin + url.pathname).toBe(`${BASE}/pairs`);
-    expect(Object.fromEntries(url.searchParams)).toEqual({ sort: "liquidity", limit: "50", versions: "v2,v3" });
+    expect(Object.fromEntries(url.searchParams)).toEqual({ sort: "liquidity", limit: "50", versions: "v2,v3", confirmed: "1" });
     expect(pools.map((p) => [p.poolHash, p.version, p.fee, p.factory])).toEqual([
       [V2_POOL, "v2", 3000, V2_FACTORY],
       [V3_POOL, "v3", 500, V3_FACTORY],
