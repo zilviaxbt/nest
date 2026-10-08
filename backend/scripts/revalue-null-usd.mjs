@@ -104,9 +104,10 @@
  *   - atomic: a crash between the UPDATE and a deferred rebuild would leave
  *     the bucket stale, and no rerun would revisit it (its swaps no longer
  *     read NULL);
- *   - concurrent writers: a rebuild replaces the row, so a priced swap that a
- *     V4SwapReconciler refill or a replay folds into the same bucket between
- *     the rebuild's read and its write is lost; the guarded upsert composes;
+ *   - concurrent writers: a rebuild replaces the row, so a priced swap that
+ *     the live tail, a V4SwapReconciler refill or a replay folds into the same
+ *     bucket between the rebuild's read and its write is lost; the guarded
+ *     upsert composes;
  *   - the store floor: a coarse bucket that straddles it has lost swaps a
  *     rebuild would drop; the fold leaves them in.
  * Its cost: a coarse bucket is written once per transaction that touches it
@@ -115,7 +116,8 @@
  * 76,950,000-76,959,999 (W2, replayed since #115) hold 29,616 targets, 11,972
  * of them v4 swaps that get a price_usd (PRICE BASIS), which make about 5,671
  * candle writes over 5,641 buckets in 15 transactions. --undo, which cannot
- * fold a swap back out of a high or a low, does rebuild (see UNDO).
+ * fold a swap back out of a high or a low, does rebuild (see UNDO), and only
+ * buckets the live tail has left (LIVE CANDLES).
  *
  * COST. Each revalued swap is an UPDATE of a `swaps` row and of its archive
  * twin, plus ~0.2 candle (none in W1, whose rows get no price_usd), ~0.2
@@ -181,7 +183,9 @@
  *     a WETH pool; such a row predates it);
  *   - price_usd set although amount_usd is NULL: "inconsistent", left alone
  *     (valueSwap sets both or neither);
- *   - within 30,000 blocks above an ingest gap: "deferred" (INGEST GAPS).
+ *   - within 30,000 blocks above an ingest gap (INGEST GAPS), or less than a
+ *     day and an hour older than the live tail's newest swap (LIVE CANDLES):
+ *     "deferred".
  *
  * THE STORE FLOOR is the earliest swap still stored, read after each batch's
  * rates. The pruner deletes everything older than SWAP_RETENTION_HOURS in
@@ -207,6 +211,26 @@
  * lies inside the row, so this also defers the rows of the range the replayer
  * is writing now.
  *
+ * LIVE CANDLES (review b2r3l1-1). The live tail folds each priced swap into
+ * its six buckets in the transaction that stores it (CandleRollupService into
+ * touchMany), so the buckets of its newest trades take a fold every few
+ * seconds, and V4SwapReconciler's trailing sweep, 2,000 blocks (~200 s)
+ * behind the watermark, folds refills into them too. The forward fold
+ * composes with theirs; undo step 2 does not. Its upsert replaces a bucket
+ * with what the statement's snapshot of `swaps` holds, so a fold committed
+ * after that snapshot is overwritten and lost from the coarse candles, which
+ * are kept forever, and its delete drops a bucket whose only priced swaps in
+ * the snapshot were the restored ones, live fold and all. Such targets occur:
+ * since #115 a swap replayed more than 15 minutes after the reference pool's
+ * latest stored trade is stored without USD on a WETH pool, and GapReplayer
+ * drains the newest gaps first, so a morning's skip is replayed that day. So
+ * a target less than LIVE_CUT_SEC (a day, the longest bucket, and an hour)
+ * older than the live tail's newest swap is deferred (the cut is taken once
+ * per run) and a later run rates it, and the undo refuses, with nothing
+ * written, a journal holding one. The live tail's place is the newest stored
+ * swap, never later than the clock, rather than the clock: a stalled node
+ * (09-15, 09-25) stops the live tail inside a day it has not finished.
+ *
  * IDEMPOTENT and CHECKPOINTABLE. Every UPDATE is a compare-and-set on what
  * was read (amount_usd and price_usd NULL, amount_native and price unchanged),
  * so a second run finds nothing to do and writes nothing, and a row another
@@ -217,7 +241,8 @@
  * NOT TOUCHED: pools without WETH (USDG pools are a-bf, an owner call), rows
  * that already carry USD (the optional --rate-correct of design item (c) is
  * out of scope by owner ruling), trader_pnl, pair_stats_24h and
- * token_listings (every target is older than 24 h), alerts.
+ * token_listings (every target is more than a day older than the live tail's
+ * newest swap, LIVE CANDLES), alerts.
  *
  * SEQUENCING and DEADLINES. Rows leave `swaps` 45 days after their trade: the
  * 09-05..09-09 replays from about 10-20, W1 from about 10-30 20:07Z. W2 is in
@@ -244,7 +269,9 @@
  * and the replays make ~1.6 GB.
  * The block range defaults to every block in `swaps`, from the safe floor
  * block (THE STORE FLOOR) to 2,000 blocks below the DEX watermark (the margin
- * V4SwapReconciler keeps from the live tail). Reads DEX_DATABASE_URL (swaps, swap_archive, pairs, pair_hourly,
+ * V4SwapReconciler keeps from the live tail); in any range, the swaps of the
+ * live tail's last day and hour are deferred (LIVE CANDLES). Reads
+ * DEX_DATABASE_URL (swaps, swap_archive, pairs, pair_hourly,
  * pair_trader_stats, candles, ingest_gaps, dex_meta), EXPLORER_DATABASE_URL
  * (meta), RPC_URL (the chain head, for the gates) and WRAPPED_NATIVE_ADDRESS
  * from backend/.env. Connection strings are never printed, and of RPC_URL only
@@ -255,7 +282,9 @@
  * (review b2r1l1-3). A torn LAST line is a crash, or a disk that filled,
  * while the forward run appended a slice, whose transaction never ran (a
  * slice is applied only once all its lines are on disk), so that line can be
- * removed and the undo rerun. Then:
+ * removed and the undo rerun. It also refuses a journal whose newest swap is
+ * less than LIVE_CUT_SEC older than the live tail's newest swap (LIVE
+ * CANDLES; a forward run journals none), saying when to rerun. Then:
  *   1. per --tx-rows lines, in one transaction: each swap still holding the
  *      journaled new values gets its old ones back, the archive twin likewise
  *      (also when the raw swap has since been pruned), and pair_hourly and
@@ -281,7 +310,8 @@
  * run, do not undo while the pruner drains a backlog (THE STORE FLOOR).
  *
  * EXIT: 0 done; 1 usage or configuration; 2 refused, nothing written (dump
- * window at start, the reference pool check, an unreadable journal); 3
+ * window at start, the reference pool check, an unreadable journal or one
+ * the live tail's buckets still hold); 3
  * stopped at the dump window mid-run (rerun with the printed --from-block, or
  * rerun the --undo); 4 aborted (gates unmeasurable, database error; an undo:
  * rerun it); 5 stopped at the store floor (rerun with the printed
@@ -336,6 +366,13 @@ export const FLOOR_MARGIN_SEC = 3_600;
 export const SAFE_START_SLACK_SEC = 1_800;
 /** Without --to-block the run ends this far below the DEX watermark (V4SwapReconciler RECONCILE_HIGH_MARGIN_BLOCKS). */
 export const HIGH_MARGIN_BLOCKS = 2_000;
+/**
+ * LIVE CANDLES (review b2r3l1-1): a target must be this much older than the
+ * live tail's newest swap. A day, the longest bucket, so all six of its
+ * buckets have closed, and an hour, so V4SwapReconciler's trailing sweep
+ * (HIGH_MARGIN_BLOCKS, ~200 s, below the watermark) has left them too.
+ */
+export const LIVE_CUT_SEC = 86_400 + 3_600;
 /** A fine bucket must start this far inside its retention to be written (CandlePruner runs hourly). */
 export const FINE_RETENTION_MARGIN_SEC = 3_600;
 /** A swap this close above an ingest gap waits for the gap (900 s is ~9,000 blocks at ~10/s). */
@@ -780,6 +817,8 @@ const SQL_POOL = "SELECT version, token0, token1 FROM pairs WHERE address = $1";
 const SQL_TOP = "SELECT max(block) AS hi FROM swaps";
 /** The store floor: the earliest swap still stored, of any pair (idx_swaps_ts). */
 const SQL_FLOOR = "SELECT min(ts) AS floor FROM swaps";
+/** The live tail's newest swap, of any pair (idx_swaps_ts, backward): LIVE CANDLES. */
+const SQL_NEWEST = "SELECT max(ts) AS newest FROM swaps";
 /** The server's WAL position, for the WAL a run's span wrote (every session's, not only this one's). */
 const SQL_WAL_LSN = "SELECT pg_current_wal_lsn()::text AS lsn";
 /** The lowest block holding the first stored swap at or after a ts (two idx_swaps_ts probes). */
@@ -952,6 +991,7 @@ export const SQL = Object.freeze({
   POOL: SQL_POOL,
   TOP: SQL_TOP,
   FLOOR: SQL_FLOOR,
+  NEWEST: SQL_NEWEST,
   FIRST_BLOCK_AT: SQL_FIRST_BLOCK_AT,
   WAL_LSN: SQL_WAL_LSN,
   TARGETS: SQL_TARGETS,
@@ -1150,6 +1190,8 @@ function emptySummary(opts) {
     ratesUsed: { min: null, max: null },
     /** The latest store floor read (unix seconds), null before any batch or with no swaps. */
     storeFloorTs: null,
+    /** LIVE CANDLES: targets after this ts were deferred; null when nothing was in range or no swap is stored. */
+    liveCutTs: null,
     byDay: new Map(),
     elapsedMs: null,
     /** WAL the server wrote during the run, every session's; null when unreadable. */
@@ -1185,6 +1227,21 @@ async function safeBlockAbove(deps, floor) {
     floor + RATE_MAX_AGE_SEC + FLOOR_MARGIN_SEC + SAFE_START_SLACK_SEC,
   ]);
   return num(rows[0]?.block);
+}
+
+/**
+ * Where the live tail is (LIVE CANDLES): the newest stored swap's ts, never
+ * later than the clock, so one row stored with a future ts cannot open the
+ * live tail's buckets. Null with no swap stored.
+ */
+async function liveTailTs(deps) {
+  const { rows } = await deps.dex.query(SQL_NEWEST);
+  const newest = num(rows[0]?.newest);
+  return newest === null ? null : Math.min(newest, Math.floor(deps.now().getTime() / 1000));
+}
+
+function isoOf(ts) {
+  return new Date(ts * 1000).toISOString();
 }
 
 function toTarget(r) {
@@ -1362,10 +1419,20 @@ async function forwardRun(deps, weth, summary) {
     log("swaps holds nothing in range: nothing to do");
     return summary;
   }
+  // LIVE CANDLES: taken once, as the live tail only moves on (review b2r3l1-1).
+  const liveTs = await liveTailTs(deps);
+  const liveCut = liveTs === null ? Number.NEGATIVE_INFINITY : liveTs - LIVE_CUT_SEC;
+  summary.liveCutTs = liveTs === null ? null : liveCut;
   log(
     `${summary.mode}: WETH-pool swaps without USD over blocks [${from}, ${to}], batch ${opts.batchBlocks} blocks, ` +
       `${opts.txRows} swaps per transaction, reference pool ${opts.referencePool}`,
   );
+  if (liveTs !== null) {
+    log(
+      `  swaps after ${isoOf(liveCut)} are deferred: the live tail's newest swap is at ${isoOf(liveTs)}, ` +
+        "and it may still write their candles (LIVE CANDLES)",
+    );
+  }
 
   const gates = newGateState();
 
@@ -1387,7 +1454,7 @@ async function forwardRun(deps, weth, summary) {
     const valued = [];
     for (const row of rows) {
       if (row.priceUsd !== null) setAside.push([row, "inconsistent"]);
-      else if (nearIngestGap(row.block, gaps)) setAside.push([row, "deferred"]);
+      else if (row.ts > liveCut || nearIngestGap(row.block, gaps)) setAside.push([row, "deferred"]);
       else valued.push(row);
     }
 
@@ -1693,8 +1760,12 @@ async function undoRun(deps, weth, summary) {
   // Every line is read before anything is written: one it cannot read must not
   // stop the undo between its two steps (review b2r1l1-3).
   let total = 0;
+  let newest = Number.NEGATIVE_INFINITY;
   try {
-    for await (const chunk of journalChunks(deps, opts.txRows)) total += chunk.length;
+    for await (const chunk of journalChunks(deps, opts.txRows)) {
+      total += chunk.length;
+      for (const l of chunk) newest = Math.max(newest, l.ts);
+    }
   } catch (err) {
     if (!(err instanceof RefusedError)) throw err;
     throw new RefusedError(
@@ -1703,6 +1774,21 @@ async function undoRun(deps, weth, summary) {
     );
   }
   log(`journal read: ${total} lines`);
+  // LIVE CANDLES (review b2r3l1-1): step 2 replaces whole buckets from a
+  // snapshot of `swaps`, so none may be one the live tail still folds into. A
+  // forward run journals no such swap, and as the live tail only moves on, one
+  // check before step 1 covers the whole undo.
+  if (total > 0) {
+    const liveTs = await liveTailTs(deps);
+    if (liveTs === null || newest > liveTs - LIVE_CUT_SEC) {
+      throw new RefusedError(
+        `the journal's newest swap (${isoOf(newest)}) is less than ${LIVE_CUT_SEC / 3_600} h older than the live ` +
+          `tail's newest swap (${liveTs === null ? "none stored" : isoOf(liveTs)}), so step 2 would rebuild candles ` +
+          `the live tail may still be writing (LIVE CANDLES); nothing was written; rerun the undo once the live ` +
+          `tail has passed ${isoOf(newest + LIVE_CUT_SEC)}`,
+      );
+    }
+  }
 
   // Step 1: the swaps, their archive twins, pair_hourly and pair_trader_stats.
   for await (const chunk of journalChunks(deps, opts.txRows)) {
@@ -1833,7 +1919,7 @@ export function formatSummary(s) {
   lines.push(
     `  rates used (USD per ETH): ${fmt(s.ratesUsed.min)}..${fmt(s.ratesUsed.max)}; store floor (earliest stored swap): ${
       s.storeFloorTs === null ? "none" : new Date(s.storeFloorTs * 1000).toISOString()
-    }`,
+    }; live cut (newer swaps deferred): ${s.liveCutTs === null ? "none" : isoOf(s.liveCutTs)}`,
     costLine(s),
     "  per UTC day (of the swap's ts): rated / norate / deferred / nonative / inconsistent, amount_usd, " +
       "rated rows whose price_usd is withheld",

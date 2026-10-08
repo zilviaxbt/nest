@@ -63,8 +63,13 @@ const ALICE = "0xa11ce00000000000000000000000000000000001";
 const BOB = "0xb0b0000000000000000000000000000000000002";
 
 const sec = (iso: string) => Date.parse(iso) / 1000;
+const iso = (ts: number) => new Date(ts * 1000).toISOString();
 /** The run's wall clock: 2026-10-08 12:00Z, outside the dump window. */
 const NOW_ISO = "2026-10-08T12:00:00Z";
+/** The live tail's newest swap, a minute before the clock (on the box, the watermark block's own ts). */
+const LIVE_TS = sec(NOW_ISO) - 60;
+/** LIVE CANDLES: a target waits until it is a day (the longest bucket) and an hour older than LIVE_TS. */
+const LIVE_CUT = 86_400 + 3_600;
 /** The store floor: the earliest swap kept (45 days before 2026-10-08 10:36Z). */
 const FLOOR_TS = sec("2026-08-24T10:36:09Z");
 /** A replayed swap older than the 30-day fine-candle retention. */
@@ -228,6 +233,10 @@ class FakeDb {
   on_FLOOR(): Result {
     const ts = [...this.state.swaps.values()].map((s) => s.ts);
     return { rows: [{ floor: ts.length ? String(Math.min(...ts)) : null }], rowCount: 1 };
+  }
+  on_NEWEST(): Result {
+    const ts = [...this.state.swaps.values()].map((s) => s.ts);
+    return { rows: [{ newest: ts.length ? String(Math.max(...ts)) : null }], rowCount: 1 };
   }
   on_FIRST_BLOCK_AT([atTs]: any[]): Result {
     const at = [...this.state.swaps.values()].filter((s) => s.ts >= atTs);
@@ -559,6 +568,8 @@ async function seeded(): Promise<Fixture> {
   // Not targets.
   const s0 = addSwap(db, { pair: P_XW, ts: T1 + 50, amount0_out: "100", amount_native: 0.1, price: 0.00028, amount_usd: 242, price_usd: 0.6776 }, { k: 8, archive: true });
   addSwap(db, { pair: P_XU, ts: T1 + 60, amount_native: null }, { k: 8 });
+  // The live tail's newest swap: LIVE CANDLES' cut lies a day and an hour before it.
+  addSwap(db, { pair: P_XU, ts: LIVE_TS, amount_usd: 1, price_usd: 1 });
 
   // pair_hourly holds T1's and T2's hours; T_OLD's hour is past the 30-day retention.
   for (const [pair, ts] of [[P_XW, T1], [P_WY, T1], [POOL, T1], [P_XW, T2]] as const) {
@@ -733,6 +744,9 @@ describe("scripts/revalue-null-usd.mjs: what it mirrors", () => {
     expect([...m.PERSISTED_CANDLE_INTERVALS]).toEqual([...PERSISTED_CANDLE_INTERVALS]);
     expect([...m.FINE_CANDLE_INTERVALS]).toEqual([...FINE_CANDLE_INTERVALS]);
     expect(m.HIGH_MARGIN_BLOCKS).toBe(RECONCILE_HIGH_MARGIN_BLOCKS);
+    // LIVE CANDLES: the longest bucket, and an hour for V4SwapReconciler's trailing sweep (2,000 blocks, ~200 s).
+    expect(m.LIVE_CUT_SEC).toBe(LIVE_CUT);
+    expect(LIVE_CUT).toBe(Math.max(...PERSISTED_CANDLE_INTERVALS) + 3_600);
   });
 
   it("writes candles with PgCandleRepository.touchMany's own ON CONFLICT clause", () => {
@@ -1437,15 +1451,17 @@ describe("scripts/revalue-null-usd.mjs: run()", () => {
     expect(firstSafe.ts).toBe(FLOOR_TS + 6_300);
     expect(s.fromBlock).toBe(firstSafe.block);
     expect(h.lines.some((l) => l.startsWith(`starting at block ${firstSafe.block}`))).toBe(true);
-    expect(s.toBlock).toBe(Math.max(...all.map((r) => r.block)));
-    // With the watermark just above the swaps, the margin decides.
+    // The live tail's newest swap lies inside the margin below the watermark: the margin decides.
+    expect(Math.max(...all.map((r) => r.block))).toBeGreaterThan(HEAD - m.HIGH_MARGIN_BLOCKS);
+    expect(s.toBlock).toBe(HEAD - m.HIGH_MARGIN_BLOCKS);
+    // With the watermark far above the newest swap, the store's top decides.
     const g = await seeded();
     const top = Math.max(...[...g.db.state.swaps.values()].map((r) => r.block));
-    g.db.state.dexMeta.set(META_DEX_LAST_BLOCK, String(top + 100));
-    g.db.state.meta.set(META_EXPLORER_LAST_BLOCK, String(top + 100));
+    g.db.state.dexMeta.set(META_DEX_LAST_BLOCK, String(top + 10_000));
+    g.db.state.meta.set(META_EXPLORER_LAST_BLOCK, String(top + 10_000));
     const gh = harness(g.db);
-    gh.deps.headBlock = async () => top + 100;
-    expect((await m.run(gh.deps)).toBlock).toBe(top + 100 - m.HIGH_MARGIN_BLOCKS);
+    gh.deps.headBlock = async () => top + 10_000;
+    expect((await m.run(gh.deps)).toBlock).toBe(top);
   });
 
   it("stops at the store floor once the pruner reaches the run, naming a block that is safe again", async () => {
@@ -1498,6 +1514,67 @@ describe("scripts/revalue-null-usd.mjs: run()", () => {
     // Once the replayer has drained it, a rerun rates them.
     f.db.state.gaps = [];
     expect((await m.run(harness(f.db, { write: true }).deps)).written.swaps).toBe(4);
+  });
+
+  /** The live tail moves on: its newest swap at `ts`, the watermark and the head at that swap's block. */
+  function liveTailAt(db: FakeDb, h: { deps: any }, ts: number): void {
+    const tip = addSwap(db, { pair: P_XU, ts, amount_usd: 1, price_usd: 1 });
+    db.state.dexMeta.set(META_DEX_LAST_BLOCK, String(tip.block));
+    db.state.meta.set(META_EXPLORER_LAST_BLOCK, String(tip.block));
+    h.deps.headBlock = async () => tip.block;
+  }
+
+  it("defers a target less than a day and an hour older than the live tail's newest swap, whose buckets the live tail still writes (review b2r3l1-1)", async () => {
+    const f = await seeded();
+    // A morning skip GapReplayer drained the same day (it replays the newest gaps first): since #115 its WETH
+    // swaps are stored without USD. A v4 one 10 minutes before the live tail's newest swap, in the 1h, 4h and 1d
+    // buckets the live tail folds into every few seconds; one a second inside the cut; and one on it, whose 1d
+    // bucket closed an hour before the live tail's newest swap. All three are rateable: the cut decides.
+    const cut = LIVE_TS - LIVE_CUT;
+    addReferenceTrades(f.db, cut, [2_450, 2_455, 2_460, 2_465, 2_470]);
+    addReferenceTrades(f.db, LIVE_TS - 600, [2_480, 2_485, 2_490, 2_495, 2_500]);
+    const onCut = addSwap(f.db, { pair: P_XW, ts: cut, amount0_out: "40", amount_native: 0.2, price: 0.0003 }, { k: 3, archive: true });
+    const inside = addSwap(f.db, { pair: P_XW, ts: cut + 1, amount0_out: "41", amount_native: 0.2, price: 0.0003 }, { k: 4, archive: true });
+    const young = addSwap(f.db, { pair: P_XW, ts: LIVE_TS - 600, amount0_out: "42", amount_native: 0.3, price: 0.0003 }, { k: 3, archive: true });
+    for (const r of [onCut, inside, young]) expect(await rateAt(f.db, r.ts), r.id).toBeGreaterThan(0);
+    expect(cut + 86_400 - (cut % 86_400)).toBeLessThanOrEqual(LIVE_TS - 3_600);
+    const bucketsOf = (ts: number) => [...f.db.state.candles.values()].filter((c) => c.pair === P_XW && c.time <= ts && c.time + c.interval_sec > ts);
+    const h = harness(f.db, { write: true });
+    const s = await m.run(h.deps);
+    // On the cut: rated, journaled and folded, as any target.
+    expect(f.db.state.swaps.get(onCut.id)).toMatchObject({ amount_usd: 0.2 * (await rateAt(f.db, cut)), price_usd: 0.0003 * (await rateAt(f.db, cut)) });
+    expect(bucketsOf(onCut.ts)).toHaveLength(6);
+    // Inside it: deferred, never journaled, and nothing from the run in the buckets the live tail is writing.
+    for (const r of [inside, young]) {
+      expect(f.db.state.swaps.get(r.id), r.id).toMatchObject({ amount_usd: null, price_usd: null });
+      expect(f.db.state.archive.get(archiveKey(r.tx_hash, r.log_index)), r.id).toMatchObject({ amount_usd: null, price_usd: null });
+    }
+    const journaled = h.journal.map((l) => l.split(",")[0]);
+    expect(journaled).toContain(onCut.id);
+    expect(journaled).not.toContain(inside.id);
+    expect(journaled).not.toContain(young.id);
+    expect(bucketsOf(young.ts)).toEqual([]);
+    expect(s.actions).toMatchObject({ rated: 7, deferred: 2 });
+    expect(s.liveCutTs).toBe(cut);
+    expect(m.formatSummary(s)).toContain(`live cut (newer swaps deferred): ${iso(cut)}`);
+    expect(m.formatSummary(s)).toContain(`${iso(LIVE_TS).slice(0, 10)}  0 / 0 / 1 / 0 / 0`);
+    // A rerun once the live tail's newest swap is a day and an hour past them rates them.
+    const later = harness(f.db, { write: true }, iso(young.ts + LIVE_CUT + 60));
+    liveTailAt(f.db, later, young.ts + LIVE_CUT);
+    expect(await m.run(later.deps)).toMatchObject({ written: { swaps: 2, archive: 2 }, liveCutTs: young.ts });
+    expect(f.db.state.swaps.get(young.id)!.price_usd).toBe(0.0003 * (await rateAt(f.db, young.ts)));
+  });
+
+  it("never places the live tail later than the clock, so one swap stored with a future ts opens no bucket (review b2r3l1-1)", async () => {
+    const f = await seeded();
+    addReferenceTrades(f.db, LIVE_TS - 600, [2_480, 2_485, 2_490, 2_495, 2_500]);
+    const young = addSwap(f.db, { pair: P_XW, ts: LIVE_TS - 600, amount0_out: "42", amount_native: 0.3, price: 0.0003 }, { k: 3, archive: true });
+    // A row below the watermark stored with a ts a month ahead, as a bad block time from an RPC would leave it.
+    addSwap(f.db, { pair: P_XU, block: HEAD - 700, ts: sec(NOW_ISO) + 30 * 86_400, amount_usd: 1, price_usd: 1 });
+    const s = await m.run(harness(f.db, { write: true }).deps);
+    expect(f.db.state.swaps.get(young.id)).toMatchObject({ amount_usd: null, price_usd: null });
+    expect(s.written.swaps).toBe(6);
+    expect(s.liveCutTs).toBe(sec(NOW_ISO) - LIVE_CUT);
   });
 
   it("refuses to start inside the dump window, before any statement", async () => {
@@ -1871,6 +1948,49 @@ describe("scripts/revalue-null-usd.mjs: runUndo()", () => {
     expect(err).toBeInstanceOf(m.RefusedError);
     expect((err as Error).message).toMatch(/^journal line 8: expected 7 fields, found 2; nothing was written/);
     expect(m.exitCodeFor({ error: err })).toBe(2);
+  });
+
+  it("refuses a journal whose newest swap the live tail's buckets still hold, writing nothing, and undoes it once the live tail has moved on (review b2r3l1-1)", async () => {
+    const f = await seeded();
+    const settled = await forward(f);
+    // What a forward run without the cut journaled too: a same-day replay 10 minutes before the live tail's newest
+    // swap, valued and folded into the 1h, 4h and 1d buckets the live tail folds into every few seconds. Step 2
+    // would replace them from a snapshot of `swaps`, so a live fold committed during the statement would be lost.
+    const ts = LIVE_TS - 600;
+    addReferenceTrades(f.db, ts, [2_480, 2_485, 2_490, 2_495, 2_500]);
+    const rate = await rateAt(f.db, ts);
+    const next = { amountUsd: 0.3 * rate, priceUsd: 0.0003 * rate };
+    const young = addSwap(f.db, { pair: P_XW, ts, amount0_out: "42", amount_native: 0.3, price: 0.0003, amount_usd: next.amountUsd, price_usd: next.priceUsd }, { k: 3, archive: true });
+    await foldIntoCandles(f.db, [young]);
+    const buckets = () => [...f.db.state.candles.values()].filter((c) => c.pair === P_XW && c.time <= ts && c.time + c.interval_sec > ts);
+    expect(buckets()).toHaveLength(6);
+    // The newest line decides, wherever it sits in the journal.
+    const journal = [m.journalLine({ id: young.id, pair: P_XW, ts, amountUsd: null, priceUsd: null }, next), ...settled];
+    const state = dump(f.db);
+    const mark = f.db.names.length;
+    // Refused with nothing written, by a write and by a dry run alike.
+    for (const write of [true, false]) {
+      const h = harness(f.db, { write, undo: "journal.csv" });
+      h.deps.openJournal = journalSource(journal);
+      const err = await m.runUndo(h.deps).catch((e: unknown) => e);
+      expect(err, `write=${write}`).toBeInstanceOf(m.RefusedError);
+      expect((err as Error).message).toMatch(/^the journal's newest swap .* the live tail's newest swap .*; nothing was written/);
+      expect((err as Error).message).toContain(`rerun the undo once the live tail has passed ${iso(ts + LIVE_CUT)}`);
+      expect(m.exitCodeFor({ error: err })).toBe(2);
+    }
+    expect(f.db.names.slice(mark).filter((n) => n === "BEGIN" || n.startsWith("UNDO_") || n.startsWith("REBUILD"))).toEqual([]);
+    expect(dump(f.db)).toBe(state);
+    // Once the live tail's newest swap is a day and an hour past it, the same journal undoes, its buckets included.
+    f.db.readOnly = false; // the dry run's session setting
+    const later = harness(f.db, { write: true, undo: "journal.csv" }, iso(ts + LIVE_CUT + 60));
+    const tip = addSwap(f.db, { pair: P_XU, ts: ts + LIVE_CUT, amount_usd: 1, price_usd: 1 });
+    f.db.state.dexMeta.set(META_DEX_LAST_BLOCK, String(tip.block));
+    f.db.state.meta.set(META_EXPLORER_LAST_BLOCK, String(tip.block));
+    later.deps.headBlock = async () => tip.block;
+    later.deps.openJournal = journalSource(journal);
+    expect(await m.runUndo(later.deps)).toMatchObject({ lines: 7, swaps: 7, archive: 6, stopped: false });
+    expect(f.db.state.swaps.get(young.id)).toMatchObject({ amount_usd: null, price_usd: null });
+    expect(buckets()).toEqual([]);
   });
 
   it("plans an undo in a read-only session and writes nothing in a dry run", async () => {
