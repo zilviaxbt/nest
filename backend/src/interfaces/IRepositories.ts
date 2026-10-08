@@ -183,6 +183,14 @@ export interface ArchivedSwap {
   block: number;
 }
 
+/** One stored execution price of a pool (ISwapRepository.priceTrail), with its chain position. */
+export interface PriceTrailRow {
+  ts: number;
+  price: number;
+  block: number;
+  logIndex: number;
+}
+
 /** Persistence for swaps + derived queries (candles, recent trades, stats). */
 export interface ISwapRepository {
   insert(swap: Swap): Promise<void>;
@@ -214,13 +222,15 @@ export interface ISwapRepository {
    * [lookbackFromTs, fromTs), then at most `limit` rows with ts in
    * [fromTs, toTs], ascending by (ts, block, log_index). Only rows with
    * price > 0 and amount_native >= minNative qualify. Both legs are bounded
-   * ranges on idx_swaps_pair_ts.
+   * ranges on idx_swaps_pair_ts. Each row carries its chain position, so a
+   * caller can merge trades it has not stored yet in the same order and
+   * without counting one twice (HistoricalNativeUsd.ratesAt).
    */
   priceTrail(
     pair: string,
     span: { readonly lookbackFromTs: number; readonly fromTs: number; readonly toTs: number },
     opts: { readonly minNative: number; readonly before: number; readonly limit: number },
-  ): Promise<Array<{ ts: number; price: number }>>;
+  ): Promise<PriceTrailRow[]>;
   /**
    * OHLC candles for a pair at an interval (seconds), within [from,to],
    * derived from retained raw swaps. Strictly USD-denominated: swaps without a

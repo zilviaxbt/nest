@@ -1,6 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
-import type { PairWindowStats } from "../../interfaces";
+import type { PairWindowStats, PriceTrailRow } from "../../interfaces";
 import type { Candle, Swap } from "../../types";
 
 interface SwapRow {
@@ -108,12 +108,12 @@ export class SwapRepository {
     );
     // Same two legs as PgSwapRepository.priceTrail (idx_swaps_pair_ts).
     this.priceTrailBeforeStmt = db.prepare(
-      `SELECT ts, price FROM swaps
+      `SELECT ts, price, block, log_index AS logIndex FROM swaps
        WHERE pair = ? AND ts >= ? AND ts < ? AND price > 0 AND amount_native >= ?
        ORDER BY ts DESC, block DESC, log_index DESC LIMIT ?`,
     );
     this.priceTrailSpanStmt = db.prepare(
-      `SELECT ts, price FROM swaps
+      `SELECT ts, price, block, log_index AS logIndex FROM swaps
        WHERE pair = ? AND ts >= ? AND ts <= ? AND price > 0 AND amount_native >= ?
        ORDER BY ts ASC, block ASC, log_index ASC LIMIT ?`,
     );
@@ -362,7 +362,7 @@ export class SwapRepository {
     pair: string,
     span: { readonly lookbackFromTs: number; readonly fromTs: number; readonly toTs: number },
     opts: { readonly minNative: number; readonly before: number; readonly limit: number },
-  ): Array<{ ts: number; price: number }> {
+  ): PriceTrailRow[] {
     const p = pair.toLowerCase();
     const before = this.priceTrailBeforeStmt.all(
       p,
@@ -370,14 +370,14 @@ export class SwapRepository {
       span.fromTs,
       opts.minNative,
       opts.before,
-    ) as Array<{ ts: number; price: number }>;
+    ) as PriceTrailRow[];
     const inSpan = this.priceTrailSpanStmt.all(
       p,
       span.fromTs,
       span.toTs,
       opts.minNative,
       opts.limit,
-    ) as Array<{ ts: number; price: number }>;
+    ) as PriceTrailRow[];
     return [...before.reverse(), ...inSpan];
   }
 
