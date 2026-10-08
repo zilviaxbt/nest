@@ -1,4 +1,5 @@
 import type { ILifecycle, ILogger, IPairHourlyRepository } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /** Prunes stale hourly buckets (rolling 24h reads only need ~48h of buckets). */
 export class PairHourlyPruner implements ILifecycle {
@@ -6,6 +7,9 @@ export class PairHourlyPruner implements ILifecycle {
   private readonly intervalMs = 60 * 60_000;
   private running = false;
   private timer: NodeJS.Timeout | undefined;
+  private kick: NodeJS.Timeout | undefined;
+  /** The prune in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly pairHourly: IPairHourlyRepository,
@@ -22,16 +26,23 @@ export class PairHourlyPruner implements ILifecycle {
     }
     this.running = true;
     this.logger.info("started", { retentionDays: this.retentionDays });
-    this.timer = setInterval(() => void this.prune(), this.intervalMs);
-    setTimeout(() => void this.prune(), 12 * 60_000);
+    this.background.reset();
+    this.timer = setInterval(() => this.background.run(() => this.prune()), this.intervalMs);
+    this.kick = setTimeout(() => this.background.run(() => this.prune()), 12 * 60_000);
   }
 
+  /** Resolves once the prune in flight has finished. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
   }
 
   private async prune(): Promise<void> {
@@ -47,7 +58,7 @@ export class PairHourlyPruner implements ILifecycle {
         });
       }
     } catch (err) {
-      this.logger.warn("Pair hourly prune failed", {
+      this.background.logFailure(this.logger, "warn", "Pair hourly prune failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     }

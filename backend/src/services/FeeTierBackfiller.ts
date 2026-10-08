@@ -8,6 +8,7 @@ import type {
   IPairRepository,
 } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /** Classic V2 pairs all charge 0.30%; no read is needed to know it. */
 const V2_FEE_TIER = 3000;
@@ -45,6 +46,8 @@ export class FeeTierBackfiller implements ILifecycle {
    */
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
+  /** The pass, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly pairs: IPairRepository,
@@ -59,19 +62,22 @@ export class FeeTierBackfiller implements ILifecycle {
 
   public async start(): Promise<void> {
     this.running = true;
+    this.background.reset();
     // Staggered behind the other startup backfills so they do not contend for the
     // same RPC budget in the first seconds after boot. unref'd and cleared on stop
     // so a shutdown inside that window is not held open by a pending backfill.
-    this.scheduled = setTimeout(() => void this.run(), 35_000);
+    this.scheduled = setTimeout(() => this.background.run(() => this.run()), 35_000);
     this.scheduled.unref?.();
   }
 
+  /** Resolves once the pass has stopped at its next pair or batch. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.scheduled) {
       clearTimeout(this.scheduled);
       this.scheduled = undefined;
     }
+    await this.background.settle();
   }
 
   /** One full backfill pass. Public so it can be driven directly under test. */
@@ -122,6 +128,7 @@ export class FeeTierBackfiller implements ILifecycle {
         this.logger,
         5_000,
         "Fee tier backfill",
+        (ms) => this.background.sleep(ms),
       );
       if (!ok) break;
 

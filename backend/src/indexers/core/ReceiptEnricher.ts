@@ -1,6 +1,7 @@
 import type { IChainClient, ILifecycle, ILogger } from "../../interfaces";
 import type { RpcReceipt } from "../../types";
 import type { IExplorerRepositories, TxReceiptData } from "../../database/repositories/explorer";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import { mapWithConcurrency } from "../../utils";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 
@@ -90,7 +91,8 @@ export interface ReceiptEnricherConfig {
 export class ReceiptEnricher implements ILifecycle {
   private readonly logger: ILogger;
   private running = false;
-  private timer: NodeJS.Timeout | undefined;
+  /** The loop, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private enrichedTotal = 0;
   /** Whether the lag gate currently permits enriching (with hysteresis). */
   private active = true;
@@ -118,15 +120,14 @@ export class ReceiptEnricher implements ILifecycle {
       return;
     }
     this.running = true;
-    void this.loop();
+    this.background.reset();
+    void this.background.track(this.loop());
   }
 
+  /** Resolves once the pass in flight has written its batch; a sleeping loop exits at once. */
   public async stop(): Promise<void> {
     this.running = false;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
+    await this.background.settle();
   }
 
   private async loop(): Promise<void> {
@@ -152,7 +153,7 @@ export class ReceiptEnricher implements ILifecycle {
       try {
         enriched = await this.runOnce();
       } catch (err) {
-        this.logger.error("Receipt enrichment pass failed", {
+        this.background.logFailure(this.logger, "error", "Receipt enrichment pass failed", {
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -274,9 +275,7 @@ export class ReceiptEnricher implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.timer = setTimeout(resolve, ms);
-    });
+    return this.background.sleep(ms);
   }
 }
 

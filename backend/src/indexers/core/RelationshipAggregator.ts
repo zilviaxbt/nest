@@ -1,5 +1,6 @@
 import type { IChainClient, ILifecycle, ILogger } from "../../interfaces";
 import type { IExplorerRepositories } from "../../database/repositories/explorer";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { RelationshipDeltaAccumulator } from "./relationshipDeltas";
 import { META_REL_BLOCK, withRelationshipCoverage } from "./relationshipCoverage";
@@ -83,11 +84,12 @@ export interface RelationshipAggregatorConfig {
 export class RelationshipAggregator implements ILifecycle {
   private readonly logger: ILogger;
   private running = false;
-  private timer: NodeJS.Timeout | undefined;
   /** Sticky gate state — true while aggregation is permitted. */
   private active = true;
   /** Set by stop(): runTick checks this, not `running`, so runTick() stays drivable on its own. */
   private stopped = false;
+  /** The loop, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly repos: IExplorerRepositories,
@@ -102,16 +104,15 @@ export class RelationshipAggregator implements ILifecycle {
     if (this.running) return;
     this.running = true;
     this.stopped = false;
-    void this.loop();
+    this.background.reset();
+    void this.background.track(this.loop());
   }
 
+  /** Resolves once the pass in flight has committed (or rolled back); the tick ends there. */
   public async stop(): Promise<void> {
     this.running = false;
     this.stopped = true;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
+    await this.background.settle();
   }
 
   private async loop(): Promise<void> {
@@ -120,7 +121,7 @@ export class RelationshipAggregator implements ILifecycle {
       try {
         await this.runTick();
       } catch (err) {
-        this.logger.error("Aggregation pass failed", {
+        this.background.logFailure(this.logger, "error", "Aggregation pass failed", {
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -225,8 +226,6 @@ export class RelationshipAggregator implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.timer = setTimeout(resolve, ms);
-    });
+    return this.background.sleep(ms);
   }
 }

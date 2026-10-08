@@ -2,6 +2,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import type { Server } from "node:http";
 
 import type { ILifecycle, ILogger } from "../interfaces";
+import { HttpServerDrain } from "../lifecycle/httpServerDrain";
 import { isRecord } from "../notify/common";
 import { secretsMatch } from "../shared/secretsMatch";
 import type { MonitorConfig } from "../types";
@@ -226,6 +227,8 @@ export class MonitoringServer implements ILifecycle {
   private readonly app: Express;
   private readonly logger: ILogger;
   private server: Server | undefined;
+  /** Closes the server without waiting on a polling tab's or the web app's kept-alive sockets. */
+  private drain: HttpServerDrain | undefined;
 
   /**
    * Whether the mutating `/controls/*` routes and the SQL console accept
@@ -821,14 +824,14 @@ export class MonitoringServer implements ILifecycle {
         });
         resolve();
       });
+      this.drain = new HttpServerDrain(this.server);
     });
   }
 
+  /** Resolves once every response in flight has gone out; see {@link HttpServerDrain}. */
   public async stop(): Promise<void> {
-    if (!this.server) return;
-    await new Promise<void>((resolve, reject) => {
-      this.server?.close((err) => (err ? reject(err) : resolve()));
-    });
+    if (!this.server || !this.drain) return;
+    await this.drain.close();
     this.server = undefined;
     this.logger.info("Monitoring dashboard stopped");
   }

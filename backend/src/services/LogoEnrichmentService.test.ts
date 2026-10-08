@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { LogoEnrichmentService } from "./LogoEnrichmentService";
-import type { DexscreenerLogoService } from "./DexscreenerLogoService";
+import { DexscreenerLogoService } from "./DexscreenerLogoService";
 import type { ITokenRepository } from "../interfaces";
+import { settlesWithin } from "../test/kit";
 import type { Token } from "../types";
 
 class NoopLogger {
@@ -217,5 +218,51 @@ describe("LogoEnrichmentService lifecycle", () => {
     });
     await svc.backfillPass();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("LogoEnrichmentService shutdown", () => {
+  it("stopBackgroundBackfill() ends a 200-token batch at the sub-batch in flight and stamps what was answered", async () => {
+    // A batch is 25 sub-batches of 8, paced at 2 s each: about 48 s even when
+    // DexScreener answers at once. The sweep honoured stop only after the
+    // whole batch, so a restart during the sweep spent the 12 s drain budget
+    // waiting for it and then closed the pools under the batch's writes.
+    const addresses = Array.from({ length: 200 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, "0")}`);
+    const { repo, checkedAt } = fakeTokens(addresses);
+    let requests = 0;
+    let firstSubBatchSent!: () => void;
+    const firstSubBatch = new Promise<void>((resolve) => (firstSubBatchSent = resolve));
+    // Left stubbed if the stop fails, so a sweep still running never reaches the network.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        requests += 1;
+        if (requests === 8) firstSubBatchSent();
+        // DexScreener's definitive "no logo": a 200 answer with no pairs.
+        return { ok: true, status: 200, json: async () => [] };
+      }),
+    );
+    const svc = new LogoEnrichmentService(
+      repo,
+      new DexscreenerLogoService("robinhood", true, new NoopLogger() as never),
+      new NoopLogger() as never,
+    );
+
+    // Past the sweep's 30 s boot delay, then real time for its pacing.
+    vi.useFakeTimers();
+    try {
+      svc.startBackgroundBackfill();
+      vi.advanceTimersByTime(30_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await firstSubBatch; // the first 8 are answered, and the sweep paces before the next 8
+
+    const stopping = svc.stopBackgroundBackfill();
+    expect(await settlesWithin(stopping, 1_000)).toBe("settled");
+    expect(requests).toBe(8);
+    // The 8 definitive misses are still stamped; the other 192 stay eligible for the next boot.
+    expect(checkedAt.size).toBe(8);
+    vi.unstubAllGlobals();
   });
 });

@@ -22,6 +22,7 @@ import type {
   StoredTransaction,
 } from "../../types";
 import { getCreateAddress } from "ethers";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import { mapWithConcurrency } from "../../utils/concurrency";
 import type {
   BalanceDelta,
@@ -251,9 +252,8 @@ interface PreparedWindow {
 export class CoreIndexer implements ILifecycle {
   private readonly logger: ILogger;
   private running = false;
-  private timer: NodeJS.Timeout | undefined;
-  private enrichTimer: NodeJS.Timeout | undefined;
-  private historyTimer: NodeJS.Timeout | undefined;
+  /** The three loops and the relationship hooks they fire, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /**
    * Per-process LRU of token metadata (lowercase address → Token) fronting the
    * per-window `tokens.getMany` batch on the decode path, so hot tokens skip
@@ -310,6 +310,7 @@ export class CoreIndexer implements ILifecycle {
       return;
     }
     this.running = true;
+    this.background.reset();
     await this.seedIngestCounter();
     this.logger.info("Starting explorer core indexer", {
       maxBlocksPerTick: this.config.maxBlocksPerTick,
@@ -319,29 +320,23 @@ export class CoreIndexer implements ILifecycle {
       maxLagBlocks: this.config.maxLagBlocks,
       ingestCounterBaseline: this.ingestCounterTotal,
     });
-    void this.loop();
+    void this.background.track(this.loop());
     if (this.config.historyBackfillBlocks > 0) {
-      void this.historyBackfillLoop();
+      void this.background.track(this.historyBackfillLoop());
     }
     if (this.config.resolveBytecode && typeof this.client.getCode === "function") {
-      void this.enrichLoop();
+      void this.background.track(this.enrichLoop());
     }
   }
 
+  /**
+   * Resolves once the loops have finished what they were doing: a window in
+   * flight commits whole (or rolls back whole), a prefetch is let finish and
+   * dropped, and sleeping loops exit at once.
+   */
   public async stop(): Promise<void> {
     this.running = false;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
-    if (this.enrichTimer) {
-      clearTimeout(this.enrichTimer);
-      this.enrichTimer = undefined;
-    }
-    if (this.historyTimer) {
-      clearTimeout(this.historyTimer);
-      this.historyTimer = undefined;
-    }
+    await this.background.settle();
   }
 
   /** Seed the persisted outcome-counter baseline so restarts don't reset it. */
@@ -438,13 +433,18 @@ export class CoreIndexer implements ILifecycle {
             { error: err.message },
           );
         } else {
-          this.logger.error("Core indexer cycle failed; backing off", {
+          this.background.logFailure(this.logger, "error", "Core indexer cycle failed; backing off", {
             error: err instanceof Error ? err.message : String(err),
           });
         }
         await this.sleep(this.config.pollIntervalMs);
       }
     }
+    // The next window's prefetch reads token metadata from the store: let it
+    // finish before stop() resolves. Its window is fetched again next boot.
+    const prefetch = this.livePrefetch;
+    this.livePrefetch = null;
+    if (prefetch) await prefetch.catch(() => null);
   }
 
   /** Plan the next live ingest range, or null when caught up / after a fast-forward. */
@@ -608,15 +608,17 @@ export class CoreIndexer implements ILifecycle {
           // stays one whole-window call. Don't stall the getLogs walker on
           // local SQL rollups.
           const runs = contiguousRuns(result.novel.filter((block) => block <= result.preRelWatermark));
-          void (async () => {
-            for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
-          })().catch((err) => {
-            this.logger.warn("History range relationship aggregation failed", {
-              from: result.from,
-              to: result.to,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
+          void this.background.track(
+            (async () => {
+              for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
+            })().catch((err) => {
+              this.background.logFailure(this.logger, "warn", "History range relationship aggregation failed", {
+                from: result.from,
+                to: result.to,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }),
+          );
         }
         const remaining = result.from - targetFloor;
         if (remaining > 0 && result.from % (chunk * 20) < chunk) {
@@ -629,7 +631,7 @@ export class CoreIndexer implements ILifecycle {
         top = result.from - 1;
       } catch (err) {
         prefetch = null;
-        this.logger.error("History backfill cycle failed; backing off", {
+        this.background.logFailure(this.logger, "error", "History backfill cycle failed; backing off", {
           from,
           to: top,
           error: err instanceof Error ? err.message : String(err),
@@ -637,6 +639,8 @@ export class CoreIndexer implements ILifecycle {
         await this.historySleep(this.config.pollIntervalMs);
       }
     }
+    // Stopped with the next window prefetched: let its reads finish, drop it.
+    if (prefetch) await prefetch.catch(() => null);
 
     if (top < targetFloor) {
       await this.repos.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, targetFloor);
@@ -787,8 +791,13 @@ export class CoreIndexer implements ILifecycle {
     }
     const tokenMeta = await this.getTokenMetaForWindow(perBlock.map((b) => b.receipts));
 
+    // Every block of the window, even once stop() has begun. The history walk
+    // and the heals commit [winFrom, winTo] as walked or healed, so a window
+    // cut short here committed its first blocks as if it held all of them: the
+    // floor, or the healer's ledger, moved past blocks never written. Decoding
+    // does no I/O and is bounded by the window, and stop() waits for it.
     const decoded: DecodedBlock[] = [];
-    for (let i = 0; i < perBlock.length && this.running; i++) {
+    for (let i = 0; i < perBlock.length; i++) {
       decoded.push(await this.decodeBlock(perBlock[i].block, perBlock[i].receipts, tokenMeta));
       if (i % 16 === 15) {
         await new Promise<void>((r) => setImmediate(r));
@@ -1042,8 +1051,16 @@ export class CoreIndexer implements ILifecycle {
    * contiguous run ending at `to`, so a block that fetches as null mid-window
    * would otherwise commit `[X+1, to]`, report success, and let the healer
    * advance past blocks it never healed or recorded (review, 2026-10-06).
+   *
+   * Tracked for stop(), like ingestBlock: the healer calls it, and a heal
+   * still in flight when the components stop together must keep stop()
+   * waiting until the relationship hook it fires is tracked as well.
    */
-  public async healRange(from: number, to: number, via?: IChainClient): Promise<boolean> {
+  public healRange(from: number, to: number, via?: IChainClient): Promise<boolean> {
+    return this.background.track(this.healRangeNow(from, to, via));
+  }
+
+  private async healRangeNow(from: number, to: number, via?: IChainClient): Promise<boolean> {
     const prepared = await this.prepareWindow(from, to, { advanceLiveWatermark: false, client: via });
     if (!prepared || prepared.from !== from) return false;
     const result = await this.commitWindow(prepared);
@@ -1056,15 +1073,17 @@ export class CoreIndexer implements ILifecycle {
     const hook = this.config.onHistoryRangePersisted;
     if (hook && result.novel.length) {
       const runs = contiguousRuns(result.novel.filter((block) => block <= result.preRelWatermark));
-      void (async () => {
-        for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
-      })().catch((err) => {
-        this.logger.warn("Healed range relationship aggregation failed", {
-          from: result.from,
-          to: result.to,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
+      void this.background.track(
+        (async () => {
+          for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
+        })().catch((err) => {
+          this.background.logFailure(this.logger, "warn", "Healed range relationship aggregation failed", {
+            from: result.from,
+            to: result.to,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+      );
     }
     return true;
   }
@@ -1083,7 +1102,13 @@ export class CoreIndexer implements ILifecycle {
    * block at or below that value is the caller's to aggregate (the sweep
    * passed it while it was absent); one above it is the sweep's.
    */
-  public async ingestBlock(
+  public ingestBlock(
+    blockNumber: number, onCoverage?: (preRelationshipWatermark: number) => void,
+  ): Promise<boolean> {
+    return this.background.track(this.ingestBlockNow(blockNumber, onCoverage));
+  }
+
+  private async ingestBlockNow(
     blockNumber: number, onCoverage?: (preRelationshipWatermark: number) => void,
   ): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
@@ -1842,14 +1867,10 @@ export class CoreIndexer implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.timer = setTimeout(resolve, ms);
-    });
+    return this.background.sleep(ms);
   }
 
   private historySleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.historyTimer = setTimeout(resolve, ms);
-    });
+    return this.background.sleep(ms);
   }
 }

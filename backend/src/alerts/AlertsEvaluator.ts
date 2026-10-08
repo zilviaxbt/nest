@@ -6,6 +6,7 @@ import type {
 import type { IAlertsRepositories } from "../database/repositories/PgAlertsRepositories";
 import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type {
   ILaunchOutcomeRepository,
   ILaunchRepository,
@@ -296,6 +297,8 @@ export class AlertsEvaluator implements ILifecycle {
    */
   private stopped = false;
   private scheduled?: ReturnType<typeof setTimeout>;
+  /** The pass in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly alerts: IAlertsRepositories,
@@ -349,6 +352,7 @@ export class AlertsEvaluator implements ILifecycle {
   public async start(): Promise<void> {
     this.running = true;
     this.stopped = false;
+    this.background.reset();
     this.logger.info("started", {
       pollIntervalMs: this.config.alerts.pollIntervalMs,
       snapshotPollMs: this.config.alerts.snapshotPollMs,
@@ -358,6 +362,10 @@ export class AlertsEvaluator implements ILifecycle {
     this.schedule(START_DELAY_MS);
   }
 
+  /**
+   * Resolves once the pass in flight has ended: it halts before its next
+   * stream, and what it already fired reaches the external channels.
+   */
   public async stop(): Promise<void> {
     this.running = false;
     this.stopped = true;
@@ -365,11 +373,12 @@ export class AlertsEvaluator implements ILifecycle {
       clearTimeout(this.scheduled);
       this.scheduled = undefined;
     }
+    await this.background.settle();
   }
 
   /** unref'd so a pending pass never holds a shutdown open. */
   private schedule(delayMs: number): void {
-    this.scheduled = setTimeout(() => void this.pass(), delayMs);
+    this.scheduled = setTimeout(() => this.background.run(() => this.pass()), delayMs);
     this.scheduled.unref?.();
   }
 
@@ -381,7 +390,7 @@ export class AlertsEvaluator implements ILifecycle {
       // Watermarks advance only after a window fully evaluates, so a failed
       // pass re-evaluates the same window next tick; tx dedup absorbs any
       // partial fires from the failed attempt.
-      this.logger.warn("Alerts pass failed; will retry", {
+      this.background.logFailure(this.logger, "warn", "Alerts pass failed; will retry", {
         error: err instanceof Error ? err.message : String(err),
       });
     }

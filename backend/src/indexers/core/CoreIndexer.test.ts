@@ -1319,3 +1319,93 @@ describe("CoreIndexer.healRange (explorer gap healer path)", () => {
     expect((await env.explorer.transactions.get("0xtx1"))?.status).toBe(1);
   });
 });
+
+describe("CoreIndexer stop() in the middle of a window", () => {
+  /**
+   * The shutdown drain keeps the pools open until stop() resolves, so a window
+   * that stop() cuts into still commits. The decode loop used to end at
+   * stop(): the window then held only its first blocks while from/to still
+   * spanned all of them, a heal reported success over blocks it never wrote
+   * (and the healer retired them from its ledger), and the history walk stored
+   * its floor, and logged itself complete, over the hole (review, 2026-10-07).
+   */
+  function emptyBlock(n: number): RpcBlock {
+    return {
+      number: n,
+      hash: `0x${n.toString(16).padStart(64, "0")}`,
+      parentHash: `0x${(n - 1).toString(16).padStart(64, "0")}`,
+      timestamp: 1_700_000_000 + n,
+      miner: "0x9999999999999999999999999999999999999999",
+      gasUsed: 0n,
+      gasLimit: 30_000_000n,
+      baseFeePerGas: 7n,
+      transactions: [],
+    };
+  }
+
+  /** Blocks 1_000..1_063 on the chain: one 64-block window, the healer's chunk. */
+  function windowIndexer(head: number, historyBackfillBlocks: number) {
+    const env = makeEnv();
+    const blocks: Record<number, RpcBlock> = {};
+    for (let n = 1_000; n <= 1_063; n++) blocks[n] = emptyBlock(n);
+    const indexer = new CoreIndexer(
+      fakeClient({ head, blocks }),
+      env.explorer,
+      env.repos.tokens,
+      {
+        chainId: 4663,
+        confirmations: 2,
+        pollIntervalMs: 1000,
+        maxBlocksPerTick: 64,
+        backfillBlocks: 10,
+        historyBackfillBlocks,
+        receiptConcurrency: 2,
+        blockConcurrency: 8,
+        maxLagBlocks: 0,
+        resolveBytecode: false,
+      },
+      env.logger,
+    );
+    return { env, indexer };
+  }
+
+  /** stop() as block `at` is decoded: where runShutdown lands when the signal arrives mid-window. */
+  function stopWhileDecoding(indexer: CoreIndexer, at: number): () => Promise<void> | undefined {
+    let stopping: Promise<void> | undefined;
+    const decode = indexer.decodeBlock.bind(indexer);
+    vi.spyOn(indexer, "decodeBlock").mockImplementation(async (block, receipts, meta) => {
+      if (block.number === at && !stopping) stopping = indexer.stop();
+      return decode(block, receipts, meta);
+    });
+    return () => stopping;
+  }
+
+  it("a heal reports success only once every block of its window is written", async () => {
+    const { env, indexer } = windowIndexer(5_010, 0);
+    (indexer as unknown as WindowSeam).running = true;
+    const stopping = stopWhileDecoding(indexer, 1_010);
+
+    expect(await indexer.healRange(1_000, 1_063)).toBe(true);
+    expect(stopping()).toBeDefined();
+    await stopping();
+    expect(await env.explorer.blocks.countInRange(1_000, 1_063)).toBe(64);
+    env.db.close();
+  });
+
+  it("the history walk's floor never passes blocks it did not write", async () => {
+    const { env, indexer } = windowIndexer(1_070, 70); // head 1_070: the walk's floor is 1_000
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 1_070);
+    await env.explorer.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, 1_064); // resumes at 1_063
+    const seam = indexer as unknown as HistorySeam;
+    seam.running = true;
+    seam.historySleep = async () => {};
+    const stopping = stopWhileDecoding(indexer, 1_016);
+
+    await seam.historyBackfillLoop();
+    expect(stopping()).toBeDefined();
+    await stopping();
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_BACKFILL_FLOOR)).toBe(1_000);
+    expect(await env.explorer.blocks.countInRange(1_000, 1_063)).toBe(64);
+    env.db.close();
+  });
+});

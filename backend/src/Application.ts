@@ -73,6 +73,7 @@ import {
 import type { IChainClient, ILifecycle, ILogger, IMetrics, IRepositories } from "./interfaces";
 import { LaunchSynthesizer } from "./launchpads";
 import { bySlug } from "./launchpads/registry";
+import { isShutdownError, planShutdown, runShutdown, SHUTDOWN_DRAIN_MS, type ShutdownStep } from "./lifecycle/shutdown";
 import {
   BackfillTracker,
   Metrics,
@@ -195,9 +196,15 @@ export class Application {
   private readonly opsNotifier: OpsNotifier;
   private readonly opsNotifyStore: OpsNotifyConfigStore;
   private readonly monitoringServer: MonitoringServer;
+  /** Not a startable: the constructor starts its DexScreener sweep (indexer roles), stop() ends it. */
+  private readonly logoEnrichment: LogoEnrichmentService;
+  /** Not a startable: launch synthesis runs off the poller's pair discovery, stop() waits for it. */
+  private readonly launchSynthesizer: LaunchSynthesizer;
 
   private readonly startables: ILifecycle[];
   private shuttingDown = false;
+  /** The one shutdown every stop() call (and every signal) waits on. */
+  private stopping: Promise<void> | undefined;
 
   constructor() {
     // 1. Config (the only reader of process.env) + logger.
@@ -443,6 +450,7 @@ export class Application {
       { wrappedNative: config.dex.wrappedNative, disabled: config.launch.synthDisabled },
       this.logger,
     );
+    this.launchSynthesizer = launchSynthesizer;
     if (config.launch.synthDisabled) {
       this.logger.info("LAUNCHPAD_SYNTH_DISABLED=1 — pair-discovery launch synthesis off");
     }
@@ -648,6 +656,7 @@ export class Application {
       this.logger,
       backfillTracker,
     );
+    this.logoEnrichment = logoEnrichment;
 
     // 8a. Nest Explorer + Nest Maps shared read models (behind EXPLORER_ENABLED).
     let explorerService: ExplorerService | undefined;
@@ -1621,38 +1630,59 @@ export class Application {
     });
   }
 
-  public async stop(): Promise<void> {
-    if (this.shuttingDown) return;
+  /**
+   * Stop every component, wait (bounded) for the work they already started,
+   * and only then close the pools. Idempotent: a second call, or a second
+   * signal, waits on the same shutdown.
+   */
+  public stop(): Promise<void> {
+    this.stopping ??= this.shutdown();
+    return this.stopping;
+  }
+
+  /**
+   * This used to stop each startable and close the pools right after, and
+   * most stop() methods only cleared their timers, so a tick or loop
+   * iteration already running carried on into the closed pools: every
+   * restart logged "Cannot use a pool after calling end on the pool" at ERROR
+   * from the exiting process ([nft-stats], [explorer-gap-heal], [nft-sales],
+   * and the DEX indexer's dispatcher and live poller; 2026-10-07 22:30Z). Now
+   * every stop() resolves once its in-flight work is done (BackgroundWork),
+   * and runShutdown closes the pools after them, within pm2's kill_timeout.
+   * The feature indexers are the sinks: their stop() flushes buffered rows,
+   * so they stop after the producers that feed them have finished, and not
+   * at all when a component overran the budget (what they hold replays).
+   */
+  private async shutdown(): Promise<void> {
     this.shuttingDown = true;
-    this.logger.info("Shutting down");
-
+    this.logger.info("Shutting down", { drainBudgetMs: SHUTDOWN_DRAIN_MS });
+    // First, synchronously: the Plan A copy-back gate stops polling, so it never
+    // starts a held forward consumer while the drain below is stopping them.
     this.copybackGate?.stop();
-    for (const startable of [...this.startables].reverse()) {
-      try {
-        await startable.stop();
-      } catch (err) {
-        this.logger.error("Error while stopping component", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-
-    // Not a startable (it starts before them and its stop is synchronous) —
-    // just halt its probes.
-    this.failoverClient?.stop();
-
-    for (const pool of [this.pgDatabase, this.pgDexDatabase, ...this.monitorSqlDatabases]) {
-      if (!pool) continue;
-      try {
-        await pool.close();
-      } catch (err) {
-        this.logger.error("Error while closing Postgres pool", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+    const pools = [this.pgDatabase, this.pgDexDatabase, ...this.monitorSqlDatabases].filter(
+      (pool): pool is PgDatabase => pool !== undefined,
+    );
+    const result = await runShutdown(
+      planShutdown(this.startables, this.featureIndexers, {
+        components: [{ name: "LogoEnrichmentService", stop: () => this.logoEnrichment.stopBackgroundBackfill() }],
+        // Synthesis tasks fired by pairs the producers discovered; they write
+        // launches rows, and a replay never fires them again for a known pair.
+        detached: [{ name: "LaunchSynthesizer", stop: () => this.launchSynthesizer.whenIdle() }],
+        close: [
+          // Not a startable (it starts before them and its stop is synchronous):
+          // its probes served the drain, and nothing needs them any more.
+          { name: "FailoverChainClient", stop: () => this.failoverClient?.stop() },
+          ...pools.map((pool): ShutdownStep => ({ name: "PgDatabase", stop: () => pool.close() })),
+        ],
+      }),
+      this.logger,
+    );
     this.database.close();
-    this.logger.info("Shutdown complete");
+    this.logger.info("Shutdown complete", {
+      ms: result.elapsedMs,
+      unfinished: result.unfinished.length,
+      unclosed: result.unclosed.length,
+    });
   }
 
   /**
@@ -1793,9 +1823,13 @@ export class Application {
     process.on("SIGINT", () => shutdown("SIGINT"));
     process.on("SIGTERM", () => shutdown("SIGTERM"));
     process.on("unhandledRejection", (reason) => {
-      this.logger.error("Unhandled promise rejection", {
-        reason: reason instanceof Error ? reason.message : String(reason),
-      });
+      const message = reason instanceof Error ? reason.message : String(reason);
+      // Work that outlived the drain budget meeting the closed pools: a quiet stop.
+      if (this.shuttingDown && isShutdownError(reason)) {
+        this.logger.info("Background work stopped by shutdown", { reason: message });
+        return;
+      }
+      this.logger.error("Unhandled promise rejection", { reason: message });
     });
     process.on("uncaughtException", (err) => {
       this.logger.error("Uncaught exception", { error: err.message });

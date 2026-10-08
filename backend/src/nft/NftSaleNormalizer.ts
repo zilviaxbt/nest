@@ -1,4 +1,5 @@
 import type { ILifecycle, ILogger, ITokenRepository } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
 import type { NftStandard, StoredLog, StoredNftSale, StoredTransaction } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
@@ -180,7 +181,8 @@ export class NftSaleNormalizer implements ILifecycle {
   private readonly logger: ILogger;
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
-  private sleeper?: ReturnType<typeof setTimeout>;
+  /** The loop, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private readonly clock: () => number;
   /** Process-lifetime provenance totals (in memory, never persisted). */
   private readonly provenance: NftProvenanceCounts = emptyProvenance();
@@ -217,21 +219,20 @@ export class NftSaleNormalizer implements ILifecycle {
   public async start(): Promise<void> {
     if (!this.config.enabled) return;
     this.running = true;
+    this.background.reset();
     // Staggered behind startup so the live indexer establishes its watermark.
-    this.scheduled = setTimeout(() => void this.loop(), 15_000);
+    this.scheduled = setTimeout(() => this.background.run(() => this.loop()), 15_000);
     this.scheduled.unref?.();
   }
 
+  /** Resolves once the chunk in flight has landed with its watermark, or failed without moving it. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.scheduled) {
       clearTimeout(this.scheduled);
       this.scheduled = undefined;
     }
-    if (this.sleeper) {
-      clearTimeout(this.sleeper);
-      this.sleeper = undefined;
-    }
+    await this.background.settle();
   }
 
   private async loop(): Promise<void> {
@@ -241,7 +242,7 @@ export class NftSaleNormalizer implements ILifecycle {
         progressed = await this.runOnce();
       } catch (err) {
         // Watermark untouched (success-only): this chunk replays next round.
-        this.logger.error("NFT sale normalizer chunk failed", {
+        this.background.logFailure(this.logger, "error", "NFT sale normalizer chunk failed", {
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -891,10 +892,7 @@ export class NftSaleNormalizer implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.sleeper = setTimeout(resolve, ms);
-      this.sleeper.unref?.();
-    });
+    return this.background.sleep(ms, { unref: true });
   }
 }
 

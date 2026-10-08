@@ -3,6 +3,7 @@ import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
 import { extractIpfsCandidates, ipfsGatewayUrl, pickImageFromMetadata } from "./launchImage";
 import { stripBom } from "../nft/nftImage";
 import { fetchPublicBytes, PublicHttpError, reportPublicHttpFailures } from "../utils/publicHttp";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /**
  * Launch images from the launch tx itself (see launchImage.ts for the
@@ -96,8 +97,11 @@ function leftGatewayDomain(target: string | undefined, gateway: string): boolean
 export class LaunchImageJob implements ILifecycle {
   private readonly logger: ILogger;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private kick: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private stopped = false;
+  /** The tick in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /** token(lower) → last transient attempt (sec). Session-local by design. */
   private readonly attempted = new Map<string, number>();
 
@@ -115,17 +119,22 @@ export class LaunchImageJob implements ILifecycle {
       this.logger.warn("chain client lacks getTransactionInput — job disabled");
       return;
     }
-    const kick = setTimeout(() => void this.tick(), KICK_MS);
-    kick.unref?.();
-    this.timer = setInterval(() => void this.tick(), TICK_MS);
+    this.background.reset();
+    this.kick = setTimeout(() => this.background.run(() => this.tick()), KICK_MS);
+    this.kick.unref?.();
+    this.timer = setInterval(() => this.background.run(() => this.tick()), TICK_MS);
     this.timer.unref?.();
     this.logger.info("started", { batch: BATCH, tickMs: TICK_MS });
   }
 
+  /** Resolves once the tick in flight has finished the launch it is on. */
   public async stop(): Promise<void> {
     this.stopped = true;
+    if (this.kick) clearTimeout(this.kick);
+    this.kick = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await this.background.settle();
   }
 
   private async tick(): Promise<void> {
@@ -139,6 +148,7 @@ export class LaunchImageJob implements ILifecycle {
         this.logger,
         GATE_SLEEP_MS,
         "Launch images",
+        (ms) => this.background.sleep(ms),
       );
       if (!ok) return;
 
@@ -201,7 +211,7 @@ export class LaunchImageJob implements ILifecycle {
         this.logger.debug("Launch images pass", { stored, stamped, tried: batch.length });
       }
     } catch (err) {
-      this.logger.warn("Launch image tick failed; next tick retries", {
+      this.background.logFailure(this.logger, "warn", "Launch image tick failed; next tick retries", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

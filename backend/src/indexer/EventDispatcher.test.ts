@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { NoopLogger } from "../test/kit";
+import { NoopLogger, RecordingLogger } from "../test/kit";
 import type { IEventHandler } from "../interfaces";
 import type { DecodedEvent } from "../types";
 import { EventDispatcher } from "./EventDispatcher";
@@ -101,5 +101,55 @@ describe("EventDispatcher error propagation", () => {
     const dispatcher = new EventDispatcher(new NoopLogger());
     dispatcher.register(handler({ name: "ok", flush: async () => {} }));
     await expect(dispatcher.flush()).resolves.toBeUndefined();
+  });
+});
+
+describe("EventDispatcher at shutdown", () => {
+  /**
+   * 2026-10-07 22:30Z: every restart of the node-VM indexer logged "Handler
+   * threw while processing event ... SwapIndexer" at ERROR, because the pools
+   * closed under a live window still dispatching. A handler that meets the
+   * closed store is now a debug line; the batch still fails, so the window's
+   * watermark never moves past it.
+   */
+  it("logs a handler failing on a closed store at debug, and still fails the batch", async () => {
+    const logger = new RecordingLogger();
+    const dispatcher = new EventDispatcher(logger);
+    dispatcher.register(
+      handler({
+        name: "SwapIndexer",
+        handleEvent: async () => {
+          throw new Error("Cannot use a pool after calling end on the pool");
+        },
+      }),
+    );
+
+    await expect(dispatcher.dispatch(swapEvent())).rejects.toThrow(/SwapIndexer.*Cannot use a pool/);
+    expect(logger.at("error")).toEqual([]);
+    const failures = logger.at("debug").filter((l) => l.message === "Handler threw while processing event");
+    expect(failures.map((l) => l.meta?.handler)).toEqual(["SwapIndexer"]);
+  });
+
+  it("keeps any other handler failure at error", async () => {
+    const logger = new RecordingLogger();
+    const dispatcher = new EventDispatcher(logger);
+    dispatcher.register(
+      handler({
+        name: "SwapIndexer",
+        handleEvent: async () => {
+          throw new Error("duplicate key value violates unique constraint");
+        },
+        flush: async () => {
+          throw new Error("Connection terminated unexpectedly");
+        },
+      }),
+    );
+
+    await expect(dispatcher.dispatch(swapEvent())).rejects.toThrow();
+    await expect(dispatcher.flush()).rejects.toThrow();
+    expect(logger.at("error").map((l) => l.message)).toEqual([
+      "Handler threw while processing event",
+      "Handler flush failed",
+    ]);
   });
 });

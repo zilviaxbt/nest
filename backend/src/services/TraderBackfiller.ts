@@ -7,6 +7,7 @@ import type {
   ISwapRepository,
   ITraderStatsRepository,
 } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 export const META_TRADER_STATS_BACKFILLED = "traderStatsBackfilledFromSwaps";
 
@@ -17,6 +18,8 @@ export const META_TRADER_STATS_BACKFILLED = "traderStatsBackfilledFromSwaps";
 export class TraderBackfiller implements ILifecycle {
   private readonly logger: ILogger;
   private readonly wnative: string;
+  /** The seed, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly swaps: ISwapRepository,
@@ -37,10 +40,19 @@ export class TraderBackfiller implements ILifecycle {
       this.logger.info("Skipped — trader stats already backfilled from swaps");
       return;
     }
-    void this.run();
+    this.background.reset();
+    void this.background.track(this.run());
   }
 
-  public async stop(): Promise<void> {}
+  /**
+   * Resolves once the seed has finished. stop() never cuts it short: applyMany
+   * adds, and a partial seed re-run from the start on the next boot would
+   * count the pairs it had already applied twice. A seed that outlives the
+   * shutdown budget is cut off the way a crash would cut it.
+   */
+  public async stop(): Promise<void> {
+    await this.background.settle();
+  }
 
   private async run(): Promise<void> {
     try {
@@ -49,7 +61,8 @@ export class TraderBackfiller implements ILifecycle {
       while (pairAddrs.length === 0) {
         this.logger.info("Waiting for swaps before trader-stats backfill");
         this.tracker?.update("trader-stats", { status: "pending", detail: "Waiting for swaps" });
-        await new Promise((r) => setTimeout(r, 30_000));
+        await this.background.sleep(30_000);
+        if (this.background.stopping) return;
         pairAddrs = await this.swaps.distinctPairs();
       }
 
@@ -138,7 +151,7 @@ export class TraderBackfiller implements ILifecycle {
       this.logger.info("Trader stats backfill complete", { pairs: pairAddrs.length, deltas });
     } catch (err) {
       this.tracker?.fail("trader-stats", err instanceof Error ? err.message : String(err));
-      this.logger.error("Trader stats backfill failed (will retry on next restart)", {
+      this.background.logFailure(this.logger, "error", "Trader stats backfill failed (will retry on next restart)", {
         error: err instanceof Error ? err.message : String(err),
       });
     }

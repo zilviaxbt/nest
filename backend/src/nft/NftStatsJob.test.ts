@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { makeEnv } from "../test/kit";
+import type { IExplorerRepositories } from "../database/repositories/explorer";
+import { makeEnv, RecordingLogger } from "../test/kit";
 import type { StoredNftSale, StoredNftTransfer } from "../types";
 import {
   detectWash,
@@ -639,5 +640,116 @@ describe("detectWash (v1 detectors — #3 common-funder deliberately absent)", (
     expect(out.reasons).toContain("round_trip");
     expect(out.reasons).toContain("provenance_cycle");
     expect(out.score).toBeCloseTo(1 - 0.1 * 0.4 * 0.5);
+  });
+});
+
+describe("NftStatsJob shutdown", () => {
+  /**
+   * 2026-10-07 22:30Z: the box explorer logged "Cannot use a pool after
+   * calling end on the pool" from [nft-stats] on every restart: stop() only
+   * cleared the interval, and the tick it had started kept recomputing into
+   * the closed pool. stop() now waits for that tick, which ends after the
+   * collection in flight; the rest stays owed.
+   */
+  const POOL_CLOSED = "Cannot use a pool after calling end on the pool";
+  const NFT2 = "0x5555555555555555555555555555555555555555";
+
+  function gate(): { promise: Promise<void>; open: () => void } {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => (open = resolve));
+    return { promise, open };
+  }
+
+  /**
+   * The explorer store as the job sees it, failing like a closed pg pool once
+   * `store.closed` is set, and holding the first per-collection read until
+   * `hold` opens (the tick is then mid-recompute).
+   */
+  function closableExplorer(env: ReturnType<typeof makeEnv>) {
+    const store = { closed: false, afterClose: [] as string[], entered: gate(), hold: gate(), held: false };
+    const guard = <T extends object>(repo: T): T =>
+      new Proxy(repo, {
+        get(target, prop, receiver) {
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value !== "function") return value;
+          return async (...args: unknown[]) => {
+            if (prop === "statsForContract" && !store.held) {
+              store.held = true;
+              store.entered.open();
+              await store.hold.promise;
+            }
+            if (store.closed) {
+              store.afterClose.push(String(prop));
+              throw new Error(POOL_CLOSED);
+            }
+            return (value as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        },
+      });
+    const explorer: IExplorerRepositories = {
+      ...env.explorer,
+      nftMarket: guard(env.explorer.nftMarket),
+      meta: guard(env.explorer.meta),
+    };
+    return { explorer, store };
+  }
+
+  async function seedTwoCollections(env: ReturnType<typeof makeEnv>): Promise<void> {
+    const now = Math.floor(Date.now() / 1000);
+    await env.explorer.nftMarket.insertSales([
+      sale({ contract: NFT, ts: now - 100 }),
+      sale({ contract: NFT2, ts: now - 100 }),
+    ]);
+  }
+
+  it("stop() waits for the collection in flight, recomputes no other, and nothing reads the store after", async () => {
+    const env = makeEnv();
+    await seedTwoCollections(env);
+    const { explorer, store } = closableExplorer(env);
+    const logger = new RecordingLogger();
+    const job = new NftStatsJob(explorer, env.repos.tokens, undefined, { ...CONFIG, tickMs: 5 }, logger);
+
+    await job.start();
+    await store.entered.promise; // first collection mid-recompute
+    let stopped = false;
+    const stopping = job.stop().then(() => (stopped = true));
+    for (let i = 0; i < 5; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(stopped).toBe(false);
+
+    store.hold.open();
+    await stopping;
+    store.closed = true; // what Application does once every stop() has resolved
+
+    const withStats = [];
+    for (const c of [NFT, NFT2]) {
+      if ((await env.explorer.nftMarket.statsForContract(c)).length > 0) withStats.push(c);
+    }
+    expect(withStats).toHaveLength(1); // the one in flight finished; the tick ended there
+    expect(job.pendingCount()).toBe(1); // the other stays owed for the next boot
+    expect(store.afterClose).toEqual([]);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+  });
+
+  it("a recompute cut off by the closed pool is a quiet stop, not an error", async () => {
+    const env = makeEnv();
+    await seedTwoCollections(env);
+    const { explorer, store } = closableExplorer(env);
+    const logger = new RecordingLogger();
+    const job = new NftStatsJob(explorer, env.repos.tokens, undefined, { ...CONFIG, tickMs: 5 }, logger);
+
+    await job.start();
+    await store.entered.promise;
+    const stopping = job.stop();
+    store.closed = true; // the drain budget ran out with the tick still running
+    store.hold.open();
+    await stopping;
+
+    expect(store.afterClose.length).toBeGreaterThan(0);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.meta?.stopping === true).map((l) => l.message)).toEqual([
+      "NFT stats recompute failed",
+    ]);
   });
 });

@@ -1,5 +1,6 @@
 import type { Contracts } from "../chain/Contracts";
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { PriceService } from "../pricing";
 import type { TreasuryConfig } from "../types";
 import { rawToNumber } from "../utils/decimal";
@@ -22,6 +23,9 @@ function emptyAsset(symbol: string): TreasuryAssetMetrics {
 export class TreasuryTracker implements ILifecycle {
   private readonly logger: ILogger;
   private timer: NodeJS.Timeout | undefined;
+  private kick: NodeJS.Timeout | undefined;
+  /** The refresh in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private inFlight = false;
   private nativeSymbol = "ETH";
   private nestSymbol = "NEST";
@@ -53,16 +57,23 @@ export class TreasuryTracker implements ILifecycle {
       this.logger.info("Treasury tracking disabled (no NEST_TREASURY_ADDRESS set)");
       return;
     }
-    this.timer = setInterval(() => void this.refresh(), this.config.pollIntervalMs);
+    this.background.reset();
+    this.timer = setInterval(() => this.background.run(() => this.refresh()), this.config.pollIntervalMs);
     this.timer.unref?.();
-    setTimeout(() => void this.refresh(), FIRST_POLL_DELAY_MS);
+    this.kick = setTimeout(() => this.background.run(() => this.refresh()), FIRST_POLL_DELAY_MS);
   }
 
+  /** Resolves once the refresh in flight has finished. */
   public async stop(): Promise<void> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
   }
 
   /** Cached snapshot — never performs RPC. */
@@ -94,7 +105,7 @@ export class TreasuryTracker implements ILifecycle {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn("Treasury refresh failed", { error: message });
+      this.background.logFailure(this.logger, "warn", "Treasury refresh failed", { error: message });
       this.state = { ...this.state, lastError: message };
     } finally {
       this.inFlight = false;

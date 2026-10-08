@@ -39,17 +39,25 @@ export class DexscreenerLogoService {
    * in neither set, so they stay eligible for retry. Sub-batches are paced to
    * ~4 requests/second: the public API allows ~300/min, and an unpaced sweep
    * turns into a silent 429 storm that reads as "no logo everywhere".
+   *
+   * `opts` is for a caller that can stop (the background sweep): once
+   * `stopped()` returns true no further sub-batch is sent, and the answers so
+   * far come back, the rest in neither set. `sleep` is the pacing wait, so
+   * the caller's stop can cut it short.
    */
   public async fetchLogosDetailed(
     addresses: string[],
     concurrency = 12,
+    opts: { stopped?: () => boolean; sleep?: (ms: number) => Promise<void> } = {},
   ): Promise<{ found: Map<string, string>; definitiveMisses: Set<string> }> {
     const found = new Map<string, string>();
     const definitiveMisses = new Set<string>();
     if (!this.enabled) return { found, definitiveMisses };
+    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
     const unique = [...new Set(addresses.map((a) => a.toLowerCase()))];
     for (let i = 0; i < unique.length; i += concurrency) {
+      if (opts.stopped?.()) break;
       const batch = unique.slice(i, i + concurrency);
       const startedAt = Date.now();
       await Promise.all(
@@ -63,7 +71,7 @@ export class DexscreenerLogoService {
       const budgetMs = batch.length * 250;
       const remaining = budgetMs - (Date.now() - startedAt);
       if (remaining > 0 && i + concurrency < unique.length) {
-        await new Promise<void>((r) => setTimeout(r, remaining));
+        await sleep(remaining);
       }
     }
     return { found, definitiveMisses };

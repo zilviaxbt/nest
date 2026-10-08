@@ -1,6 +1,7 @@
 import { Interface } from "ethers";
 
 import type { IChainClient, ILifecycle, ILogger, ITokenRepository } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type {
   IExplorerRepositories,
   NftHolderDistribution,
@@ -205,6 +206,8 @@ export class NftStatsJob implements ILifecycle {
   private readonly clock: () => number;
   private timer?: ReturnType<typeof setInterval>;
   private ticking = false;
+  /** The interval's ticks, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   /** Exact window work (trades entering or leaving a window): drained first, never gated. */
   private readonly hot = new Map<string, Owed>();
@@ -255,21 +258,30 @@ export class NftStatsJob implements ILifecycle {
 
   public async start(): Promise<void> {
     if (!this.config.enabled) return;
+    this.background.reset();
     this.timer = setInterval(() => {
-      void this.tick().catch((err) => {
-        this.logger.error("NFT stats tick failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
+      this.background.run(() =>
+        this.tick().catch((err) => {
+          this.background.logFailure(this.logger, "error", "NFT stats tick failed", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+      );
     }, this.config.tickMs);
     this.timer.unref?.();
   }
 
+  /**
+   * Resolves once the tick in flight has ended: it finishes the collection
+   * it is recomputing and stops there. The rest stays owed: the watermarks
+   * persist only when the queues are empty, so the next boot finds it again.
+   */
   public async stop(): Promise<void> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    await this.background.settle();
   }
 
   /** Collections currently owed work (ops/tests). */
@@ -303,10 +315,11 @@ export class NftStatsJob implements ILifecycle {
       const deferrable = await this.deferrablePermitted();
 
       const started = this.clock();
-      const overBudget = () => this.clock() - started >= this.config.tickBudgetMs;
+      // Stopping ends the tick at the next collection, like a spent budget.
+      const overBudget = () => this.background.stopping || this.clock() - started >= this.config.tickBudgetMs;
       // Exact work first — never behind the catalog's whole-tape reads.
       let healthy = await this.drain(this.hot, now, overBudget, deferrable);
-      if (deferrable) await this.maybeRefreshCatalog(now);
+      if (deferrable && !this.background.stopping) await this.maybeRefreshCatalog(now);
       if (healthy && deferrable) healthy = await this.drain(this.slow, now, overBudget, true);
       if (healthy && deferrable && this.hot.size === 0 && this.slow.size === 0) {
         await this.rotate(now, overBudget);
@@ -325,7 +338,7 @@ export class NftStatsJob implements ILifecycle {
           budgetMs: this.config.tickBudgetMs,
         });
       }
-      await this.resolvePendingMeta();
+      if (!this.background.stopping) await this.resolvePendingMeta();
     } finally {
       this.ticking = false;
     }
@@ -497,7 +510,7 @@ export class NftStatsJob implements ILifecycle {
           this.attempts.set(contract, n);
           this.enqueue(queue, contract, owed);
         }
-        this.logger.warn("NFT stats recompute failed", {
+        this.background.logFailure(this.logger, "warn", "NFT stats recompute failed", {
           contract,
           attempt: n,
           parked: park,
@@ -531,7 +544,7 @@ export class NftStatsJob implements ILifecycle {
         // A full refresh covers anything a parked claim owed.
         this.settle(contract);
       } catch (err) {
-        this.logger.warn("NFT stats rotation recompute failed", {
+        this.background.logFailure(this.logger, "warn", "NFT stats rotation recompute failed", {
           contract,
           error: err instanceof Error ? err.message : String(err),
         });

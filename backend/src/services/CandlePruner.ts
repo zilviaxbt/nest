@@ -1,5 +1,6 @@
 import type { ICandleRepository, ILifecycle, ILogger } from "../interfaces";
 import { FINE_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /**
  * Prunes high-resolution ("fine") OHLC rows past a retention window.
@@ -15,6 +16,9 @@ export class CandlePruner implements ILifecycle {
   private running = false;
   private pruning = false;
   private timer: NodeJS.Timeout | undefined;
+  private kick: NodeJS.Timeout | undefined;
+  /** The prune in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly candles: ICandleRepository,
@@ -35,16 +39,23 @@ export class CandlePruner implements ILifecycle {
       fineRetentionDays: this.fineRetentionDays,
       fineIntervals: [...FINE_CANDLE_INTERVALS],
     });
-    this.timer = setInterval(() => void this.prune(), this.intervalMs);
-    setTimeout(() => void this.prune(), 10 * 60_000);
+    this.background.reset();
+    this.timer = setInterval(() => this.background.run(() => this.prune()), this.intervalMs);
+    this.kick = setTimeout(() => this.background.run(() => this.prune()), 10 * 60_000);
   }
 
+  /** Resolves once the prune in flight has finished its chunk; the drain ends there. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
   }
 
   private async prune(): Promise<void> {
@@ -73,7 +84,7 @@ export class CandlePruner implements ILifecycle {
         });
       }
     } catch (err) {
-      this.logger.warn("Candle prune failed", {
+      this.background.logFailure(this.logger, "warn", "Candle prune failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

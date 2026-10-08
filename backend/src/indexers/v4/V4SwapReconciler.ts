@@ -15,6 +15,7 @@ import {
   waitWhileDexLiveLagHigh,
 } from "../../indexer/dexLivePriority";
 import type { IExplorerLagGate } from "../../indexer/explorerLagGate";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import type { HistoricalValuation, IHistoricalNativeUsd } from "../../pricing";
 import type { PairService } from "../../services";
 import type { DecodedEvent, Log, V4SwapReconcileConfig } from "../../types";
@@ -207,6 +208,8 @@ export class V4SwapReconciler implements ILifecycle {
   private running = false;
   private busy = false;
   private timer?: ReturnType<typeof setTimeout>;
+  /** The pass in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private state?: ReconcileState;
   private lowCache?: { at: number; cutoffTs: number | null; block: number };
   private lastPersistAt = 0;
@@ -233,15 +236,18 @@ export class V4SwapReconciler implements ILifecycle {
       return;
     }
     this.running = true;
+    this.background.reset();
     this.schedule(START_DELAY_MS);
   }
 
+  /** Resolves once the pass in flight has stopped at its next chunk and saved its checkpoint. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    await this.background.settle();
   }
 
   /** In-memory picture for logs/ops; never touches the DB or the chain. */
@@ -271,7 +277,7 @@ export class V4SwapReconciler implements ILifecycle {
   }
 
   private schedule(delayMs: number): void {
-    this.timer = setTimeout(() => void this.tick(), delayMs);
+    this.timer = setTimeout(() => this.background.run(() => this.tick()), delayMs);
     this.timer.unref?.();
   }
 
@@ -282,7 +288,7 @@ export class V4SwapReconciler implements ILifecycle {
       if (outcome === "no-window") delay = RETRY_DELAY_MS;
     } catch (err) {
       delay = RETRY_DELAY_MS;
-      this.logger.warn("v4 swap reconcile pass failed; resumes from the last checkpoint", {
+      this.background.logFailure(this.logger, "warn", "v4 swap reconcile pass failed; resumes from the last checkpoint", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -671,6 +677,7 @@ export class V4SwapReconciler implements ILifecycle {
         this.logger,
         settings.pollIntervalMs,
         "v4 swap reconcile",
+        (ms) => this.background.sleep(ms),
       );
       if (!ok) return false;
     }
@@ -681,6 +688,7 @@ export class V4SwapReconciler implements ILifecycle {
       this.logger,
       settings.pollIntervalMs,
       "v4 swap reconcile",
+      (ms) => this.background.sleep(ms),
     );
   }
 
