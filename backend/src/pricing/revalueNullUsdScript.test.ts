@@ -690,7 +690,7 @@ function appRates(db: FakeDb): HistoricalNativeUsd {
         const asc = (a: SwapRow, b: SwapRow) => a.ts - b.ts || a.block - b.block || a.log_index - b.log_index;
         const before = all.filter((s) => s.ts >= span.lookbackFromTs && s.ts < span.fromTs).sort(asc).slice(-o.before);
         const inSpan = all.filter((s) => s.ts >= span.fromTs && s.ts <= span.toTs).sort(asc).slice(0, o.limit);
-        return [...before, ...inSpan].map((s) => ({ ts: s.ts, price: s.price as number }));
+        return [...before, ...inSpan].map((s) => ({ ts: s.ts, price: s.price as number, block: s.block, logIndex: s.log_index }));
       },
     },
   });
@@ -764,9 +764,9 @@ describe("scripts/revalue-null-usd.mjs: what it mirrors", () => {
   it("reads the trail with PgSwapRepository.priceTrail's own legs", () => {
     const src = readFileSync(join(BACKEND, "src", "database", "repositories", "PgDexRepositories.ts"), "utf8");
     const body = src.slice(src.indexOf("async priceTrail("));
-    const app = /`(\(SELECT ts, price, 0 AS leg FROM swaps[^`]+)`/.exec(body)![1];
-    // Ours also selects block and log_index, for the sort in orderTrail.
-    expect(norm(m.SQL.TRAIL).replace(/, block, log_index, price/g, ", price")).toBe(norm(app));
+    const app = /`(\(SELECT ts, price, block, log_index, 0 AS leg FROM swaps[^`]+)`/.exec(body)![1];
+    // Both select block and log_index (the app's since #118); ours lists them before price.
+    expect(norm(m.SQL.TRAIL).replace(/, block, log_index, price/g, ", price, block, log_index")).toBe(norm(app));
   });
 
   it("holds every compare-and-set in the statement, where the store enforces it", () => {
@@ -865,7 +865,7 @@ describe("scripts/revalue-null-usd.mjs: the math, against the app's own code", (
     const asc = (a: (typeof rows)[number], b: (typeof rows)[number]) => a.ts - b.ts || a.block - b.block || a.log - b.log;
     const before = ok.filter((r) => r.ts >= span.lookbackFromTs && r.ts < span.fromTs).sort(asc).slice(-o.before);
     const inSpan = ok.filter((r) => r.ts >= span.fromTs && r.ts <= span.toTs).sort(asc).slice(0, o.limit);
-    return [...before, ...inSpan].map((r) => ({ ts: r.ts, price: r.price }));
+    return [...before, ...inSpan].map((r) => ({ ts: r.ts, price: r.price, block: r.block, logIndex: r.log }));
   }
 
   it("takes the rate HistoricalNativeUsd.ratesAt takes from the same trail, on 300 random trails", async () => {
