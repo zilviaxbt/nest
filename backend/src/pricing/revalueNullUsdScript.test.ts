@@ -764,9 +764,9 @@ describe("scripts/revalue-null-usd.mjs: what it mirrors", () => {
   it("reads the trail with PgSwapRepository.priceTrail's own legs", () => {
     const src = readFileSync(join(BACKEND, "src", "database", "repositories", "PgDexRepositories.ts"), "utf8");
     const body = src.slice(src.indexOf("async priceTrail("));
-    const app = /`(\(SELECT ts, price, 0 AS leg FROM swaps[^`]+)`/.exec(body)![1];
-    // Ours also selects block and log_index, for the sort in orderTrail.
-    expect(norm(m.SQL.TRAIL).replace(/, block, log_index, price/g, ", price")).toBe(norm(app));
+    const app = /`(\(SELECT ts, price, block, log_index, 0 AS leg FROM swaps[^`]+)`/.exec(body)![1];
+    // Both select block and log_index (the app's since #118); ours lists them before price.
+    expect(norm(m.SQL.TRAIL).replace(/, block, log_index, price/g, ", price, block, log_index")).toBe(norm(app));
   });
 
   it("holds every compare-and-set in the statement, where the store enforces it", () => {
