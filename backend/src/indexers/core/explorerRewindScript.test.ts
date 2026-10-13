@@ -91,7 +91,7 @@ describe("scripts/explorer-rewind.mjs: what it mirrors", () => {
     const addr = () => `0x${(1 + Math.floor(rand() * 5)).toString(16).padStart(40, "0")}`;
     for (let round = 0; round < 200; round++) {
       const txAggs = Array.from({ length: Math.floor(rand() * 8) }, () => ({
-        src: addr(), dst: rand() < 0.1 ? null : addr(), tx: String(1 + Math.floor(rand() * 5)),
+        src: addr(), dst: addr(), tx: String(1 + Math.floor(rand() * 5)),
         success: String(Math.floor(rand() * 3)), fail: String(Math.floor(rand() * 2)),
         nativeVal: rand() < 0.2 ? null : rand() * 1e21, calls: String(Math.floor(rand() * 4)),
         firstTs: 1, lastTs: 2,
@@ -113,6 +113,11 @@ describe("scripts/explorer-rewind.mjs: what it mirrors", () => {
         ]);
       }
     }
+  });
+
+  it("skips aggregate rows without a destination, as the accumulator does", () => {
+    const noDst = { src: "0xa", dst: null, tx: "1", success: "1", fail: "0", nativeVal: 5, calls: "0", firstTs: 1, lastTs: 1 };
+    expect(m.foldRelationshipAggs([noDst], [{ src: "0xa", dst: null, tt: "1", firstTs: 1, lastTs: 1 }])).toEqual([]);
   });
 
   it("parses transfer amounts as parseTransferAmount does, for decimal strings", () => {
